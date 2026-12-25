@@ -1,4 +1,6 @@
 .DS_Store
 /skills/agent-creator-mac/mcp/photoshop/node_modules/
+/skills/agent-creator-mac/mcp/autocad/.venv/
+/skills/agent-creator-mac/mcp/autocad/bridge/dist/
 __pycache__/
 *.pyc

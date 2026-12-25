@@ -19,7 +19,7 @@ usage() {
   --dry-run      只列出将要改动的文件，不写入。
 
 覆盖前把旧版本备份到 ~/.local/state/agent-creator-mac/backups/，
-已安装的 mcp/photoshop/node_modules 原样保留。旧名称只保留 Photoshop MCP 兼容路径。
+已安装的 mcp/photoshop/node_modules 与 mcp/autocad/.venv 原样保留。旧名称只保留 Photoshop MCP 兼容路径。
 EOF
 }
 
@@ -53,10 +53,18 @@ done
 [ -f "$src/SKILL.md" ] || { echo "找不到 $src/SKILL.md" >&2; exit 2; }
 command -v rsync >/dev/null || { echo "需要 rsync" >&2; exit 2; }
 
-# Protect both physical node_modules directories and links to shared dependencies.
+# Protect runtime dependency directories and compiled bridge build artifacts.
 pending=.migration-pending
-excludes=(--exclude 'mcp/photoshop/node_modules' --exclude "$pending" --exclude '__pycache__/' --exclude '.DS_Store')
+excludes=(
+  --exclude 'mcp/photoshop/node_modules'
+  --exclude 'mcp/autocad/.venv'
+  --exclude 'mcp/autocad/bridge/dist'
+  --exclude "$pending"
+  --exclude '__pycache__/'
+  --exclude '.DS_Store'
+)
 lock=mcp/photoshop/package-lock.json
+autocad_req=mcp/autocad/requirements.txt
 backup_root="${XDG_STATE_HOME:-$HOME/.local/state}/$skill/backups/$(date +%Y%m%d-%H%M%S)-$$"
 
 synced=0
@@ -105,7 +113,7 @@ for client in ${requested:-$all_clients}; do
     if [ -d "$previous" ]; then
       # Compare contents, not timestamps: copies made with cp -R never share the repo's mtimes.
       echo "[$client] $previous 与仓库版本的内容差异（Only in 已安装目录 = 将删除）："
-      diff -rq -x node_modules -x "$pending" -x __pycache__ -x .DS_Store "$previous" "$src" | sed 's/^/  /' || true
+      diff -rq -x node_modules -x .venv -x dist -x "$pending" -x __pycache__ -x .DS_Store "$previous" "$src" | sed 's/^/  /' || true
     else
       echo "[$client] 将新装到 $dst"
     fi
@@ -113,11 +121,13 @@ for client in ${requested:-$all_clients}; do
   fi
 
   old_lock=""
+  old_ac_req=""
   if [ -d "$previous" ]; then
     backup="$backup_root/$client/$(basename "$previous")"
     mkdir -p "$backup"
     rsync -a "${excludes[@]}" "$previous/" "$backup/"
     if [ -f "$previous/$lock" ]; then old_lock="$(cksum < "$previous/$lock")"; fi
+    if [ -f "$previous/$autocad_req" ]; then old_ac_req="$(cksum < "$previous/$autocad_req")"; fi
   fi
   if [ "$previous" = "$legacy" ]; then
     mkdir -p "$legacy/$pending"
@@ -148,6 +158,10 @@ for client in ${requested:-$all_clients}; do
   if [ -d "$dst/mcp/photoshop/node_modules" ] && [ "$old_lock" != "$(cksum < "$dst/$lock")" ]; then
     echo "  Photoshop MCP 依赖清单有变化，请在 $dst/mcp/photoshop 运行:"
     echo "  npm ci --omit=dev --omit=optional --ignore-scripts"
+  fi
+  if [ -d "$dst/mcp/autocad/.venv" ] && [ "$old_ac_req" != "$(cksum < "$dst/$autocad_req")" ]; then
+    echo "  AutoCAD MCP 依赖清单有变化，请在 $dst/mcp/autocad 运行:"
+    echo "  uv pip install --python .venv/bin/python -r requirements.txt"
   fi
   synced=$((synced + 1))
 done

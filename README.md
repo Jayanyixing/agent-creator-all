@@ -6,7 +6,10 @@
 
 ## 核心特性
 
-- **CAD 工作流**提供无界面 DXF 和 AutoCAD for Mac 桌面操作。原生 DWG 编辑保留既有样式、块和外参，亦可创建 AutoCAD 三维实体或使用原生布局打印。
+- **CAD 三引擎 MCP 与原生桌面桥接**内置 [mcp/autocad/](skills/agent-creator-mac/mcp/autocad/)（基于 `id0o0bi/autocad-mcp` 深度重构的 macOS 三引擎 MCP，共 13 个工具）：
+  - **文件引擎（`ezdxf`）**：隔离子进程超时熔断 + 只读文档缓存 + 原子写入，支持 PaperSpace 布局/图层详表/XREF/代理实体/审计摘要，并内置白纸高对比度 PNG/SVG 预览（`drawing_preview`）。
+  - **无界面内核（macOS `AcCoreConsole`）**：原生支持 macOS AutoCAD 路径探测、UTF-8 + `stderr` 解析、去 Windows `(vl-load-com)`、`cwd` 日志隔离、同级外参/CTB 挂载、`/readonly` 回读校验与 `autocad_convert` 双向转存。
+  - **实时桌面桥接（`AcMcpBridge.bundle`）**：内置原生 ARM64 ObjectARX/CRX 插件源码与一键编译安装脚本，经本地 Unix Domain Socket 直连运行中的 AutoCAD for Mac（免焦点、免输入法干扰、免辅助功能权限），支持多标签切换、无损读取屏幕选区（`acedSSGetFirst`）、单步 `Cmd+Z` 撤销组执行完整命令（`acedDefun` 原生回调，零撤销栈污染）与实时快照。
 - **关键几何验收**可按批准坐标核对轴线或墙线两端，并核查圆弧半径、标高文字、线长与标注，支持比对同源 DXF 的改动范围。[DXF 验收指南](skills/agent-creator-mac/references/dxf-qa.md)
 - **交付版本校验**把复核过的布局、页码和检查项关联到 DWG、DXF 或 PDF 的 SHA-256，交付时列出有变化或缺失的文件。[版本校验指南](skills/agent-creator-mac/references/delivery-review.md)
 - **可选 PDF 叠图**使用 OmniCAD v1.3.0 对齐两版矢量 PDF，标出线条及文字差异。同版重打可逐页比较渲染外观。[PDF 叠图与重打比对](skills/agent-creator-mac/references/pdf-overlay.md)
@@ -24,10 +27,10 @@
 
 | 任务场景 | 推荐路线 | 说明 |
 | :--- | :--- | :--- |
-| 常规 2D DXF 新建、查询、批量修改、结构审计 | **无界面路线**（`cad-dxf` MCP / `ezdxf`） | 无需打开 AutoCAD，执行快、纯数据回读准确 |
-| 已有 DWG 原位改图（保留布局/块/外参/样式） | **AutoCAD 桌面路线**（桌面操作 + AutoLISP） | 完整保留 DWG 原生编辑语义 |
-| 原生三维实体、复杂交互命令、原生 PDF 打印 | **AutoCAD 桌面路线**（桌面操作 + AutoLISP） | 支持线宽层次打印、中文字体与原生布局出图 |
-| 规则 2D 工程图需交付真实 DWG | **无界面转换**（生成 DXF → `AcCoreConsole` 转 DWG） | 生成原生 DWG，并以只读模式回读单位、实体数量和布局 |
+| 常规 2D DXF 新建、查询、批量修改、结构审计与预览 | **无界面文件路线**（`cad-dxf` MCP：`drawing_run` / `drawing_summary` / `drawing_preview`） | 无需打开 AutoCAD，带超时隔离、布局/外参摘要与白纸预览 |
+| 已有 DWG 原位改图（保留布局/块/外参/样式）、读取屏幕选区、交互协同 | **AutoCAD 原生桌面桥接**（`cad-dxf` MCP：`autocad_live_*` + `AcMcpBridge.bundle`） | 免抢焦点与 GUI 模拟，单步 `Cmd+Z` 撤销组、实时选区与快照；未装桥接时回退 GUI 操控 |
+| 原生三维实体、复杂命令、原生 PDF 打印 | **AutoCAD 原生桌面桥接**（或桌面 AutoLISP） | 支持线宽层次打印、中文字体与原生布局出图 |
+| 规则 2D 工程图 DXF ↔ DWG 互转与无界面 LISP | **无界面内核路线**（`autocad_convert` / `autocad_run_lisp` / `dxf_to_dwg.py`） | macOS 原生 `AcCoreConsole` 隔离运行、挂载同级外参、只读回读校验并原子替换 |
 | SketchUp 几何与房间建模、材质、场景、SKP 交付 | **SketchUp 路线**（`sketchup` MCP + SU MCP Bridge） | 直接调用 SketchUp Ruby API |
 | SKP 渲染、Blender 建模或批量交付 | [渲染脚本](skills/agent-creator-mac/scripts/blender_render.py) 与 [Blender 核心](skills/agent-creator-mac/blender-skills/blender-core/SKILL.md) | 后台批处理、桌面桥 9877 或可选 Lab 9878 |
 | 按照片复刻、局部改形或室内尺寸复核 | [实物复核](skills/agent-creator-mac/blender-workbench/SKILL.md) 或[空间复刻](skills/agent-creator-mac/blender-reference-scene/SKILL.md) | 保持参照机位，分开复查几何、外观与交付文件 |
@@ -74,6 +77,21 @@ cd agent-creator-mac
 
 > 安装这个 Skill <https://github.com/Jayanyixing/agent-creator-mac/tree/main/skills/agent-creator-mac>
 
+### 启用 AutoCAD MCP 与原生桌面桥接（`cad-dxf`）
+
+技能内置的 [`mcp/autocad/`](skills/agent-creator-mac/mcp/autocad/) 提供三引擎统一 MCP（ezdxf + macOS `AcCoreConsole` + AutoCAD 2027 原生 CRX 桌面桥接）。安装脚本 `./install.sh` 升级时会自动保留其中的 `.venv`。
+
+```bash
+cd "<skill_dir>/mcp/autocad"
+uv venv --python 3.12
+uv pip install --python .venv/bin/python -r requirements.txt
+
+# 编译并安装原生 ARM64 CRX 桌面桥接插件（自动随 AutoCAD for Mac 加载）
+./bridge/build_and_install.sh
+```
+
+随后按[客户端配置](skills/agent-creator-mac/references/client-setup.md#mcp-注册)注册为 `cad-dxf`，重载后调用 `autocad_status` 验证无界面引擎与桌面桥接均在线。详细用法见 [headless-dxf.md](skills/agent-creator-mac/references/headless-dxf.md)。
+
 ### 启用 Photoshop MCP
 
 技能的 [`mcp/photoshop/`](skills/agent-creator-mac/mcp/photoshop) 包含 Photoshop MCP `1.7.38` 的依赖清单和锁文件。已有可用的 `photoshop` MCP 时可直接沿用。
@@ -86,8 +104,7 @@ cd agent-creator-mac
 
 ## 环境要求
 
-- **无界面 DXF 路线**：已配置 `cad-dxf` MCP（基于 [id0o0bi/autocad-mcp](https://github.com/id0o0bi/autocad-mcp)）或本机可用的 Python `ezdxf` 环境。配置步骤见 [headless-dxf.md](skills/agent-creator-mac/references/headless-dxf.md)。
-- **AutoCAD 桌面路线**：macOS + Autodesk AutoCAD 桌面版（已在简体中文版 AutoCAD 2027 验证）+ 客户端可用的 macOS 桌面操作工具（如 Codex Computer Use、Antigravity `computer-use` MCP、Hermes `computer-use` 或 Claude 桌面版的 computer use）。
+- **AutoCAD MCP 与原生桌面桥接**：已配置内置 [mcp/autocad/](skills/agent-creator-mac/mcp/autocad/)（`cad-dxf`），需要 Python 3.12+（`uv`）。启用无界面 DWG 与桌面实时桥接需 macOS + Autodesk AutoCAD（已在简体中文版 AutoCAD 2027 Apple Silicon 实测）及 Xcode Command Line Tools（`clang++`）。未装桥接时可回退至客户端桌面操控工具（Codex / Antigravity / Hermes / Claude Computer Use）。配置见 [headless-dxf.md](skills/agent-creator-mac/references/headless-dxf.md)。
 - **SketchUp 路线**需要 SketchUp 桌面版、SU MCP Bridge Ruby 扩展及客户端配置的 `sketchup` MCP。安装、连接和建模说明见 [sketchup-mcp.md](skills/agent-creator-mac/references/sketchup-mcp.md)，已在 macOS SketchUp 2026 上验证。
 - **Blender** 需要 macOS 上的 Blender 5.2 或 5.3。已在 5.3.0 实测。后台渲染与 [Blender 核心](skills/agent-creator-mac/blender-skills/blender-core/SKILL.md) 无需 MCP。[桌面桥与 Blender Lab](skills/agent-creator-mac/references/blender-mcp.md) 分别配置，安装技能不会自动启用服务。图片比对脚本用 `uv run --python 3.12` 加载固定版本的依赖。[SKP 导入出图说明](skills/agent-creator-mac/references/blender-render.md)
 - **Photoshop 展板路线**需要 macOS 本机 Adobe Photoshop 与 Node.js。参见 [Photoshop MCP 安装及 macOS 自动化授权](skills/agent-creator-mac/references/photoshop-mcp.md#首次配置)。
@@ -155,7 +172,15 @@ agent-creator-mac/
 ├── skills/agent-creator-mac/
 │   ├── SKILL.md                             # 技能主入口：路由、开工检查、验收与汇报
 │   ├── agents/openai.yaml                   # 客户端元数据与默认提示
-│   ├── mcp/photoshop/                       # Photoshop MCP 的 npm 清单和锁文件
+│   ├── mcp/
+│   │   ├── autocad/                         # macOS 三引擎 AutoCAD MCP + 原生 CRX 桌面桥接源码（MIT）
+│   │   │   ├── server.py                    # 13 工具统一入口（drawing_* / autocad_* / autocad_live_*）
+│   │   │   ├── accore.py                    # macOS & Windows AcCoreConsole 隔离执行与外参挂载
+│   │   │   ├── drawings.py                  # ezdxf 超时隔离 Worker、缓存、布局/外参/审计摘要与原子写
+│   │   │   ├── render.py                    # Model/PaperSpace 白纸高对比度 PNG/SVG 预览
+│   │   │   ├── live.py                      # AutoCAD 桌面 Unix Socket 桥接客户端
+│   │   │   └── bridge/                      # AcMcpBridge.cpp（原生 ARM64 CRX）与一键构建安装脚本
+│   │   └── photoshop/                       # Photoshop MCP 的 npm 清单和锁文件
 │   ├── scripts/
 │   │   ├── batch-task.lsp                   # AutoLISP 安全事务与撤销组助手
 │   │   ├── dxf_qa.py                        # DXF 规则验收与改动范围比对
@@ -195,7 +220,8 @@ agent-creator-mac/
 ├── install.sh                               # 同步技能到本机各客户端（备份旧版、保留 Photoshop 依赖）
 └── tests/
     ├── smoke-test.md                        # 可复现冒烟测试与验证记录
-    ├── test_install.py                     # 新旧技能迁移、备份、MCP 兼容
+    ├── test_install.py                     # 新旧技能迁移、备份、MCP 兼容（保留 Photoshop / AutoCAD 依赖）
+    ├── test_autocad_mcp.py                 # 三引擎 AutoCAD MCP（ezdxf Worker、预览、macOS AcCoreConsole、13 工具协议）
     ├── test_dxf_qa.py                       # DXF 验收与改图比对
     ├── test_dxf_delivery.py                 # DXF→DWG 回读比对、失败时保留旧 DWG、命令行 JSON
     ├── test_delivery_version.py             # 交付版本记录与校验，含不支持硬链接的磁盘
@@ -210,5 +236,5 @@ agent-creator-mac/
 ## 验证与许可证
 
 - 冒烟测试用例与各客户端实测记录见 [tests/smoke-test.md](tests/smoke-test.md)。
-- 本项目采用 [MIT](LICENSE) 许可证开源。内置的 [blender-skills/](skills/agent-creator-mac/blender-skills/) 与 [blender-library/](skills/agent-creator-mac/blender-library/) 分别沿用其上游的 MIT 许可证（[blender-skills 许可证](skills/agent-creator-mac/blender-skills/LICENSE)、[blender-library 许可证](skills/agent-creator-mac/blender-library/LICENSE)）。
+- 本项目采用 [MIT](LICENSE) 许可证开源。内置的 [mcp/autocad/](skills/agent-creator-mac/mcp/autocad/) 基于 [id0o0bi/autocad-mcp](https://github.com/id0o0bi/autocad-mcp)（[MIT 许可证](skills/agent-creator-mac/mcp/autocad/LICENSE)）扩展了 macOS `AcCoreConsole` 原生支持、安全隔离 Worker、布局/外参摘要、视觉预览工具与 AutoCAD for Mac 原生 CRX 桌面实时桥接。内置的 [blender-skills/](skills/agent-creator-mac/blender-skills/) 与 [blender-library/](skills/agent-creator-mac/blender-library/) 分别沿用其上游的 MIT 许可证（[blender-skills 许可证](skills/agent-creator-mac/blender-skills/LICENSE)、[blender-library 许可证](skills/agent-creator-mac/blender-library/LICENSE)）。
 - Workbench 的两个上游脚本和对应检查指南保留 [MIT 许可](skills/agent-creator-mac/blender-workbench/LICENSE)。[空间复刻思路参考](https://github.com/JZatJZDesign/reference-scene-modeling)，本库独立编写流程与测量代码。Blender Lab 和 MCP for Blender 独立安装，仓库不分发这两个服务或插件。

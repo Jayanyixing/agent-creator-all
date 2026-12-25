@@ -14,9 +14,9 @@ macOS 上的 CAD、SketchUp、Blender、方案 PPT 与 Photoshop 展板工作流
 
 | 任务 | 路线 | 指南 |
 | :--- | :--- | :--- |
-| 常规 2D DXF 新建、查询、批量修改、结构审计 | 无界面：`cad-dxf` MCP；没有 MCP 时用已可用的 `ezdxf` | [无界面 DXF](references/headless-dxf.md) |
-| 规则 DXF 交付原生 DWG | 无界面：[dxf_to_dwg.py](scripts/dxf_to_dwg.py) 调用 AutoCAD 自带的 `AcCoreConsole` 转存并只读回读，不启动桌面端 | [无界面 DXF](references/headless-dxf.md) |
-| 保留既有布局、块、外参和样式的 DWG 改图；AutoCAD 原生三维实体；按既有布局交互打印；用户明确要求操作 AutoCAD 桌面端 | AutoCAD 桌面 + AutoLISP；用户指定 AutoLISP 或原生打印工序时照做 | 下文 [AutoCAD 桌面操作](#autocad-桌面操作) |
+| 常规 2D DXF 新建、查询、批量修改、结构审计与白纸预览 | 无界面：`cad-dxf` MCP（`drawing_run` / `drawing_summary` / `drawing_preview`）；没有 MCP 时用已可用的 `ezdxf` | [无界面 DXF 与 AutoCAD MCP](references/headless-dxf.md) |
+| 规则 DXF 与原生 DWG 互转、无界面原生 AutoLISP | 无界面：`cad-dxf` MCP 的 `autocad_convert` / `autocad_run_lisp`（macOS 原生 `AcCoreConsole`），或独立脚本 [dxf_to_dwg.py](scripts/dxf_to_dwg.py) | [无界面 DXF 与 AutoCAD MCP](references/headless-dxf.md) |
+| 保留既有布局、块、外参和样式的 DWG 改图；读取画布选区；AutoCAD 原生三维实体；按既有布局打印；用户明确要求操作 AutoCAD 桌面端 | **优先** `cad-dxf` MCP 原生桌面桥接（`autocad_live_*` + `AcMcpBridge.bundle`）；未装桥接或遇弹窗交互时回退桌面 GUI + AutoLISP | 下文 [AutoCAD 桌面操作](#autocad-桌面操作) |
 | SketchUp 几何、墙体、门窗、群组、材质、场景，交付 SKP | `sketchup` MCP 通过 Ruby API 操作活动模型 | [SketchUp MCP](references/sketchup-mcp.md) |
 | SKP 导入 Blender，场景构建与出图 | [blender_render.py](scripts/blender_render.py)：无界面 CLI，或在 Live MCP 中调用 `blender_render.run(...)`；SketchUp 用 `9876`，Blender MCP 用 `9877` | [Blender 渲染](references/blender-render.md) |
 | 实物照片复刻、异型局改、开口厚度与隆起、纹理接缝 | 对齐机位，分开核对轮廓、局部剖面、灰模和成品材质 | [实物复刻与验收](blender-workbench/SKILL.md) |
@@ -34,9 +34,8 @@ macOS 上的 CAD、SketchUp、Blender、方案 PPT 与 Photoshop 展板工作流
 2. **先读源件，再开应用。** 对聊天附件，特别是指向应用缓存的 `@file` 路径，用制作流程实际访问文件的环境尝试二进制只读打开并读取少量字节（如 Python `with open(path, 'rb') as f: f.read(16)`）。路径存在、能读到文件大小、应用启动命令返回成功，都不等于附件可读。区分路径不存在和文件存在但拒读；关键源件读不到，优先用已有可读副本，否则只请用户从原应用另存到项目目录后重传必要文件。未读的原件不拿截图冒充，也不发打开失败的文件当成品。
 3. **区分资料用途。** 用项目勘测资料确认基地和边界，用定稿 CAD/SKP 确认方案几何；异地参考只借用读图顺序和图面组织，不沿用它的底图、地名或周边点位。要求卫星图区位配实拍时，先核对实际点位与建筑名称，再将同一编号用于地图标记和实拍图注，附可核查的图源。没有核实到照片就明确缺项，不以效果图、生成图或其他建筑照片代替。
 4. **检查所需工具。** 按所选路线确认工具可用：
-   - 无界面 DXF：有 `drawing_summary` 工具，或 `python3 -c "import ezdxf"` 成功。
-   - DXF→DWG：能找到 `AcCoreConsole`，或已设 `ACCORECONSOLE_BIN`。
-   - AutoCAD 桌面：客户端有桌面控制工具，且能读到目标 AutoCAD 窗口。
+   - 无界面 DXF / DWG：调用 `autocad_status` 确认 `drawing_summary` 与本机 `AcCoreConsole` 可用；无 MCP 时确认 `python3 -c "import ezdxf"` 与 `AcCoreConsole`（或 `ACCORECONSOLE_BIN`）。
+   - AutoCAD 桌面：优先调用 `autocad_live_status` 确认 `AcMcpBridge.bundle` 实时桥接已连通（未启动 AutoCAD 时可用 `auto_launch=True` 后台拉起公制新图）；无桥接时再确认客户端桌面控制工具能读到目标 AutoCAD 窗口。
    - SketchUp：`ping` 和 `model_info` 都有响应。
    - Blender 有磁盘文件时优先后台运行 `run_in_blender.py --tool env_report`。检查未保存的桌面场景用 `blender`，API 查询和独立试验可选 `blender_lab`。见 [MCP 配置与排错](references/blender-mcp.md)。
    - Photoshop：`photoshop_ping` 有响应。
@@ -79,6 +78,17 @@ macOS 上的 CAD、SketchUp、Blender、方案 PPT 与 Photoshop 展板工作流
 - **可编辑 SKP**：按 [SketchUp 建模与验收](references/sketchup-mcp.md#建模与验收)从最终路径重开并检查。
 
 ## AutoCAD 桌面操作
+
+### 优先路线：原生桌面桥接（`autocad_live_*`）
+
+安装技能内置的 [AcMcpBridge.bundle](mcp/autocad/bridge/build_and_install.sh) 后，`cad-dxf` MCP 通过本机 Unix Domain Socket 直连运行中的 AutoCAD for Mac（免抢焦点、免中文输入法干扰、免辅助功能权限）：
+
+1. 调用 `autocad_live_status` 检查连通性、活动文档、`CTAB`、`TILEMODE`、`CVPORT`、`INSUNITS` 与 `CMDACTIVE`；需要从零启动时传 `auto_launch=True`。多标签切换、打开既有 DWG 或以 `acadiso.dwt` 新建空白图，使用 `autocad_live_documents`（`list` / `open` / `new` / `activate` / `close`）。
+2. 编辑前调用 `autocad_live_doc_info` 一次读取完整路径、布局、图层状态、实体统计、块与外参；若用户要求修改屏幕上选中的图元，调用 `autocad_live_get_selection` 无损读取实时选区句柄与几何（不清空画布高亮）。
+3. 执行改图调用 `autocad_live_run_lisp`：默认 `undo_group=True` 在 AutoCAD 真实命令纤程中执行并包成一个撤销组（用户按一次 `Cmd+Z` 即可整组撤销）；纯只读查询或高速 `entget`/`entmake` 可传 `fast=True`（注意 `fast=True` 下勿调用 `(command ...)`）。长批量任务仍可按[批量脚本与失败恢复](references/batch-workflow.md)组织。
+4. 视觉核验可调用 `autocad_live_snapshot`（默认 `mode="dxf_preview"` 无损导出白纸高对比度 PNG/SVG；`mode="window"` 截取实时窗口）。保存、重开校验与 PDF 出图按 [AutoLISP 与文件操作](references/autocad-operations.md)执行。
+
+### 回退路线：GUI 桌面操控（未装桥接或遇弹窗交互时）
 
 1. 用[桌面操作指南](references/desktop-runners.md)聚焦 AutoCAD（2027 版的 bundle ID 是 `com.autodesk.AutoCAD2027`）。
    - 在开始页先打开目标文件，或为新图选择符合单位的样板。

@@ -118,3 +118,14 @@ class InstallTest(unittest.TestCase):
         self.install('--client', 'hermes')
         self.assertTrue((self.profile / 'skills' / NEW / 'SKILL.md').is_file())
         self.assertFalse((self.home / '.hermes/skills').exists())
+
+    def test_preserves_autocad_mcp_venv_on_reinstall(self):
+        self.install('--client', 'antigravity')
+        dst = self.antigravity / NEW
+        self.assertTrue((dst / 'mcp/autocad/server.py').is_file())
+        self.assertTrue((dst / 'mcp/autocad/bridge/AcMcpBridge.cpp').is_file())
+        venv_marker = dst / 'mcp/autocad/.venv/bin/python'
+        venv_marker.parent.mkdir(parents=True)
+        venv_marker.write_text('preserved venv', encoding='utf-8')
+        self.install('--client', 'antigravity')
+        self.assertEqual(venv_marker.read_text(encoding='utf-8'), 'preserved venv')

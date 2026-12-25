@@ -1,5 +1,7 @@
 # macOS 桌面操作
 
+> **优先使用原生实时桥接**：若已配置本技能内置的 `cad-dxf` MCP 并安装 `AcMcpBridge.bundle`（见 [headless-dxf.md](headless-dxf.md#首次配置-mcp-与桌面桥接)），直接调用 `autocad_live_status` / `autocad_live_documents` / `autocad_live_doc_info` / `autocad_live_get_selection` / `autocad_live_run_lisp` / `autocad_live_snapshot` 即可操作运行中的 AutoCAD 窗口，**无需抢焦点、无需辅助功能权限、不受中文输入法和台前调度影响**。仅在未安装桥接或遇到必须人工/GUI 交互的弹窗时，才按本页执行桌面操控。
+
 AutoCAD 2027 的 bundle ID 是 `com.autodesk.AutoCAD2027`；其他年份用 `osascript -e 'id of app "AutoCAD 2026"'` 这类命令读取实际值，不要猜。部分工具（如 `computer-use_cua`）可能把 `AutoCAD`/`com.autodesk.AutoCAD2027` 误匹配到 `AcQuickLookThumbnailer` 插件，或因台前调度（Stage Manager）收起窗口而漏列主进程：此时用 `osascript` / `System Events` 查 `process "AutoCAD"` 的 `window 1` 标题、窗口范围及 `AXIdentifier` 为 `"cmdInput"` / `"cmdHistory"` 的坐标与值（勿硬编码坐标，也勿遍历整棵功能区 AX 树，可按中下部坐标裁剪过滤）。
 
 - **Codex** 使用 Computer Use。点击命令输入区，用 `paste` 保留 ASCII 引号和括号。另存面板里的文件名可用 `setValue` 写入，然后读回。
