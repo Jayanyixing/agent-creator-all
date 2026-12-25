@@ -56,6 +56,8 @@ claude mcp add --scope user --env BLENDER_PORT=9877 --transport stdio blender --
             "env": {"BLENDER_PORT": "9877"}}
 ```
 
+Photoshop 使用已安装技能的 `$skill_dir/mcp/photoshop/visual.mjs`。已有 `photoshop` 配置只需替换原启动脚本参数，保留该客户端的 Node、环境变量和其他 MCP 注册。见[画布反馈配置](photoshop-mcp.md#首次配置)。
+
 **Hermes**：沿用 [Photoshop 示例](photoshop-mcp.md#首次配置)的格式，即 `hermes mcp add <名称> --command <绝对路径> --env KEY=VALUE --args <参数>`。
 
 ```sh
@@ -65,7 +67,7 @@ hermes mcp add sketchup --command "$su_node" --env SKETCHUP_MCP_TIMEOUT=600 --ar
 
 Blender 的参数里有 `--port`。若 Hermes 把它当作自己的选项而报错，就在 Hermes 的 MCP 配置中把参数写成 `mcp-for-blender@2.5.2`、`--port`、`9877` 三项。
 
-注册后重新加载 MCP 或开启新会话，确认工具已出现：`drawing_summary`、`autocad_status`、`autocad_live_status`、`ping`、`get_scene_info`、`photoshop_ping`。
+注册后重新加载 MCP 或开启新会话，确认工具已出现：`drawing_summary`、`autocad_status`、`autocad_live_status`、`ping`、`get_scene_info`、`photoshop_ping`、`photoshop_inspect_canvas`。
 
 ## 已验证范围
 

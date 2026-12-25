@@ -2,14 +2,16 @@
 """Audit an exhibition-board PSD: must be layered, tidy, and free of leftover AI/default layers.
 
 Usage:
-    uv run --with psd-tools python "$skill_dir/scripts/psd_audit.py" board.psd [--json]
+    uv run --with psd-tools python "$skill_dir/scripts/psd_audit.py" board.psd [--expected-text labels.txt] [--json]
 
-Exit code 0 = no FAIL, 1 = at least one FAIL, 2 = cannot read file.
+Exit code 0 = no FAIL, 1 = at least one FAIL, 2 = invalid arguments or unreadable input.
 """
 import argparse
 import json
 import re
 import sys
+from collections import Counter
+from pathlib import Path
 
 try:
     from psd_tools import PSDImage
@@ -37,7 +39,22 @@ def walk(container, depth=0, path=""):
             yield from walk(layer, depth + 1, p)
 
 
-def audit(path):
+def text_lines(text):
+    for line in text.splitlines():
+        normalized = " ".join(line.split())
+        if normalized:
+            yield normalized
+
+
+def has_zero_opacity(layer):
+    while layer is not None:
+        if getattr(layer, "opacity", 255) == 0:
+            return True
+        layer = getattr(layer, "parent", None)
+    return False
+
+
+def audit(path, expected_text=None):
     psd = PSDImage.open(path)
     report = {
         "file": path,
@@ -51,6 +68,8 @@ def audit(path):
     }
     c = report["counts"]
     default_named, generative, empty, placeholders = [], [], [], []
+    hidden_text, empty_text, unreadable_text = [], [], []
+    available_text = Counter()
 
     for layer, _depth, p in walk(psd):
         if layer.is_group():
@@ -61,10 +80,21 @@ def audit(path):
         if kind == "type":
             c["text"] += 1
             try:
-                if PLACEHOLDER_RE.search(layer.text or ""):
-                    placeholders.append(p)
+                text = layer.text
             except Exception:
-                pass
+                text = None
+            if not isinstance(text, str):
+                unreadable_text.append(p)
+            else:
+                lines = list(text_lines(text))
+                if PLACEHOLDER_RE.search(text):
+                    placeholders.append(p)
+                if not lines:
+                    empty_text.append(p)
+                elif not layer.is_visible() or has_zero_opacity(layer):
+                    hidden_text.append(p)
+                else:
+                    available_text.update(lines)
         elif kind == "smartobject":
             c["smart_objects"] += 1
         elif kind not in ("pixel", "group", "shape"):
@@ -87,6 +117,23 @@ def audit(path):
         report["fail"].append(f"图层组太少（{c['groups']} < {MIN_GROUPS}）：按版面区域分组")
     if c["text"] == 0:
         report["fail"].append("没有可编辑文字图层：文字被栅格化或做成了位图")
+    elif not available_text:
+        report["fail"].append("没有可用于覆盖核对的可编辑文字：文字为空、无法读取、已隐藏或透明度为零")
+    if expected_text is None:
+        report["warn"].append("未提供应编辑文字清单，文字覆盖未核对，请在 Photoshop 重开终稿逐项检查")
+    elif not expected_text:
+        report["fail"].append("应编辑文字清单为空")
+    else:
+        missing = expected_text - available_text
+        if missing:
+            details = "，".join(f"{label!r} 缺 {count} 处" for label, count in missing.items())
+            report["fail"].append(f"应编辑文字未在可用文字图层中找到：{details}")
+    if hidden_text:
+        report["warn"].append(f"文字图层或上级组已隐藏或透明度为零 {len(hidden_text)} 处：{hidden_text[:10]}")
+    if empty_text:
+        report["warn"].append(f"空文字图层 {len(empty_text)} 处：{empty_text[:10]}")
+    if unreadable_text:
+        report["warn"].append(f"无法读取的文字图层 {len(unreadable_text)} 处：{unreadable_text[:10]}")
     if generative:
         report["fail"].append(f"残留生成式/AI 命名图层 {len(generative)} 个：{generative[:10]}")
     if placeholders:
@@ -108,9 +155,17 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("psd")
     ap.add_argument("--json", action="store_true", help="print machine-readable JSON")
+    ap.add_argument("--expected-text", type=Path, metavar="FILE", help="UTF-8 checklist with one entry per line, including repeats")
     args = ap.parse_args()
+    expected_text = None
+    if args.expected_text is not None:
+        try:
+            expected_text = Counter(text_lines(args.expected_text.read_text(encoding="utf-8-sig")))
+        except (OSError, UnicodeError) as e:
+            sys.stderr.write(f"无法读取应编辑文字清单：{e}\n")
+            return 2
     try:
-        r = audit(args.psd)
+        r = audit(args.psd, expected_text)
     except Exception as e:
         sys.stderr.write(f"无法读取 PSD：{e}\n")
         return 2

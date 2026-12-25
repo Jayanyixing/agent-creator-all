@@ -16,7 +16,7 @@
 - **SketchUp 与 Blender** 通过本机 Ruby 扩展建模并保存原生 SKP。[渲染脚本](skills/agent-creator-mac/scripts/blender_render.py) 把导出模型送入 Blender，支持 Apple Silicon Metal Cycles。内置 [EL4CTEO/blender-skills 2.0.0](https://github.com/EL4CTEO/blender-skills/releases/tag/v2.0.0) 的 32 项技能和 45 个后台工具，按任务调用。保留 [arjun988/blender-skills](https://github.com/arjun988/blender-skills) 的 12 篇[建筑可视化指南](skills/agent-creator-mac/blender-library/index.md)。
 - **实物与空间复刻** [实物复核](skills/agent-creator-mac/blender-workbench/SKILL.md) 集成 [1Pio/blender-workbench](https://github.com/1Pio/blender-workbench) 的轮廓、局部遮罩、特征点和场景测量工具，另加径向剖面。[空间复刻](skills/agent-creator-mac/blender-reference-scene/SKILL.md) 区分已知和推断尺寸，校验开口、构件与净距。GLB 等交付件可在独立进程中[重新导入核对](skills/agent-creator-mac/blender-skills/blender-interchange-qa/SKILL.md)。
 - **建筑汇报 PPT**覆盖按参考排版、原稿局改、字体与艺术字、备注清理、可编辑 PPTX 和带水印的客户 PDF。[PPT 设计与交付指南](skills/agent-creator-mac/architecture-ppt-design/SKILL.md)
-- **Photoshop 展板**通过本机 Photoshop MCP 排版 CAD 图、渲染图和必要标注，硬性交付可编辑的分层 PSD（禁止拼合），完成后逐区去除 AI 痕迹、保留制作痕迹，并用 `psd_audit.py` 自检，再按需导出 PDF 或预览图。[展板工作流与各客户端配置](skills/agent-creator-mac/references/photoshop-mcp.md)
+- **Photoshop 展板**用内置画布反馈逐区排版。每个阶段看整板和局部，修完再看，最后并排检查整套。交付可编辑的分层 PSD，并按每板应有文字清单检查。[展板制作与逐步看图](skills/agent-creator-mac/references/photoshop-mcp.md)
 - **GB/T 国标制图内置**：涵盖幅面、图框边距与比例（GB/T 14689 / 14690）、机械图线宽（GB/T 17450 / 4457.4）与字高（GB/T 14691 / 14665），以及建筑图线宽组、轴号、标高和索引符号（GB/T 50001 / 50104）、`ByLayer` / 0 层建块铁律、标注三不原则、中文字体统一（防 `???` 与 SHX 混排）、剖视图后壁可见轮廓线规则。
 - **安全批量执行与防踩坑**：提供 [batch-task.lsp](skills/agent-creator-mac/scripts/batch-task.lsp) 事务助手，执行前校验活动文档/空间/命令空闲状态，自动包裹撤销组并恢复临时系统变量（如 `OSMODE`、`CMDECHO`）；内置防串图、防 `_AUDIT`/`_PURGE` 交互挂起、打印完成后回读新 PDF等实战护栏。
 - **L1–L4 分级验收与熔断**：从脚本回执（L1）、实体数量（L2）、重开结构审计（L3）到同版 PDF 视觉交叉审查（L4）闭环把关；同类错误连续 3 次或上下文异常自动熔断排查。
@@ -94,11 +94,11 @@ uv pip install --python .venv/bin/python -r requirements.txt
 
 ### 启用 Photoshop MCP
 
-技能的 [`mcp/photoshop/`](skills/agent-creator-mac/mcp/photoshop) 包含 Photoshop MCP `1.7.38` 的依赖清单和锁文件。已有可用的 `photoshop` MCP 时可直接沿用。
+技能的 [`mcp/photoshop/`](skills/agent-creator-mac/mcp/photoshop) 内置画布反馈入口 `visual.mjs`，依赖锁定为 Photoshop MCP `1.7.38`。复用原服务名和本地依赖，保留旧版工具。
 
 1. 首次配置时，进入已安装的技能目录下的 `mcp/photoshop/`，运行 `npm ci --omit=dev --omit=optional --ignore-scripts`。
-2. 在所用客户端注册名为 `photoshop` 的本地 MCP。[Codex、Antigravity、Claude Code、Gemini CLI 和 Hermes 配置说明](skills/agent-creator-mac/references/photoshop-mcp.md#首次配置)
-3. 打开 Photoshop，再调用 `photoshop_ping` 验证连接。若提示自动化权限问题，在 macOS「系统设置 → 隐私与安全性 → 自动化」核对启动 MCP 的应用是否获准控制 Photoshop。
+2. 将所用客户端的 `photoshop` 服务入口指向已安装技能的 `mcp/photoshop/visual.mjs`。已注册时只替换启动脚本路径。安装脚本同步技能文件，保留运行依赖，不改客户端注册。[各客户端配置](skills/agent-creator-mac/references/photoshop-mcp.md#首次配置)
+3. 重新连接后调用 `photoshop_ping`，确认 `photoshop_inspect_canvas` 可用。编辑后直接查看返回的图片。长脚本按版面区域拆开，在两次调用之间看图、调整。通过 `PSMCP_VISUAL=0` 可恢复原版工具。
 
 ---
 
@@ -180,13 +180,13 @@ agent-creator-mac/
 │   │   │   ├── render.py                    # Model/PaperSpace 白纸高对比度 PNG/SVG 预览
 │   │   │   ├── live.py                      # AutoCAD 桌面 Unix Socket 桥接客户端
 │   │   │   └── bridge/                      # AcMcpBridge.cpp（原生 ARM64 CRX）与一键构建安装脚本
-│   │   └── photoshop/                       # Photoshop MCP 的 npm 清单和锁文件
+│   │   └── photoshop/                       # 画布反馈入口 visual.mjs、依赖清单和测试
 │   ├── scripts/
 │   │   ├── batch-task.lsp                   # AutoLISP 安全事务与撤销组助手
 │   │   ├── dxf_qa.py                        # DXF 规则验收与改动范围比对
 │   │   ├── delivery_version.py              # 记录和校验正式交付的文件版本
 │   │   ├── requirements-pdf-overlay.txt     # 可选 OmniCAD 叠图工具
-│   │   ├── psd_audit.py                     # 展板 PSD 分层与 AI 痕迹自检
+│   │   ├── psd_audit.py                     # 分层和可编辑文字清单核验
 │   │   ├── requirements-psd-audit.txt       # psd_audit.py 依赖（psd-tools）
 │   │   ├── dxf_to_dwg.py                    # macOS AcCoreConsole 无界面 DXF→DWG 转换与校验
 │   │   ├── blender_mcp_addon.py             # 检查桌面插件版本，显式安装时备份
@@ -213,7 +213,7 @@ agent-creator-mac/
 │       ├── sketchup-mcp.md                   # SketchUp Ruby 桥接、建模与 SKP 保存
 │       ├── blender-mcp.md                   # 桌面桥和可选 Lab 的独立配置
 │       ├── blender-render.md                # SKP → Blender 导出、Live MCP 与渲染控制
-│       ├── photoshop-mcp.md                 # Photoshop MCP 配置、分层 PSD 硬性要求、去 AI 痕迹审核
+│       ├── photoshop-mcp.md                 # 逐区看图、局部修订和终稿复核
 │       ├── desktop-runners.md               # Codex / Antigravity / Hermes 桌面操作适配
 │       ├── batch-workflow.md                # 批量脚本、故障恢复与熔断纪律
 │       └── autocad-operations.md            # AutoLISP 实体读写、中文字体、线型与出图

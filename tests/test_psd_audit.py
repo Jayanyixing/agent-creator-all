@@ -1,11 +1,14 @@
 """Board PSD audit: flattened files and leftover generative layers fail; tidy layered files pass."""
+import io
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
-from importlib.util import find_spec
+from contextlib import redirect_stderr, redirect_stdout
+from importlib.util import find_spec, module_from_spec, spec_from_file_location
 from pathlib import Path
+from unittest.mock import patch
 
 CLI = Path(__file__).resolve().parents[1] / "skills/agent-creator-mac/scripts/psd_audit.py"
 
@@ -56,10 +59,129 @@ class PsdAuditTest(unittest.TestCase):
         })
         code, report = self.audit(path)
         self.assertEqual(code, 1)
+        self.assertTrue(any("没有可编辑文字图层" in m for m in report["fail"]))
         self.assertTrue(any("02 主效果图/Generative Fill" in m for m in report["fail"]))
         self.assertTrue(any("01 标题区/图层 2" in m for m in report["warn"]))
         self.assertEqual(report["counts"]["groups"], 4)
         self.assertEqual(report["counts"]["layers"], 8)
+
+    def open_board(self):
+        from psd_tools import PSDImage
+
+        path = self.build("文字核对.psd", {
+            "参考线与网格": ["栏网格", "基线"],
+            "标题区": ["主标题", "副标题", "标题底色"],
+            "技术图纸": ["图注", "总平面图", "平面线稿"],
+        })
+        return path, PSDImage.open(path)
+
+    def run_with_text(self, path, psd, text_by_layer, checklist=None):
+        """Stub text extraction only; exercise real PSD hierarchy and CLI parsing."""
+        from psd_tools.api.layers import PixelLayer
+
+        spec = spec_from_file_location("psd_audit", CLI)
+        module = module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        original_kind = PixelLayer.kind
+
+        def kind(layer):
+            return "type" if layer.name in text_by_layer else original_kind.fget(layer)
+
+        args = [str(CLI), "--json", str(path)]
+        if checklist is not None:
+            args.extend(["--expected-text", str(checklist)])
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            patch.object(module.PSDImage, "open", return_value=psd),
+            patch.object(PixelLayer, "kind", property(kind)),
+            patch.object(PixelLayer, "text", property(lambda layer: text_by_layer[layer.name]), create=True),
+            patch.object(sys, "argv", args),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            code = module.main()
+        output = stdout.getvalue()
+        return code, json.loads(output) if output else None, stderr.getvalue()
+
+    def checklist(self, text):
+        path = self.root / "文字清单.txt"
+        path.write_text(text, encoding="utf-8-sig")
+        return path
+
+    def test_visible_text_covers_multiline_checklist_and_repeats(self):
+        path, psd = self.open_board()
+        checklist = self.checklist("入口大厅\n 一层 平面 \n入口大厅\n")
+        code, report, _ = self.run_with_text(path, psd, {
+            "主标题": "入口大厅\r\n一层   平面",
+            "图注": "入口大厅",
+        }, checklist)
+        self.assertEqual(code, 0)
+        self.assertEqual(report["fail"], [])
+        self.assertEqual(report["counts"]["text"], 2)
+
+    def test_raster_names_and_missing_repeat_are_not_counted(self):
+        path, psd = self.open_board()
+        checklist = self.checklist("入口大厅\n入口大厅\n总平面图\n")
+        code, report, _ = self.run_with_text(path, psd, {
+            "主标题": "入口大厅",
+        }, checklist)
+        self.assertEqual(code, 1)
+        self.assertTrue(any("'入口大厅' 缺 1 处" in m and "'总平面图' 缺 1 处" in m
+                            for m in report["fail"]))
+
+    def test_hidden_or_transparent_text_cannot_cover_checklist(self):
+        checklist = self.checklist("入口大厅\n一层平面\n")
+        for target, attr, value in (
+            ("layer", "visible", False),
+            ("group", "visible", False),
+            ("layer", "opacity", 0),
+            ("group", "opacity", 0),
+        ):
+            with self.subTest(target=target, attr=attr):
+                path, psd = self.open_board()
+                group = psd[1]
+                layer = group[0]
+                setattr(layer if target == "layer" else group, attr, value)
+                code, report, _ = self.run_with_text(path, psd, {
+                    "主标题": "入口大厅",
+                    "图注": "一层平面",
+                }, checklist)
+                self.assertEqual(code, 1)
+                self.assertTrue(any("'入口大厅' 缺 1 处" in m for m in report["fail"]))
+                self.assertTrue(any("标题区/主标题" in m and "已隐藏或透明度为零" in m
+                                    for m in report["warn"]))
+
+    def test_empty_text_layer_cannot_cover_checklist(self):
+        path, psd = self.open_board()
+        code, report, _ = self.run_with_text(
+            path, psd, {"主标题": " \n  "}, self.checklist("入口大厅"),
+        )
+        self.assertEqual(code, 1)
+        self.assertTrue(any("没有可用于覆盖核对" in m for m in report["fail"]))
+        self.assertTrue(any("空文字图层" in m and "主标题" in m for m in report["warn"]))
+
+    def test_empty_checklist_fails(self):
+        path, psd = self.open_board()
+        code, report, _ = self.run_with_text(
+            path, psd, {"主标题": "入口大厅"}, self.checklist(" \n"),
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("应编辑文字清单为空", report["fail"])
+
+    def test_omitted_checklist_warns_and_missing_file_is_invalid(self):
+        path, psd = self.open_board()
+        texts = {"主标题": "入口大厅"}
+        code, report, _ = self.run_with_text(path, psd, texts)
+        self.assertEqual(code, 0)
+        self.assertTrue(any("未提供应编辑文字清单" in m for m in report["warn"]))
+
+        code, report, stderr = self.run_with_text(
+            path, psd, texts, self.root / "不存在的清单.txt",
+        )
+        self.assertEqual(code, 2)
+        self.assertIsNone(report)
+        self.assertIn("无法读取应编辑文字清单", stderr)
 
 
 if __name__ == "__main__":
