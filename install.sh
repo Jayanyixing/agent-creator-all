@@ -19,7 +19,7 @@ usage() {
   --dry-run      只列出将要改动的文件，不写入。
 
 覆盖前把旧版本备份到 ~/.local/state/agent-creator-mac/backups/，
-已安装的 mcp/photoshop/node_modules 与 mcp/autocad/.venv 原样保留。旧名称只保留 Photoshop MCP 兼容路径。
+已安装的 mcp/photoshop/node_modules、mcp/autocad/.venv 与编译产物（dist/target）原样保留。旧名称只保留 Photoshop MCP 兼容路径。
 EOF
 }
 
@@ -53,18 +53,21 @@ done
 [ -f "$src/SKILL.md" ] || { echo "找不到 $src/SKILL.md" >&2; exit 2; }
 command -v rsync >/dev/null || { echo "需要 rsync" >&2; exit 2; }
 
-# Protect runtime dependency directories and compiled bridge build artifacts.
+# Protect runtime dependency directories and compiled bridge/Rust build artifacts.
 pending=.migration-pending
 excludes=(
   --exclude 'mcp/photoshop/node_modules'
   --exclude 'mcp/autocad/.venv'
   --exclude 'mcp/autocad/bridge/dist'
+  --exclude 'mcp/sketchup/target'
+  --exclude 'mcp/sketchup/dist'
   --exclude "$pending"
   --exclude '__pycache__/'
   --exclude '.DS_Store'
 )
 lock=mcp/photoshop/package-lock.json
 autocad_req=mcp/autocad/requirements.txt
+sketchup_cargo=mcp/sketchup/Cargo.toml
 backup_root="${XDG_STATE_HOME:-$HOME/.local/state}/$skill/backups/$(date +%Y%m%d-%H%M%S)-$$"
 
 synced=0
@@ -113,7 +116,7 @@ for client in ${requested:-$all_clients}; do
     if [ -d "$previous" ]; then
       # Compare contents, not timestamps: copies made with cp -R never share the repo's mtimes.
       echo "[$client] $previous 与仓库版本的内容差异（Only in 已安装目录 = 将删除）："
-      diff -rq -x node_modules -x .venv -x dist -x "$pending" -x __pycache__ -x .DS_Store "$previous" "$src" | sed 's/^/  /' || true
+      diff -rq -x node_modules -x .venv -x dist -x target -x "$pending" -x __pycache__ -x .DS_Store "$previous" "$src" | sed 's/^/  /' || true
     else
       echo "[$client] 将新装到 $dst"
     fi
@@ -122,12 +125,14 @@ for client in ${requested:-$all_clients}; do
 
   old_lock=""
   old_ac_req=""
+  old_su_cargo=""
   if [ -d "$previous" ]; then
     backup="$backup_root/$client/$(basename "$previous")"
     mkdir -p "$backup"
     rsync -a "${excludes[@]}" "$previous/" "$backup/"
     if [ -f "$previous/$lock" ]; then old_lock="$(cksum < "$previous/$lock")"; fi
     if [ -f "$previous/$autocad_req" ]; then old_ac_req="$(cksum < "$previous/$autocad_req")"; fi
+    if [ -f "$previous/$sketchup_cargo" ]; then old_su_cargo="$(cksum < "$previous/$sketchup_cargo")"; fi
   fi
   if [ "$previous" = "$legacy" ]; then
     mkdir -p "$legacy/$pending"
@@ -162,6 +167,10 @@ for client in ${requested:-$all_clients}; do
   if [ -d "$dst/mcp/autocad/.venv" ] && [ "$old_ac_req" != "$(cksum < "$dst/$autocad_req")" ]; then
     echo "  AutoCAD MCP 依赖清单有变化，请在 $dst/mcp/autocad 运行:"
     echo "  uv pip install --python .venv/bin/python -r requirements.txt"
+  fi
+  if [ -f "$dst/$sketchup_cargo" ] && { [ ! -x "$HOME/.local/bin/sketchup-mcp-rs" ] || [ "$old_su_cargo" != "$(cksum < "$dst/$sketchup_cargo")" ]; }; then
+    echo "  SketchUp Rust 双引擎清单有变化或未编译，请运行:"
+    echo "  bash \"$dst/mcp/sketchup/build_and_install.sh\""
   fi
   synced=$((synced + 1))
 done

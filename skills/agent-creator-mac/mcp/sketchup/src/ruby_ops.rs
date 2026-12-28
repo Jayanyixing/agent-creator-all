@@ -1,62 +1,70 @@
-// Pure-Ruby snippet builders for SketchUp MCP enhanced operations.
-// Keeps Ruby 2.2+ / 3.2+ syntax for SketchUp 2017–2026 compatibility.
-// Every builder injects arguments as JSON via Base64 to avoid escaping issues
-// with CJK characters, quotes, or Windows/macOS paths.
+//! Pure-Ruby snippet builders for live desktop SketchUp enhanced operations.
+//!
+//! Injects arguments via Base64-encoded UTF-8 JSON to eliminate escaping issues with
+//! CJK characters, quotes, and macOS paths, and emits results behind `JSON_SENTINEL`.
 
-export const JSON_SENTINEL = '__SU_ENH_JSON__';
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use serde_json::Value;
 
-function wrapRuby(argsObj, body) {
-  const b64 = Buffer.from(JSON.stringify(argsObj ?? {}), 'utf8').toString('base64');
-  return [
-    "require 'json'",
-    "require 'base64'",
-    "require 'fileutils'",
-    `__p = JSON.parse(Base64.decode64(${JSON.stringify(b64)}).force_encoding('UTF-8'))`,
-    '__m = Sketchup.active_model',
-    "raise 'No active SketchUp model (welcome screen?)' unless __m",
-    '__utf8 = lambda { |s| s.to_s.dup.force_encoding("UTF-8").scrub("?") }',
-    '__nfc = lambda { |s| t = __utf8.call(s); t.respond_to?(:unicode_normalize) ? t.unicode_normalize(:nfc) : t }',
-    '__to_mm = lambda { |v| (v.to_f * 25.4).round(2) }',
-    '__pt_mm = lambda { |pt| [__to_mm.call(pt.x), __to_mm.call(pt.y), __to_mm.call(pt.z)] }',
-    '__bb_mm = lambda { |bb| (bb.nil? || bb.empty?) ? nil : { "min" => __pt_mm.call(bb.min), "max" => __pt_mm.call(bb.max), "size" => [__to_mm.call(bb.width), __to_mm.call(bb.height), __to_mm.call(bb.depth)] } }',
-    '__tag_name = lambda { |l| (l.nil? || l == __m.layers[0] || l.name == "Layer0") ? "Untagged" : __utf8.call(l.name) }',
-    '__find_tag = lambda { |name| s = name.to_s; next nil if s.empty?; x = __m.layers[s]; next x if x; k = __nfc.call(s); __m.layers.find { |l| __nfc.call(l.name) == k } }',
-    '__find_mat = lambda { |name| s = name.to_s; next nil if s.empty?; x = __m.materials[s]; next x if x; k = __nfc.call(s); __m.materials.find { |mt| __nfc.call(mt.name) == k || __nfc.call(mt.display_name) == k } }',
-    '__find_page = lambda { |name| s = name.to_s; next nil if s.empty?; x = __m.pages[s]; next x if x; k = __nfc.call(s); __m.pages.find { |pg| __nfc.call(pg.name) == k } }',
-    '__active_path = lambda { (__m.respond_to?(:active_path) && __m.active_path) ? __m.active_path.map { |e| { "id" => e.entityID, "name" => __utf8.call(e.name), "type" => e.typename } } : [] }',
-    '__cam_info = lambda { |c, view|',
-    '  vp = (view && view.vpheight > 0) ? (view.vpwidth.to_f / view.vpheight) : 1.5',
-    '  aspect = (c.respond_to?(:aspect_ratio) && c.aspect_ratio.to_f > 0) ? c.aspect_ratio.to_f : vp',
-    '  fov = nil',
-    '  if c.perspective?',
-    '    fov = c.fov.to_f',
-    '    fov = 2.0 * Math.atan(Math.tan(fov * Math::PI / 360.0) / aspect) * 180.0 / Math::PI if c.respond_to?(:fov_is_height?) && !c.fov_is_height?',
-    '  end',
-    '  { "eye_mm" => __pt_mm.call(c.eye), "target_mm" => __pt_mm.call(c.target), "up" => c.up.to_a.map { |v| v.round(5) }, "perspective" => c.perspective? ? true : false, "fov" => fov ? fov.round(3) : nil, "height_mm" => c.perspective? ? nil : __to_mm.call(c.height), "aspect" => aspect.round(4) }',
-    '}',
-    '__shadow_read = lambda {',
-    '  si = __m.shadow_info',
-    '  sd = si["SunDirection"]',
-    '  sd_a = sd ? sd.to_a.map { |v| v.to_f } : nil',
-    '  elev = nil; az = nil',
-    '  if sd_a && sd_a.size == 3',
-    '    sz = [[sd_a[2], -1.0].max, 1.0].min',
-    '    elev = (Math.asin(sz) * 180.0 / Math::PI).round(3)',
-    '    az = ((Math.atan2(sd_a[0], sd_a[1]) * 180.0 / Math::PI) % 360.0).round(3)',
-    '  end',
-    '  st = si["ShadowTime"]',
-    '  # SketchUp stores local solar clock time inside ShadowTime using UTC fields.',
-    '  local_iso = st.respond_to?(:utc) ? st.utc.strftime("%Y-%m-%dT%H:%M:%S") : st.to_s',
-    '  { "display" => si["DisplayShadows"] ? true : false, "latitude" => si["Latitude"], "longitude" => si["Longitude"], "north_angle" => si["NorthAngle"], "display_north" => si["DisplayNorth"] ? true : false, "tz_offset" => si["TZOffset"], "daylight_savings" => si["DaylightSavings"] ? true : false, "time_local_iso" => local_iso, "dark" => si["Dark"], "light" => si["Light"], "use_sun_for_all_shading" => si["UseSunForAllShading"] ? true : false, "sun_direction" => sd_a ? sd_a.map { |v| v.round(5) } : nil, "sun_elevation_deg" => elev, "sun_azimuth_deg" => az }',
-    '}',
-    body,
-    `puts(${JSON.stringify(JSON_SENTINEL)} + JSON.generate(__res))`,
-    'nil'
-  ].join('\n');
+pub const JSON_SENTINEL: &str = "__SU_ENH_JSON__";
+
+fn wrap_ruby(args: &Value, body: &str) -> String {
+    let raw_json = serde_json::to_string(args).unwrap_or_else(|_| "{}".to_string());
+    let b64 = B64.encode(raw_json.as_bytes());
+    let b64_lit = serde_json::to_string(&b64).unwrap();
+    let sentinel_lit = serde_json::to_string(JSON_SENTINEL).unwrap();
+    format!(
+        r#"require 'json'
+require 'base64'
+require 'fileutils'
+__p = JSON.parse(Base64.decode64({b64_lit}).force_encoding('UTF-8'))
+__m = Sketchup.active_model
+raise 'No active SketchUp model (welcome screen?)' unless __m
+__utf8 = lambda {{ |s| s.to_s.dup.force_encoding("UTF-8").scrub("?") }}
+__nfc = lambda {{ |s| t = __utf8.call(s); t.respond_to?(:unicode_normalize) ? t.unicode_normalize(:nfc) : t }}
+__to_mm = lambda {{ |v| (v.to_f * 25.4).round(2) }}
+__pt_mm = lambda {{ |pt| [__to_mm.call(pt.x), __to_mm.call(pt.y), __to_mm.call(pt.z)] }}
+__bb_mm = lambda {{ |bb| (bb.nil? || bb.empty?) ? nil : {{ "min" => __pt_mm.call(bb.min), "max" => __pt_mm.call(bb.max), "size" => [__to_mm.call(bb.width), __to_mm.call(bb.height), __to_mm.call(bb.depth)] }} }}
+__tag_name = lambda {{ |l| (l.nil? || l == __m.layers[0] || l.name == "Layer0") ? "Untagged" : __utf8.call(l.name) }}
+__find_tag = lambda {{ |name| s = name.to_s; next nil if s.empty?; x = __m.layers[s]; next x if x; k = __nfc.call(s); __m.layers.find {{ |l| __nfc.call(l.name) == k }} }}
+__find_mat = lambda {{ |name| s = name.to_s; next nil if s.empty?; x = __m.materials[s]; next x if x; k = __nfc.call(s); __m.materials.find {{ |mt| __nfc.call(mt.name) == k || __nfc.call(mt.display_name) == k }} }}
+__find_page = lambda {{ |name| s = name.to_s; next nil if s.empty?; x = __m.pages[s]; next x if x; k = __nfc.call(s); __m.pages.find {{ |pg| __nfc.call(pg.name) == k }} }}
+__active_path = lambda {{ (__m.respond_to?(:active_path) && __m.active_path) ? __m.active_path.map {{ |e| {{ "id" => e.entityID, "name" => __utf8.call(e.name), "type" => e.typename }} }} : [] }}
+__cam_info = lambda {{ |c, view|
+  vp = (view && view.vpheight > 0) ? (view.vpwidth.to_f / view.vpheight) : 1.5
+  aspect = (c.respond_to?(:aspect_ratio) && c.aspect_ratio.to_f > 0) ? c.aspect_ratio.to_f : vp
+  fov = nil
+  if c.perspective?
+    fov = c.fov.to_f
+    fov = 2.0 * Math.atan(Math.tan(fov * Math::PI / 360.0) / aspect) * 180.0 / Math::PI if c.respond_to?(:fov_is_height?) && !c.fov_is_height?
+  end
+  {{ "eye_mm" => __pt_mm.call(c.eye), "target_mm" => __pt_mm.call(c.target), "up" => c.up.to_a.map {{ |v| v.round(5) }}, "perspective" => c.perspective? ? true : false, "fov" => fov ? fov.round(3) : nil, "height_mm" => c.perspective? ? nil : __to_mm.call(c.height), "aspect" => aspect.round(4) }}
+}}
+__shadow_read = lambda {{
+  si = __m.shadow_info
+  sd = si["SunDirection"]
+  sd_a = sd ? sd.to_a.map {{ |v| v.to_f }} : nil
+  elev = nil; az = nil
+  if sd_a && sd_a.size == 3
+    sz = [[sd_a[2], -1.0].max, 1.0].min
+    elev = (Math.asin(sz) * 180.0 / Math::PI).round(3)
+    az = ((Math.atan2(sd_a[0], sd_a[1]) * 180.0 / Math::PI) % 360.0).round(3)
+  end
+  st = si["ShadowTime"]
+  local_iso = st.respond_to?(:utc) ? st.utc.strftime("%Y-%m-%dT%H:%M:%S") : st.to_s
+  {{ "display" => si["DisplayShadows"] ? true : false, "latitude" => si["Latitude"], "longitude" => si["Longitude"], "north_angle" => si["NorthAngle"], "display_north" => si["DisplayNorth"] ? true : false, "tz_offset" => si["TZOffset"], "daylight_savings" => si["DaylightSavings"] ? true : false, "time_local_iso" => local_iso, "dark" => si["Dark"], "light" => si["Light"], "use_sun_for_all_shading" => si["UseSunForAllShading"] ? true : false, "sun_direction" => sd_a ? sd_a.map {{ |v| v.round(5) }} : nil, "sun_elevation_deg" => elev, "sun_azimuth_deg" => az }}
+}}
+{body}
+puts({sentinel_lit} + JSON.generate(__res))
+nil"#
+    )
 }
 
-export function buildGetHierarchy(params) {
-  return wrapRuby(params, `
+pub fn build_get_hierarchy(params: &Value) -> String {
+    wrap_ruby(
+        params,
+        r#"
 max_depth = [[(__p['max_depth'] || 2).to_i, 1].max, 8].min
 max_nodes = [[(__p['max_nodes'] || 200).to_i, 1].max, 500].min
 inc_hidden = __p['include_hidden'] != false
@@ -132,11 +140,14 @@ __res = {
   'truncated' => truncated,
   'nodes' => nodes
 }
-`);
+"#,
+    )
 }
 
-export function buildFindEntities(params) {
-  return wrapRuby(params, `
+pub fn build_find_entities(params: &Value) -> String {
+    wrap_ruby(
+        params,
+        r#"
 name_pat = __p['name'] && !__p['name'].to_s.empty? ? Regexp.new(__nfc.call(__p['name']), Regexp::IGNORECASE) : nil
 tag_pat  = __p['tag'] && !__p['tag'].to_s.empty? ? Regexp.new(__nfc.call(__p['tag']), Regexp::IGNORECASE) : nil
 def_pat  = __p['definition'] && !__p['definition'].to_s.empty? ? Regexp.new(__nfc.call(__p['definition']), Regexp::IGNORECASE) : nil
@@ -162,8 +173,7 @@ get_targets = lambda do |ents, defn|
   elsif want_type == 'SectionPlane'
     ents.grep(Sketchup::SectionPlane)
   else
-    list = defn ? (kids_cache[defn] ||= ents.grep(Sketchup::Group) + ents.grep(Sketchup::ComponentInstance)) : (ents.grep(Sketchup::Group) + ents.grep(Sketchup::ComponentInstance) + ents.grep(Sketchup::SectionPlane))
-    list
+    defn ? (kids_cache[defn] ||= ents.grep(Sketchup::Group) + ents.grep(Sketchup::ComponentInstance)) : (ents.grep(Sketchup::Group) + ents.grep(Sketchup::ComponentInstance) + ents.grep(Sketchup::SectionPlane))
   end
 end
 
@@ -201,7 +211,6 @@ in_box = lambda do |bb|
     mx[2] < within[2].to_f || mn[2] > within[5].to_f)
 end
 
-# BFS/DFS with definition child caching and early stop at limit/max_scan
 walk = lambda do |ents, defn, tr, path, depth|
   targets = get_targets.call(ents, defn)
   targets.each do |e|
@@ -267,11 +276,14 @@ __res = {
   'active_edit_path' => __active_path.call,
   'items' => items
 }
-`);
+"#,
+    )
 }
 
-export function buildInspectEntity(params) {
-  return wrapRuby(params, `
+pub fn build_inspect_entity(params: &Value) -> String {
+    wrap_ruby(
+        params,
+        r#"
 id = __p['entity_id'].to_i
 e = __m.find_entity_by_id(id)
 raise ArgumentError, "Entity id #{id} not found" unless e
@@ -357,11 +369,14 @@ if __p['include_attributes'] && e.attribute_dictionaries
   info['attributes'] = attrs
 end
 __res = info
-`);
+"#,
+    )
 }
 
-export function buildListScenes(params) {
-  return wrapRuby(params, `
+pub fn build_list_scenes(params: &Value) -> String {
+    wrap_ruby(
+        params,
+        r#"
 pat = __p['filter'] && !__p['filter'].to_s.empty? ? Regexp.new(__nfc.call(__p['filter']), Regexp::IGNORECASE) : nil
 inc_cam = __p['include_camera'] != false
 inc_tags = __p['include_hidden_tags'] == true
@@ -398,11 +413,14 @@ __res = {
   'active_scene' => sel ? __utf8.call(sel.name) : nil,
   'scenes' => out
 }
-`);
+"#,
+    )
 }
 
-export function buildManageScene(params) {
-  return wrapRuby(params, `
+pub fn build_manage_scene(params: &Value) -> String {
+    wrap_ruby(
+        params,
+        r#"
 action = __p['action'].to_s
 name = __p['name'].to_s.strip
 raise ArgumentError, 'name is required' if name.empty?
@@ -451,11 +469,14 @@ when 'delete'
 else
   raise ArgumentError, "Unsupported action '#{action}' (use activate, create, update, delete)"
 end
-`);
+"#,
+    )
 }
 
-export function buildSetCamera(params) {
-  return wrapRuby(params, `
+pub fn build_set_camera(params: &Value) -> String {
+    wrap_ruby(
+        params,
+        r#"
 view = __m.active_view
 dir_map = {
   'iso'    => [-1.0, -1.0, 0.85],
@@ -526,7 +547,6 @@ else
   tgt = Geom::Point3d.new(__p['target'][0].to_f.mm, __p['target'][1].to_f.mm, (__p['target'][2] || 0).to_f.mm)
   up_a = __p['up'].is_a?(Array) ? __p['up'] : [0, 0, 1]
   up = Geom::Vector3d.new(up_a[0].to_f, up_a[1].to_f, up_a[2].to_f)
-  # Avoid degenerate up vector parallel to view direction
   dir = tgt - eye
   up = Y_AXIS if dir.length > 1e-6 && dir.parallel?(up)
   cam = Sketchup::Camera.new(eye, tgt, up)
@@ -541,11 +561,14 @@ else
   view.invalidate
   __res = __cam_info.call(view.camera, view)
 end
-`);
+"#,
+    )
 }
 
-export function buildSetVisibility(params) {
-  return wrapRuby(params, `
+pub fn build_set_visibility(params: &Value) -> String {
+    wrap_ruby(
+        params,
+        r#"
 changed_tags = []
 missing_tags = []
 changed_ents = 0
@@ -650,11 +673,14 @@ __res = {
   'changed_entities' => changed_ents,
   'missing_ids' => missing_ids
 }
-`);
+"#,
+    )
 }
 
-export function buildSetShadowInfo(params) {
-  return wrapRuby(params, `
+pub fn build_set_shadow_info(params: &Value) -> String {
+    wrap_ruby(
+        params,
+        r#"
 si = __m.shadow_info
 si['DisplayShadows'] = (__p['display'] ? true : false) if __p.key?('display')
 si['Latitude'] = __p['latitude'].to_f if __p.key?('latitude')
@@ -668,19 +694,21 @@ si['Light'] = [[__p['light'].to_i, 0].max, 100].min if __p.key?('light')
 si['UseSunForAllShading'] = (__p['use_sun_for_all_shading'] ? true : false) if __p.key?('use_sun_for_all_shading')
 
 if __p['time_iso'] && !__p['time_iso'].to_s.strip.empty?
-  m = __p['time_iso'].to_s.strip.match(/\\A(\\d{4})-(\\d{2})-(\\d{2})[T ](\\d{2}):(\\d{2})(?::(\\d{2}))?/)
+  m = __p['time_iso'].to_s.strip.match(/\A(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?/)
   raise ArgumentError, "time_iso must be YYYY-MM-DDTHH:MM(:SS) local solar time, got: #{__p['time_iso']}" unless m
-  # SketchUp ShadowTime encodes the local solar clock time in UTC fields.
   si['ShadowTime'] = Time.utc(m[1].to_i, m[2].to_i, m[3].to_i, m[4].to_i, m[5].to_i, (m[6] || 0).to_i)
 end
 
 __m.active_view.invalidate
 __res = __shadow_read.call
-`);
+"#,
+    )
 }
 
-export function buildCaptureViews(params) {
-  return wrapRuby(params, `
+pub fn build_capture_views(params: &Value) -> String {
+    wrap_ruby(
+        params,
+        r#"
 views = Array(__p['views'])
 raise ArgumentError, 'views must be a non-empty list' if views.empty?
 out_dir = __p['output_dir'].to_s
@@ -859,7 +887,6 @@ begin
       label = "view_#{idx + 1}" if label.empty?
     end
 
-    # Optional per-view tag visibility overrides
     if spec['solo_tags'].is_a?(Array) && !spec['solo_tags'].empty?
       keep = { __m.layers[0] => true }
       spec['solo_tags'].each { |tn| t = __find_tag.call(tn); keep[t] = true if t }
@@ -869,13 +896,12 @@ begin
     Array(spec['show_tags']).each { |tn| t = __find_tag.call(tn); if t && !t.visible?; t.visible = true; layers_dirty = true; end }
     Array(spec['hide_tags']).each { |tn| t = __find_tag.call(tn); if t && t != __m.layers[0] && t.visible?; t.visible = false; layers_dirty = true; end }
 
-    # Optional per-view shadow time override (great for sunlight sequences)
     if spec.key?('display_shadows')
       __m.shadow_info['DisplayShadows'] = spec['display_shadows'] ? true : false
       shadows_dirty = true
     end
     if spec['shadow_time_iso'] && !spec['shadow_time_iso'].to_s.empty?
-      sm = spec['shadow_time_iso'].to_s.strip.match(/\\A(\\d{4})-(\\d{2})-(\\d{2})[T ](\\d{2}):(\\d{2})(?::(\\d{2}))?/)
+      sm = spec['shadow_time_iso'].to_s.strip.match(/\A(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?/)
       raise ArgumentError, "Invalid shadow_time_iso: #{spec['shadow_time_iso']}" unless sm
       __m.shadow_info['DisplayShadows'] = true unless spec.key?('display_shadows')
       __m.shadow_info['ShadowTime'] = Time.utc(sm[1].to_i, sm[2].to_i, sm[3].to_i, sm[4].to_i, sm[5].to_i, (sm[6] || 0).to_i)
@@ -886,7 +912,7 @@ begin
     k = max_size.to_f / [vw, vh, 1].max
     w = [(vw * k).round, 16].max
     h = [(vh * k).round, 16].max
-    safe = label.gsub(/[\\\\\\/:*?"<>|\\s]+/, '_')[0, 48]
+    safe = label.gsub(/[\\\/:*?"<>|\s]+/, '_')[0, 48]
     safe = "view_#{idx + 1}" if safe.empty?
     fp = File.join(out_dir, format('%02d_%s.%s', idx + 1, safe, ext))
     opts = { :filename => fp, :width => w, :height => h, :antialias => true }
@@ -905,11 +931,14 @@ ensure
   view.invalidate
 end
 __res = { 'count' => captures.size, 'restored' => true, 'captures' => captures }
-`);
+"#,
+    )
 }
 
-export function buildEditMaterial(params) {
-  return wrapRuby(params, `
+pub fn build_edit_material(params: &Value) -> String {
+    wrap_ruby(
+        params,
+        r#"
 name = __p['material'].to_s.strip
 raise ArgumentError, 'material name is required' if name.empty?
 mat = __find_mat.call(name)
@@ -981,11 +1010,14 @@ __res = {
   'applied_count' => applied,
   'cleared_inner_faces' => cleared
 }
-`);
+"#,
+    )
 }
 
-export function buildFixGeometry(params) {
-  return wrapRuby(params, `
+pub fn build_fix_geometry(params: &Value) -> String {
+    wrap_ruby(
+        params,
+        r#"
 action = __p['action'].to_s
 case action
 when 'orient_faces'
@@ -1019,7 +1051,6 @@ when 'orient_faces'
     seen_def[d] = true
     faces = d.entities.grep(Sketchup::Face)
     next if faces.empty?
-    # Orient connected faces consistently from the largest face
     visited = {}
     faces.sort_by { |f| -f.area }.each do |seed|
       next if visited[seed]
@@ -1041,7 +1072,6 @@ when 'orient_faces'
         end
       end
     end
-    # If manifold and signed volume is negative, flip all faces outwards
     if e.respond_to?(:manifold?) && e.manifold?
       vol = 0.0
       faces.each do |f|
@@ -1165,11 +1195,14 @@ when 'import_file'
 else
   raise ArgumentError, "Unsupported action '#{action}' (use orient_faces, copy, explode, import_file)"
 end
-`);
+"#,
+    )
 }
 
-export function buildSaveModelVersioned(params) {
-  return wrapRuby(params, `
+pub fn build_save_model_versioned(params: &Value) -> String {
+    wrap_ruby(
+        params,
+        r#"
 fp = __p['path'].to_s.strip
 ver_s = __p['version'].to_s.strip
 FileUtils.mkdir_p(File.dirname(fp)) unless fp.empty?
@@ -1193,11 +1226,14 @@ __res = {
   'size_bytes' => File.size(actual),
   'requested_version' => ver_s.empty? ? 'current' : ver_s
 }
-`);
+"#,
+    )
 }
 
-export function buildSyncUndo() {
-  return wrapRuby({}, `
+pub fn build_sync_undo() -> String {
+    wrap_ruby(
+        &serde_json::json!({}),
+        r#"
 used = if Sketchup.respond_to?(:undo)
   Sketchup.undo
   'Sketchup.undo'
@@ -1206,15 +1242,18 @@ else
   'editUndo:'
 end
 __res = { 'ok' => true, 'method' => used, 'modified' => __m.modified? ? true : false }
-`);
+"#,
+    )
 }
 
-export function buildReadShadowSun() {
-  return wrapRuby({}, `__res = __shadow_read.call`);
+pub fn build_read_shadow_sun() -> String {
+    wrap_ruby(&serde_json::json!({}), "__res = __shadow_read.call")
 }
 
-export function buildExportObjWithOptions(params) {
-  return wrapRuby(params, `
+pub fn build_export_obj_with_options(params: &Value) -> String {
+    wrap_ruby(
+        params,
+        r#"
 fp = __p['path'].to_s
 raise ArgumentError, 'path is required' if fp.empty?
 FileUtils.mkdir_p(File.dirname(fp))
@@ -1230,7 +1269,6 @@ opts = {
 ok = false
 __m.start_operation('MCP: export_for_render (doublesided)', true)
 begin
-  # Reuse SU MCP Bridge material baking if available so inherited textures export cleanly
   baked = KhuongDoan::SuMcp.respond_to?(:bake_materials) ? KhuongDoan::SuMcp.bake_materials(__m) : 0
   ok = __m.export(fp, opts)
 ensure
@@ -1238,5 +1276,6 @@ ensure
 end
 raise IOError, "SketchUp failed to export OBJ to #{fp}" unless ok && File.exist?(fp)
 __res = { 'ok' => true, 'obj' => fp, 'size_bytes' => File.size(fp), 'faces_given_inherited_material' => baked, 'doublesided_faces' => opts[:doublesided_faces] }
-`);
+"#,
+    )
 }

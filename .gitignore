@@ -2,5 +2,7 @@
 /skills/agent-creator-mac/mcp/photoshop/node_modules/
 /skills/agent-creator-mac/mcp/autocad/.venv/
 /skills/agent-creator-mac/mcp/autocad/bridge/dist/
+/skills/agent-creator-mac/mcp/sketchup/target/
+/skills/agent-creator-mac/mcp/sketchup/dist/
 __pycache__/
 *.pyc

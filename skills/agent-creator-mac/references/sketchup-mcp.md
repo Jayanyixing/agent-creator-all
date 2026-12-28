@@ -1,39 +1,63 @@
-# SketchUp MCP 建模、多视角审图与验收
+# SketchUp MCP 无头 + 桌面双引擎建模、多视角审图与验收
 
-在 macOS 上通过 [2ez4gcx/sketchup-mcp](https://github.com/2ez4gcx/sketchup-mcp)（推荐 **v1.10.0+**，带本机 `token_<port>.txt` 鉴权）与技能内置的零依赖增强入口 [enhanced.mjs](../mcp/sketchup/enhanced.mjs) 控制本机 SketchUp 桌面版。服务经 `127.0.0.1:9876` 与 SketchUp Ruby 扩展 **SU MCP Bridge** 通信。设置 `SKETCHUP_MCP_ENHANCED=0` 可回退到上游原版工具。
+在 macOS 上通过技能内置的原生 **Rust 双引擎 MCP**（[mcp/sketchup/](../mcp/sketchup/)，`sketchup-mcp-rs v2.0.0`，安装至 `~/.local/bin/sketchup-mcp-rs`）统一操作 SketchUp：
+
+1. **无头引擎（`skp_headless_*`，无需打开桌面 SketchUp）**：运行时动态 `dlopen` 本机已安装最新版 `SketchUp.app` 内的官方 `SketchUpAPI.framework`（arm64 原生 C API 14.0），带按 `(path, size, mtime)` 失效的只读模型热缓存，不开软件即可毫秒级读取 `.skp` 元数据/容器审计/缩略图、场景、标签/材质/组件定义、层级结构树、NFC 正则实体检索、无头导出 Blender 就绪 OBJ/MTL/贴图/相机/灯光/日光 JSON，以及旧版 SKP 转存与修复清理。
+2. **桌面实时引擎（`127.0.0.1:9876`）**：懒加载对接上游 [2ez4gcx/sketchup-mcp](https://github.com/2ez4gcx/sketchup-mcp)（推荐 **v1.10.0+**，带 `token_<port>.txt` 鉴权）+ 12 项高频建筑增强工具（结构树、实体检索、构件深查、百场景过滤与无动画切换、自由相机/局部聚焦、标签显隐、日照时刻读写、批量多视角 JPEG/PNG 截图、材质贴图/清子面、反面修复与无弹窗导 CAD）。仅调用 `skp_headless_*` 时**不会拉起 Node 或连接桌面端**；设置 `SKETCHUP_MCP_ENHANCED=0` 可回退到上游原版。
 
 ---
 
-## 1. 首次配置与连接
+## 1. 首次编译与配置
 
-1. **安装上游 SketchUp MCP（v1.10.0+）**：从 [2ez4gcx/sketchup-mcp Releases](https://github.com/2ez4gcx/sketchup-mcp/releases) 下载并校验 `.mcpb`（本质为 ZIP），解包到固定目录（推荐 `~/.local/share/sketchup-mcp/`），确保 `server/index.mjs` 与 `bridge/su_mcp.rb` 存在。
-2. **安装或更新 SketchUp 扩展**：调用 `install_sketchup_bridge`（可用 `versions: ["2026"]` 限定年份），或在 SketchUp 扩展管理器安装同版 `su_mcp-*.rbz`，随后**完全退出并重启 SketchUp**（或确认 **Extensions → SU MCP Bridge → Status** 显示为最新版且开启 `Require access token`）。
-3. **注册增强入口（零 `npm install` 依赖）**：将各客户端的 `sketchup` MCP 入口指向已安装技能目录下的 `$skill_dir/mcp/sketchup/enhanced.mjs`，并设置 `SKETCHUP_MCP_TIMEOUT=600`（大模型导出 OBJ 需 3–5 分钟）。若上游不在默认路径 `~/.local/share/sketchup-mcp/server/index.mjs`，通过环境变量 `SKETCHUP_MCP_UPSTREAM` 或参数 `--upstream <绝对路径>` 指定。完整多客户端命令见[客户端配置](client-setup.md#mcp-注册)。
+1. **编译并安装 Rust 双引擎二进制**（需本机 Rust 工具链 `rustc`/`cargo` 与已安装的 `/Applications/SketchUp YYYY/SketchUp.app`）：
+   ```bash
+   bash "$skill_dir/mcp/sketchup/build_and_install.sh"
+   ```
+   产物自动安装到 `~/.local/bin/sketchup-mcp-rs` 与 `$skill_dir/mcp/sketchup/dist/sketchup-mcp-rs`。运行时自动探测最新年份 `/Applications/SketchUp YYYY/.../SketchUpAPI.framework/SketchUpAPI`（可用环境变量 `SKETCHUP_API_FRAMEWORK` 覆盖）。
+2. **安装上游桌面桥接（仅桌面实时编辑需要，v1.10.0+）**：从 [2ez4gcx/sketchup-mcp Releases](https://github.com/2ez4gcx/sketchup-mcp/releases) 解包 `.mcpb` 至 `~/.local/share/sketchup-mcp/`，调用 `install_sketchup_bridge`（或手动安装同版 `su_mcp-*.rbz`）并重启 SketchUp，确认 **Extensions → SU MCP Bridge → Status** 为最新版且开启 `Require access token`。
+3. **注册客户端 MCP**：将各客户端的 `sketchup` MCP `command` 直接指向 `/Users/<user>/.local/bin/sketchup-mcp-rs`（详见[客户端配置](client-setup.md#mcp-注册)），配置 `SKETCHUP_MCP_TIMEOUT=600` 与 `SKETCHUP_MCP_UPSTREAM=~/.local/share/sketchup-mcp/server/index.mjs`。
 4. **开工连接检查**：
-   - 未打开 SketchUp 时，可先调用 `ensure_sketchup(path="/abs/target.skp")` 直接拉起本机最新版 SketchUp 并打开目标文件（跳过欢迎页），等待 `9876` 端口就绪。
-   - 随后调用 `ping` 与 `model_info` 核对版本、活动模型完整路径与 `modified` 状态；用户提到选中构件时加查 `selection_info`。若同时开了多个 SketchUp 窗口，始终以 `model_info` 返回的完整路径为准。
+   - **纯查图/审计/转存/导出 OBJ**：直接调 `skp_headless_info` / `skp_headless_scenes` / `skp_headless_find` / `skp_headless_export_obj` / `skp_headless_save_version`，**不需要先开桌面 SketchUp**。
+   - **需要桌面交互建模或视口截图**：未打开 SketchUp 时调用 `ensure_sketchup(path="/abs/target.skp")` 直接拉起本机最新版 SketchUp 打开目标文件并等待 `9876` 端口就绪；随后调用 `ping` 与 `model_info` 核对版本、完整路径与 `modified` 状态。
 
 ---
 
-## 2. 场景分流：建筑改版 vs 室内精装算量
+## 2. 无头引擎工具与 CLI 速查（`skp_headless_*`，零桌面依赖）
+
+凡磁盘上已有 `.skp` 文件的只读查询、检索、审计、版本降级或 Blender 交接，**优先走无头引擎**（同一模型连续查询命内存热缓存，534 万面大模型场景列表仅 `0.4 ms`、结构树 `0.2 ms`）：
+
+| 无头 MCP 工具 | 等价 CLI 子命令（`sketchup-mcp-rs ...`） | 核心能力 |
+| :--- | :--- | :--- |
+| `skp_headless_info` | `info <file.skp>` / `audit <file.skp>` | 一次返回 `.skp` 文件头/ZIP 容器 CRC 与 SHA-256 审计（可选提取内嵌 PNG 缩略图）+ C API 版本、单位、全局包围盒（mm）、实体统计、活动相机与 `ShadowInfo` 太阳角 |
+| `skp_headless_scenes` | `scenes <file.skp> [--filter R]` | 列出场景、激活标记、保存标志位、隐藏标签及完整相机参数（自动换算垂直 FOV） |
+| `skp_headless_tags_materials` | `tags <file.skp> [--include-definitions]` | 列出全部标签（含标签文件夹路径、有效可见性与递归实体计数）、材质（RGB、透明度、贴图物理毫米尺寸）及可选组件定义统计 |
+| `skp_headless_hierarchy` | `hierarchy <file.skp> [--max-depth N]` | 毫秒级群组与组件实例层级树，含 `entity_id`、`persistent_id`、标签、锁定状态与世界包围盒（mm） |
+| `skp_headless_find` | `find <file.skp> [--name R] [--tag R]` | NFC 规范化递归正则检索（名称/标签/组件定义/实体类型/3D 包围盒），20 万节点级检索数百毫秒完成 |
+| `skp_headless_export_obj` | `export-obj <file.skp> --folder <DIR>` | 原生三角化导出 Blender 就绪 `<name>.obj`（米、Y-up、正确处理镜像变换与继承材质/UV）、`<name>.mtl` + 内嵌贴图、`<name>_cameras.json`、`<name>_lights.json` 与 `<name>_sun.json`；支持按指定 `scene` 过滤可见性及 `doublesided_faces` |
+| `skp_headless_save_version` | `save-version <in.skp> <out.skp> --version V` | 无需开桌面软件即可转存旧版 SKP（`2020`/`2018`/`2017`/`8`/`2021`/`current`），可选串联 `fix_errors`、`orient_faces`、`purge_unused` 并回读文件头核验 |
+
+---
+
+## 3. 桌面实时场景分流：建筑改版 vs 室内精装算量
 
 上游 MCP 内置了室内精装 18 码标签体系（`FL-01`、`WL-01`、`SK-01`…），但**切勿盲目套用到所有项目**。开工先分流：
 
 | 任务类型 | 标签与分组规范 | 首选工具集 |
 | :--- | :--- | :--- |
-| **既有 SKP 改版 / 公建方案 / 场地体块 / 异形构件** | **严格沿用原模型标签与楼层分组**，不强行新建 `FL-01` 等室内算量码；只守底线：**原始边面一律留在 `Untagged`，群组/组件挂标签，法线朝外一致** | `get_hierarchy`、`find_entities`、`inspect_entity`、`list_scenes`、`manage_scene`、`set_camera`、`set_visibility`、`capture_views`、`edit_material`、`fix_geometry`、`create_box` / `create_shape`、`run_ruby` |
-| **室内精装从零建模 / 工程量清单（BOQ） / 室内审图** | 采用 `<CODE>-<NN> <规格说明>` 体系（一标签 = 一规格 = 一条清单项）；房间为无标签命名群组，跨楼层按楼层群组嵌套 | `setup_tags`、`create_room`、`insert_furniture` / `furnish_room`、`interior_takeoff`（支持 `by_room` 与 `compare_with` 对比）、`check_design`、`create_scenes` |
-| **三维转二维 CAD 图块 / 客户网页漫游** | 保持构件独立成组/组件并有清晰名称或标签 | `plan_symbols`（含 `ceiling: true` 吊顶平面与 `building: true` 墙柱门窗）、`elevation_symbols`、`export_web_walk` |
+| **既有 SKP 改版 / 公建方案 / 场地体块 / 异形构件** | **严格沿用原模型标签与楼层分组**，不强行新建 `FL-01` 等室内算量码；只守底线：**原始边面一律留在 `Untagged`，群组/组件挂标签，法线朝外一致** | 先用 `skp_headless_*` 盘点，桌面端用 `get_hierarchy`、`find_entities`、`inspect_entity`、`list_scenes`、`manage_scene`、`set_camera`、`set_visibility`、`capture_views`、`edit_material`、`fix_geometry`、`create_box` / `create_shape`、`run_ruby` |
+| **室内精装从零建模 / 工程量清单（BOQ） / 室内审图** | 采用 `<CODE>-<NN> <规格说明>` 体系（一标签 = 一规格 = 一条清单项）；房间为无标签命名群组，跨楼层按楼层群组嵌套 | `setup_tags`、`create_room`、`insert_furniture` / `furnish_room`、`interior_takeoff`（支持 `by_room` 与 `compare_with`）、`check_design`、`create_scenes` |
+| **三维转二维 CAD 图块 / 客户网页漫游** | 保持构件独立成组/组件并有清晰名称或标签 | `plan_symbols`（含 `ceiling: true` 与 `building: true`）、`elevation_symbols`、`export_web_walk` |
 
 ---
 
-## 3. 工具路由速查（避免滥用 `run_ruby`）
+## 4. 桌面工具路由速查（避免滥用 `run_ruby`）
 
 日常操作优先用专用工具，把 `run_ruby` 留给复杂曲面、布尔/放样或自定义批处理：
 
 | 需求 | 首选工具 | 关键要点 |
 | :--- | :--- | :--- |
-| 浏览模型楼层/群组树 | `get_hierarchy` | 只读，不标脏模型，不进 Undo 栈 |
+| 磁盘 `.skp` 盘点/检索/审计/降版本/无头导 OBJ | `skp_headless_*` | 不开桌面 SketchUp，带内存热缓存，秒级完成 |
+| 浏览运行中模型楼层/群组树 | `get_hierarchy` | 只读，不标脏模型，不进 Undo 栈 |
 | 按名称/标签/类型/包围盒找构件 | `find_entities` | 自动 NFC 规范化，兼容 macOS 中文名 |
 | 查单个构件尺寸、实体状态与子面材质 | `inspect_entity` | 直接暴露 `inner_face_materials`，一眼看出组材质为何被子面遮盖 |
 | 查已有场景列表与相机 | `list_scenes` | 支持 `filter` 正则过滤（适配百场景建筑大模型） |
@@ -43,15 +67,15 @@
 | 读写地理位置、真北与日照时刻 | `set_shadow_info` | 正确处理 SketchUp UTC 太阳钟偏移，直接返回太阳高度角与方位角 |
 | **一次调用批量多视角审图/出序列图** | `capture_views` | 1–8 视角合并单次往返，默认 JPEG 提速省 token，支持单视角临时标签/阴影覆写并自动无损还原视口 |
 | 材质贴图、透明度、强制清子面材质 | `edit_material` | 支持 `alpha`、`texture_path`、`texture_width_mm` 与 `clear_inner_face_materials: true` |
-| 反面修复、阵列/镜像复制、炸开、无弹窗导 CAD | `fix_geometry` | `orient_faces` 闭环修复 `check_model` 检出的反面实体；`import_file` 自动关摘要弹窗并预警大坐标 |
+| 反面修复、阵列/镜像复制、炸开、无弹窗导 CAD | `fix_geometry` | `orient_faces` 闭环修复反面实体；`import_file` 自动关摘要弹窗并预警大坐标 |
 | 模型体检与清理 | `check_model` / `purge_unused` | 交付前必跑，定位未编组裸面、裸面挂标签、反面实体、重叠重复件与超大贴图 |
-| 安全保存与旧版 SKP 交付 | `save_model` | 自动建父目录、校验落盘字节数并回读 `.skp` 头版本；支持 `version: "2021" / "2020" / "2018"` 等 |
+| 安全保存与旧版 SKP 交付 | `save_model` / `skp_headless_save_version` | 自动建父目录、校验落盘字节数并回读 `.skp` 头版本；支持 `"2021"` / `"2020"` / `"2018"` 等 |
 | 导出默认效果图底图（未指定 Blender 时） | `capture_views` / `export_png` | 导出定稿机位高清底图，交由当前宿主 Agent 原生生图能力（如 Antigravity 自带 Nano Banana）渲染 |
-| 导出 Blender 渲染包（指定 Blender 时） | `export_for_render` | 默认 `blender_script: false`（交由 `scripts/blender_render.py` 处理），自动写出 `<name>_sun.json` 同步日光 |
+| 导出 Blender 渲染包（指定 Blender 时） | `skp_headless_export_obj` / `export_for_render` | 磁盘已定稿 `.skp` 可直接无头导出 OBJ/MTL/相机/灯光/`_sun.json` 送入 `scripts/blender_render.py`；桌面未保存修改走 `export_for_render` |
 
 ---
 
-## 4. 建筑分析图在 SketchUp 中的操作规程
+## 5. 建筑分析图在 SketchUp 中的操作规程
 
 配合 [建筑分析图制作规范](../SKILL.md#建筑分析图制作规范)，用 SketchUp 生产分析底图时遵循以下规程：
 
@@ -67,7 +91,7 @@
 
 ---
 
-## 5. SketchUp Ruby API 实战避坑（使用 `run_ruby` 时必读）
+## 6. SketchUp Ruby API 实战避坑（使用 `run_ruby` 时必读）
 
 1. **单位铁律**：专用 MCP 工具的长度输入全部为 **mm**；`run_ruby` 内 Ruby API 内部单位为 **英寸**，长度一律写 `3600.mm`、`3.6.m`，读回一律用 `.to_mm`，禁止裸数字。
 2. **只读查询必传 `undo_step: false`**：`run_ruby` 默认 `undo_step: true`，纯查询/切视角脚本不关会塞满 Undo 栈并把 `model.modified?` 标脏。
@@ -76,12 +100,12 @@
 5. **编辑上下文陷阱**：用户双击进入某群组时，`model.active_entities` 不是顶层且坐标处于局部坐标系（需 `model.edit_transform`）。写脚本前核对 `active_edit_path`。
 6. **macOS 中文名 NFD/NFC 陷阱**：`model.layers["名称"]` / `model.materials["名称"]` 为精确字节匹配，查找已有名称请按 `.unicode_normalize(:nfc)` 比较。
 7. **组材质被子面遮盖**：SketchUp 中面级材质优先级高于组材质；给整组换材质无效时，用 `edit_material(..., clear_inner_face_materials: true)` 清理子面材质后再赋组材质。
-8. **太阳钟时间（`ShadowTime`）陷阱**：SketchUp 将**当地太阳时**装在 `Time` 的 **UTC 字段**中（如北京时间 14:35 存为 `14:35 UTC`，在 `+0800` 系统直接 `.to_s` 会显示成 `22:35 +0800`）。读取请用 `.utc`，写入请用 `Time.utc(y, m, d, hh, mm, ss)`，或直接使用 `set_shadow_info`。
+8. **太阳钟时间（`ShadowTime`）陷阱**：SketchUp 将**当地太阳时**装在 `Time` 的 **UTC 字段**中（如北京时间 14:35 存为 `14:35 UTC`）。读取请用 `.utc`，写入请用 `Time.utc(y, m, d, hh, mm, ss)`，或直接使用 `set_shadow_info`。
 9. **新建组件避坑**：在群组内建形再调用 `group.to_component`，不要向裸 `definitions.add` 填几何（易触发 deleted Entities 异常）；`add_faces_from_mesh` 须传三角形并手动柔化边线。
 
 ---
 
-## 6. 建模与 L1–L4 分级验收
+## 7. 建模与 L1–L4 分级验收
 
 交付可编辑 `.skp` 或跨软件交接前，按以下四级门禁执行并如实汇报（未执行不写通过）：
 
@@ -90,16 +114,16 @@
   - 核查并清零本轮引入的 `raw_top_faces`（顶层裸面）、`raw_tagged`（原始边面挂标签）、`inside_out`（反面实体，可用 `fix_geometry(action="orient_faces")` 修正）、`duplicates`（同位重叠件）；
   - 复核 `mixed_orientation`、`heavy_textures`、`untagged_geometry`；正式交付前按需执行 `purge_unused` 瘦身。
   - 若为室内精装/算量任务，加跑 `check_design` 与 `interior_takeoff` 核对净高、门宽、碰撞与房面积差。
-- **L3 落盘、重开回读与版本实测**：
-  - 新文件或副本用 `save_model(path="/abs/new.skp")`（涉及旧版交付传 `version` 如 `"2021"` / `"2020"` / `"2018"`）；原位保存前先确认活动模型完整路径。
-  - 在磁盘最终路径运行静态审计脚本校验文件头、实际版本与 ZIP 容器完整性：
+- **L3 落盘、无头回读与版本实测**：
+  - 新文件或副本用 `save_model(path="/abs/new.skp")`（涉及旧版交付传 `version` 或用 `skp_headless_save_version`）；原位保存前先确认活动模型完整路径。
+  - 在磁盘最终路径运行无头校验（推荐原生 Rust `skp_headless_info` 或 CLI `sketchup-mcp-rs audit` / `scripts/skp_audit.py`）核对文件头、实际版本、ZIP 容器完整性、场景数、包围盒与缩略图：
     ```bash
-    python3 "$skill_dir/scripts/skp_audit.py" "/abs/delivery.skp" --expected-version 2021+ --require-thumbnail
+    sketchup-mcp-rs audit "/abs/delivery.skp" --expected-version 2021+ --require-thumbnail
     ```
-  - 用 `open_model` 从最终路径**重开**，核对 `model_info`、抽查本轮修改构件的 `inspect_entity`（尺寸、标签、材质），并逐个激活分层/交付场景（`manage_scene(action="activate")`）核对本层构件、跨层楼梯与上下层遮挡。
+  - 桌面端需要进一步逐层核对时，用 `open_model` 重开并抽查 `inspect_entity` 与各交付场景。
 - **L4 多视角视觉交叉审查（`capture_views`）**：
   - 一次调用 `capture_views` 抓取总览轴测 + 分层平面 + 关键立面/剖面 + 本轮改造局部特写，肉眼排查反面发蓝发灰、穿模、悬空、贴图拉伸、文字/剖面错位及遮挡问题。
   - **默认出效果图（未指定 Blender 时）**：先用 `capture_views` 或 `export_png` 输出定稿机位的高清无遮挡底图，直接调用当前宿主 Agent 的原生生图/图生图能力（例如 Antigravity 自带的 Nano Banana / `image-generator`）以底图为几何参考渲染，出图后必须对照原底图核查体量、洞口与透视未被改形。
-  - **指定 Blender 物理渲染**：仅当用户明确要求用 Blender 渲染、需要物理精准光影或交付 `.blend` 时，调用 `export_for_render(folder=..., overwrite=..., blender_script=false, export_sun=true)`（若模型存在难以全清的反面可传 `doublesided_faces=true`），再交由 [blender_render.py](../scripts/blender_render.py) 自动读取 `_cameras.json`、`_lights.json`、`_sun.json` 并用 Apple Silicon Metal GPU 出图；见 [Blender 渲染指南](blender-render.md)。
+  - **指定 Blender 物理渲染**：仅当用户明确要求用 Blender 渲染、需要物理精准光影或交付 `.blend` 时，对已定稿 `.skp` 可直接调用无头 `skp_headless_export_obj`（或桌面未保存状态调用 `export_for_render`），交由 [blender_render.py](../scripts/blender_render.py) 自动读取 `_cameras.json`、`_lights.json`、`_sun.json` 并用 Apple Silicon Metal GPU 出图；见 [Blender 渲染指南](blender-render.md)。
 
-已在 macOS + SketchUp 2026（26.0.428）+ SU MCP Bridge v1.10.0（开启 access token）+ `mcp/sketchup/enhanced.mjs` 实测百场景大型建筑模型巡检、检索、场景管理、日照角度读取、批量多视角 JPEG 截图、原生/旧版 SKP 保存及 `skp_audit.py` 静态校验。
+已在 macOS Apple Silicon + SketchUp 2026（26.0.428，C API 14.0）+ SU MCP Bridge v1.10.0 + `sketchup-mcp-rs v2.0.0` 实测 534 万面 / 1,372 万边 / 112 场景超大型建筑模型无头热缓存秒读（`0.4 ms` 场景 / `0.2 ms` 结构树）、无头旧版转存、无头 OBJ 导出直通 Blender 5.3.0（Metal GPU，坐标误差 `0.00 mm`）及桌面实时双引擎联调。

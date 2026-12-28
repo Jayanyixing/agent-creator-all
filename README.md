@@ -7,9 +7,9 @@
 打通 **AutoCAD · SketchUp · Blender · 建筑分析图 · 方案 PPT · Photoshop 展板** 的一体化工程闭环，内置 GB/T 国标规范、L1–L4 分级验收与自动化交付校验。
 
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon-000000?logo=apple)](https://github.com/Jayanyixing/agent-creator-mac)
+[![Rust](https://img.shields.io/badge/SketchUp%20Engine-Rust%20FFI%20%2B%20SketchUpAPI-DEA584?logo=rust)](#四大-mcp-引擎矩阵)
 [![Clients](https://img.shields.io/badge/Clients-Codex%20%7C%20Antigravity%20%7C%20Claude%20Code%20%7C%20Gemini%20CLI%20%7C%20Hermes-2563EB)](#快速安装与同步)
-[![MCP](https://img.shields.io/badge/MCP-AutoCAD%20%7C%20SketchUp%20%7C%20Blender%20%7C%20Photoshop-059669)](#四大-mcp-引擎矩阵)
-[![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B)](LICENSE)
+[![Visibility](https://img.shields.io/badge/Repository-Private-DC2626)](#测试与许可说明)
 
 [核心能力](#四大-mcp-引擎矩阵) · [工作流路由](#任务路由速查) · [快速安装](#快速安装与同步) · [MCP 配置](#mcp-组件启用指南) · [交付与验收](#自动化验收与交付工具) · [仓库结构](#仓库结构)
 
@@ -34,7 +34,7 @@
 | 软件域 | 注册名 | 技能内置组件 | 核心能力亮点 | 专项指南 |
 | :--- | :--- | :--- | :--- | :--- |
 | **AutoCAD / DXF** | `cad-dxf` | [mcp/autocad/](skills/agent-creator-mac/mcp/autocad/)（13 工具） | **三引擎合一**：`ezdxf` 超时隔离子进程 + macOS 原生 `AcCoreConsole` 无界面转存回读 + 原生 ARM64 `AcMcpBridge.bundle` 实时桌面桥接（免抢焦点、单步 `Cmd+Z` 撤销组、无损选区） | [headless-dxf.md](skills/agent-creator-mac/references/headless-dxf.md) |
-| **SketchUp** | `sketchup` | [mcp/sketchup/](skills/agent-creator-mac/mcp/sketchup/)（零依赖增强层） | 代理上游 `2ez4gcx/sketchup-mcp` v1.10.0+（本机 token 鉴权、房间建模、室内算量、CAD 图块、Web 漫游），**新增 12 项高频建筑工具**：结构树巡检、NFC 实体检索、百场景过滤与无动画切换、自由相机/局部聚焦、标签独显、日照时刻与太阳角读写、**批量多视角 JPEG/PNG 截屏（`capture_views`）**、贴图/子面材质清理、反面修复与无弹窗导 CAD，并增强旧版 SKP 保存与 `_sun.json` 日光导出 | [sketchup-mcp.md](skills/agent-creator-mac/references/sketchup-mcp.md) |
+| **SketchUp** | `sketchup` | [mcp/sketchup/](skills/agent-creator-mac/mcp/sketchup/)（原生 Rust `sketchup-mcp-rs v2.0.0`，59 工具） | **无头 + 桌面双引擎合一**：① **无头 Rust FFI 引擎**（7 工具，动态 `dlopen` 本机 `SketchUpAPI.framework` + 热缓存）：不开软件毫秒级读取 `.skp` 元数据/审计/缩略图、场景、标签与材质、结构树、NFC 实体检索、无头导出 Blender 就绪 OBJ/MTL/贴图/相机/灯光/`_sun.json`、无头旧版转存与修复；② **桌面实时引擎**（懒加载上游 v1.10.0+ 40 工具 + 12 项增强建筑工具，含批量多视角 `capture_views`、自由相机、日照太阳角与反面修复） | [sketchup-mcp.md](skills/agent-creator-mac/references/sketchup-mcp.md) |
 | **Blender 5.2/5.3** | `blender` / `blender_lab` | [scripts/blender_render.py](skills/agent-creator-mac/scripts/blender_render.py) + 32 项子技能 + 12 篇建筑可视化指南 | Apple Silicon **Metal Cycles** 后台渲染、自动同步 SketchUp 相机/灯光/`_sun.json` 日光、sRGB→线性色值与玻璃 Thin Wall 修补；内置 `blender-skills` v2.0.0、`blender-workbench` 实物剖面复核与 `blender-reference-scene` 空间尺寸复刻 | [blender-render.md](skills/agent-creator-mac/references/blender-render.md) |
 | **Photoshop** | `photoshop` | [mcp/photoshop/](skills/agent-creator-mac/mcp/photoshop/)（画布反馈层） | 锁定 `@alisaitteke/photoshop-mcp` 1.7.38 封装 `visual.mjs`，编辑后自动返回整板预览、1:1 局部原尺寸裁图与前后对比，强制交付真实分组与可编辑文字的分层 PSD | [photoshop-mcp.md](skills/agent-creator-mac/references/photoshop-mcp.md) |
 
@@ -49,7 +49,8 @@
 | 2D DXF 新建、查询、批量改图、白纸预览 | `cad-dxf` 无界面引擎（`drawing_*`） | [dxf-qa.md](skills/agent-creator-mac/references/dxf-qa.md) · [gb-drafting-standards.md](skills/agent-creator-mac/references/gb-drafting-standards.md) |
 | 原生 DWG 保留布局/外参改图、读选区、打印 PDF | `cad-dxf` 桌面桥（`autocad_live_*` + `AcMcpBridge.bundle`） | [autocad-operations.md](skills/agent-creator-mac/references/autocad-operations.md) · L1–L4 门禁 |
 | 规则 DXF ↔ DWG 批量互转、无界面 AutoLISP | `autocad_convert` / [dxf_to_dwg.py](skills/agent-creator-mac/scripts/dxf_to_dwg.py) | 只读回读比对单位、布局与实体数 |
-| SketchUp 方案建模、建筑改版、分析图、算量与 SKP 交付 | `sketchup`（上游 v1.10+ + `mcp/sketchup/enhanced.mjs`） | `check_model` + [skp_audit.py](skills/agent-creator-mac/scripts/skp_audit.py) + `capture_views` |
+| SketchUp 无头盘点、审计、检索、降版本与无头导出 OBJ | `sketchup` 无头 Rust 引擎（`skp_headless_*` / `sketchup-mcp-rs` CLI） | 不开桌面软件，534 万面大模型热缓存场景查询 `0.4 ms` · [sketchup-mcp.md](skills/agent-creator-mac/references/sketchup-mcp.md#2-无头引擎工具与-cli-速查skp_headless_零桌面依赖) |
+| SketchUp 桌面方案建模、建筑改版、分析图、算量与 SKP 交付 | `sketchup` 桌面实时引擎（`sketchup-mcp-rs` + 上游 v1.10+） | `check_model` + `skp_headless_info` / `sketchup-mcp-rs audit` + `capture_views` |
 | 建筑/室内效果图与渲染图（**默认**，未指定 Blender 时） | 当前宿主 Agent 原生生图/图生图能力（如 Antigravity 自带 **Nano Banana**）+ SketchUp 定稿机位底图 | 与原 SKP 机位底图逐项比对体量/门窗/透视，严禁改形 · [pipeline-handoff.md](skills/agent-creator-mac/references/pipeline-handoff.md#sketchup--渲染图默认原生生图-vs-blender) |
 | SKP → Blender 导入、Metal Cycles 物理渲染、资产与复刻（指定 Blender 时） | [blender_render.py](skills/agent-creator-mac/scripts/blender_render.py) + `blender-core` / `blender-workbench` | [blender-asset-qa](skills/agent-creator-mac/blender-skills/blender-asset-qa/SKILL.md) · [interchange-qa](skills/agent-creator-mac/blender-skills/blender-interchange-qa/SKILL.md) |
 | 十大建筑分析图（区位/基地/场地/交通/理念/体块/功能/流线/日照/通风采光） | CAD 底图 + SketchUp 固定相机/阴影序列 + Blender / PS | [SKILL.md#建筑分析图制作规范](skills/agent-creator-mac/SKILL.md#建筑分析图制作规范) |
@@ -92,16 +93,16 @@ cd agent-creator-mac
 
 完整的多客户端（Codex / Antigravity / Claude Code / Gemini CLI / Hermes）注册命令与 JSON 片段见 **[客户端配置指南](skills/agent-creator-mac/references/client-setup.md)**。各核心 MCP 的初始化如下：
 
-### 1. SketchUp MCP（上游 v1.10.0+ 搭配内置零依赖增强层）
+### 1. SketchUp Rust 无头 + 桌面双引擎 MCP（`sketchup`）
 
-1. 从 [2ez4gcx/sketchup-mcp Releases](https://github.com/2ez4gcx/sketchup-mcp/releases) 下载 `.mcpb` 并解包至 `~/.local/share/sketchup-mcp/`；
-2. 将同版 `su_mcp.rb` 与 `su_mcp/main.rb` 装入 SketchUp 插件目录（或首次连接后调用 `install_sketchup_bridge`）并重启 SketchUp；
-3. 将客户端的 `sketchup` MCP 指向 `$skill_dir/mcp/sketchup/enhanced.mjs`（**无需 `npm install`**，自动读取 `~/.local/share/sketchup-mcp/server/index.mjs`，设 `SKETCHUP_MCP_TIMEOUT=600`；设 `SKETCHUP_MCP_ENHANCED=0` 可随时回退上游原版）。
-
-```bash
-# 运行内置增强层协议测试（无需启动 SketchUp）
-node --test "<skill_dir>/mcp/sketchup/enhanced.test.mjs"
-```
+1. **编译并安装原生 ARM64 Rust 双引擎**（需本机 Rust 工具链与 `/Applications/SketchUp YYYY/SketchUp.app`）：
+   ```bash
+   bash "<skill_dir>/mcp/sketchup/build_and_install.sh"
+   cargo test --manifest-path "<skill_dir>/mcp/sketchup/Cargo.toml"
+   ```
+   产物安装至 `~/.local/bin/sketchup-mcp-rs`（动态 `dlopen` 本机 `SketchUpAPI.framework`，纯无头工具 `skp_headless_*` 无需 Node 也无需启动桌面 SketchUp）。
+2. **启用桌面实时建模工具（可选，上游 v1.10.0+）**：将 [2ez4gcx/sketchup-mcp](https://github.com/2ez4gcx/sketchup-mcp/releases) 解包至 `~/.local/share/sketchup-mcp/` 并装入 `su_mcp.rb` / `su_mcp/main.rb` 后重启 SketchUp；
+3. 将客户端的 `sketchup` MCP `command` 指向 `~/.local/bin/sketchup-mcp-rs`，配置 `SKETCHUP_MCP_TIMEOUT=600` 与 `SKETCHUP_MCP_UPSTREAM=~/.local/share/sketchup-mcp/server/index.mjs`（设 `SKETCHUP_MCP_ENHANCED=0` 可回退上游原版）。
 
 ### 2. AutoCAD 三引擎 MCP 与原生桌面桥接（`cad-dxf`）
 
@@ -137,7 +138,7 @@ node --test feedback.test.mjs
 
 | 脚本 | 用途 | 示例命令 |
 | :--- | :--- | :--- |
-| [skp_audit.py](skills/agent-creator-mac/scripts/skp_audit.py) | 零依赖审计 `.skp` 文件头、精确版本、2021+ ZIP 容器完整性、`model.dat`、内嵌材质/贴图与缩略图提取 | `python3 skills/agent-creator-mac/scripts/skp_audit.py model.skp --expected-version 2021+ --require-thumbnail` |
+| [sketchup-mcp-rs](skills/agent-creator-mac/mcp/sketchup/) / [skp_audit.py](skills/agent-creator-mac/scripts/skp_audit.py) | 原生 Rust CLI 无头审计/盘点/检索/转存旧版/导出 OBJ（零桌面依赖）及 Python 独立容器审计脚本 | `sketchup-mcp-rs audit model.skp --expected-version 2021+ --require-thumbnail` |
 | [dxf_qa.py](skills/agent-creator-mac/scripts/dxf_qa.py) | 按批准坐标规则校验单份 DXF（`check`）或核对改图允许范围（`diff`） | `python3 skills/agent-creator-mac/scripts/dxf_qa.py check delivery.dxf --rules rules.json` |
 | [dxf_to_dwg.py](skills/agent-creator-mac/scripts/dxf_to_dwg.py) | macOS `AcCoreConsole` 无界面 DXF → DWG 转存，只读重开校验单位/布局/实体数一致才原子替换 | `python3 skills/agent-creator-mac/scripts/dxf_to_dwg.py input.dxf output.dwg --version 2018` |
 | [psd_audit.py](skills/agent-creator-mac/scripts/psd_audit.py) | 审计展板 PSD 真实分组、独立可编辑文字图层，并按每板文字清单清零 `FAIL` | `uv run --with psd-tools python skills/agent-creator-mac/scripts/psd_audit.py board.psd --expected-text labels.txt` |
@@ -171,7 +172,7 @@ agent-creator-mac/
 │   ├── agents/openai.yaml                   # 客户端元数据与默认提示
 │   ├── mcp/
 │   │   ├── autocad/                         # macOS 三引擎 AutoCAD MCP + ARM64 CRX 桌面桥源码
-│   │   ├── sketchup/                        # 零依赖 SketchUp MCP 增强包装（enhanced.mjs / ruby_ops.mjs / 单测）
+│   │   ├── sketchup/                        # 原生 Rust 无头 (SketchUpAPI.framework FFI) + 桌面双引擎 MCP 源码与构建脚本
 │   │   └── photoshop/                       # 画布自动反馈包装（visual.mjs / feedback.mjs / camera.mjs / 单测）
 │   ├── scripts/                             # skp_audit / dxf_qa / dxf_to_dwg / psd_audit / delivery_version / blender_render 等
 │   ├── architecture-ppt-design/             # 建筑方案汇报 PPTX 与客户水印 PDF 子技能
@@ -185,17 +186,17 @@ agent-creator-mac/
 
 ---
 
-## 测试与许可证
+## 测试与许可说明
 
-运行全套自动化测试（无需人工交互，覆盖安装迁移、AutoCAD MCP、SketchUp 增强层、SKP/DXF/PSD 审计、Photoshop 视觉层与交付校验）：
+运行全套自动化测试（无需人工交互，覆盖 Rust 单测、安装迁移、AutoCAD MCP、SketchUp 双引擎、SKP/DXF/PSD 审计、Photoshop 视觉层与交付校验）：
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
 
-- 本项目采用 [MIT](LICENSE) 许可证开源。
-- 致谢与上游组件：
+- 本仓库为 **私有（Private / 闭源）工程套件**，针对 macOS Apple Silicon + Rust + 本机 `SketchUpAPI.framework` 深度定制，不做无 Rust 兼容回退。
+- 致谢与上游开源组件：
   - AutoCAD MCP 基于 [id0o0bi/autocad-mcp](https://github.com/id0o0bi/autocad-mcp)（MIT）深度重构为 macOS 三引擎 + 原生 CRX 桌面桥；
-  - SketchUp MCP 增强层对接 [2ez4gcx/sketchup-mcp](https://github.com/2ez4gcx/sketchup-mcp)（MIT）；
+  - SketchUp 桌面实时桥对接 [2ez4gcx/sketchup-mcp](https://github.com/2ez4gcx/sketchup-mcp)（MIT），无头引擎动态调用本机已安装的 Trimble `SketchUpAPI.framework`；
   - Blender 子技能与参考库沿用 [EL4CTEO/blender-skills v2.0.0](https://github.com/EL4CTEO/blender-skills/releases/tag/v2.0.0)（MIT）、[arjun988/blender-skills](https://github.com/arjun988/blender-skills)（MIT）与 [1Pio/blender-workbench](https://github.com/1Pio/blender-workbench)（MIT）。
 - 冒烟测试记录见 [tests/smoke-test.md](tests/smoke-test.md)。
