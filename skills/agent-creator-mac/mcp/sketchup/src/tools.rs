@@ -33,8 +33,9 @@ pub fn headless_tools() -> Vec<Value> {
                 "required": ["path"],
                 "properties": {
                     "path": { "type": "string", "description": "Absolute path to .skp file" },
-                    "expected_version": { "type": "string", "description": "Optional version assertion (e.g. '2026', '2021+', '2020', '2018')" },
-                    "require_thumbnail": { "type": "boolean", "default": false }
+                    "expected_version": { "type": "string", "description": "Optional version assertion (e.g. '2026', '2021+', 'latest', 'current', 'versionless', '2020', '2018')" },
+                    "require_thumbnail": { "type": "boolean", "default": false },
+                    "verify_sdk": { "type": "boolean", "default": true, "description": "Open model via SketchUpAPI.framework to verify SDK readability (default: true; false runs container-only audit)" }
                 }
             }
         }),
@@ -328,8 +329,8 @@ pub fn desktop_extra_tools() -> Vec<Value> {
         }),
         json!({
             "name": "capture_views",
-            "description": "Batch-capture 1 to 8 views (existing scene names, standard views, custom cameras, entity close-ups, per-view tag solos, or sunlight time steps) in ONE call, returning compressed JPEG (default) or PNG images while restoring the user camera, scene, tags, and shadows afterwards.",
-            "annotations": read,
+            "description": "Batch-capture 1 to 8 views (existing scene names, standard views, custom cameras, entity close-ups, per-view tag solos, or sunlight time steps) in ONE call, returning decoded-verified JPEG (default) or PNG images while restoring the user camera, scene, tags, and shadows afterwards. Default (without output_dir): preview-only using an ephemeral scratch directory (writes no files to user paths). When output_dir is explicitly provided: validates decoded images and safely publishes them to disk (refusing to overwrite existing files unless overwrite=true).",
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false },
             "inputSchema": {
                 "type": "object",
                 "required": ["views"],
@@ -342,7 +343,8 @@ pub fn desktop_extra_tools() -> Vec<Value> {
                     "max_size": { "type": "integer", "minimum": 128, "maximum": 4096, "default": 960 },
                     "quality": { "type": "number", "minimum": 0.3, "maximum": 1.0, "default": 0.85 },
                     "transparent": { "type": "boolean", "default": false },
-                    "output_dir": { "type": "string" }
+                    "output_dir": { "type": "string", "description": "Optional directory to persist captured images on disk (omit for preview-only in-memory return)" },
+                    "overwrite": { "type": "boolean", "default": false, "description": "When output_dir is specified, allow overwriting existing image files (default: false)" }
                 }
             }
         }),

@@ -1,0 +1,553 @@
+//! Native Rust DXF document data model.
+
+use std::collections::HashMap;
+
+use crate::dxf::geom::{Point2, Point3};
+
+pub const DEFAULT_DXF_VERSION: &str = "R2010";
+pub const DXF_VERSIONS: &[&str] = &["R12", "R2000", "R2004", "R2007", "R2010", "R2013", "R2018"];
+
+/// Map DXF `$INSUNITS` integer to human-readable name (matches `drawings.UNIT_NAMES`).
+pub fn unit_name(units: i32) -> String {
+    match units {
+        0 => "Unitless".to_string(),
+        1 => "Inches".to_string(),
+        2 => "Feet".to_string(),
+        3 => "Miles".to_string(),
+        4 => "Millimeters".to_string(),
+        5 => "Centimeters".to_string(),
+        6 => "Meters".to_string(),
+        7 => "Kilometers".to_string(),
+        8 => "Microinches".to_string(),
+        9 => "Mils".to_string(),
+        10 => "Yards".to_string(),
+        11 => "Angstroms".to_string(),
+        12 => "Nanometers".to_string(),
+        13 => "Microns".to_string(),
+        14 => "Decimeters".to_string(),
+        15 => "Decameters".to_string(),
+        16 => "Hectometers".to_string(),
+        17 => "Gigameters".to_string(),
+        18 => "Astronomical units".to_string(),
+        19 => "Light years".to_string(),
+        20 => "Parsecs".to_string(),
+        other => format!("Unknown({other})"),
+    }
+}
+
+/// Minimal valid ASCII R2010 DXF bytes (used for blank AcCoreConsole inputs & bootstrap without Python).
+pub fn blank_dxf_bytes() -> Vec<u8> {
+    concat!(
+        "  0\nSECTION\n  2\nHEADER\n",
+        "  9\n$ACADVER\n  1\nAC1024\n",
+        "  9\n$DWGCODEPAGE\n  3\nANSI_1252\n",
+        "  9\n$INSUNITS\n 70\n4\n",
+        "  9\n$MEASUREMENT\n 70\n1\n",
+        "  0\nENDSEC\n",
+        "  0\nSECTION\n  2\nTABLES\n",
+        "  0\nTABLE\n  2\nLAYER\n 70\n1\n",
+        "  0\nLAYER\n  2\n0\n 70\n0\n 62\n7\n  6\nContinuous\n",
+        "  0\nENDTAB\n",
+        "  0\nENDSEC\n",
+        "  0\nSECTION\n  2\nENTITIES\n",
+        "  0\nENDSEC\n",
+        "  0\nEOF\n"
+    )
+    .as_bytes()
+    .to_vec()
+}
+
+#[derive(Debug, Clone)]
+pub struct Header {
+    pub acadver: String,
+    pub insunits: i32,
+    pub dwgcodepage: String,
+    pub extmin: Option<Point3>,
+    pub extmax: Option<Point3>,
+}
+
+impl Default for Header {
+    fn default() -> Self {
+        Self {
+            acadver: "AC1024".to_string(),
+            insunits: 0,
+            dwgcodepage: "ANSI_1252".to_string(),
+            extmin: None,
+            extmax: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Layer {
+    pub name: String,
+    /// Raw group 62 color (negative means layer is OFF).
+    pub raw_color: i32,
+    pub true_color: Option<u32>,
+    pub linetype: String,
+    /// Group 370 lineweight in 1/100 mm (-3 = default, -2 = ByBlock, -1 = ByLayer).
+    pub lineweight: i32,
+    /// Group 70 flags: bit 1 = frozen, bit 4 = locked.
+    pub flags: i32,
+    /// Group 290 plot flag (default true).
+    pub plot: bool,
+}
+
+impl Layer {
+    pub fn color_abs(&self) -> i32 {
+        self.raw_color.abs()
+    }
+
+    pub fn is_on(&self) -> bool {
+        self.raw_color >= 0
+    }
+
+    pub fn is_frozen(&self) -> bool {
+        (self.flags & 1) != 0
+    }
+
+    pub fn is_locked(&self) -> bool {
+        (self.flags & 4) != 0
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.is_on() && !self.is_frozen()
+    }
+
+    pub fn lineweight_mm(&self) -> Option<f64> {
+        if self.lineweight >= 0 {
+            Some(((self.lineweight as f64) / 100.0 * 100.0).round() / 100.0)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BlockRecord {
+    pub handle: String,
+    pub name: String,
+    pub layout_handle: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Block {
+    pub name: String,
+    pub handle: String,
+    pub owner_handle: String,
+    pub flags: i32,
+    pub xref_path: String,
+    pub base_point: Point3,
+    pub entities: Vec<Entity>,
+}
+
+impl Block {
+    pub fn is_xref(&self) -> bool {
+        (self.flags & 4) != 0
+    }
+
+    pub fn is_overlay(&self) -> bool {
+        (self.flags & 8) != 0
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LayoutObject {
+    pub handle: String,
+    pub name: String,
+    pub block_record_handle: String,
+    pub paper_width: f64,
+    pub paper_height: f64,
+    pub taborder: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct CommonEntity {
+    pub dxftype: String,
+    pub handle: String,
+    pub owner_handle: String,
+    pub layer: String,
+    /// Group 62 color (default 256 = ByLayer, 0 = ByBlock).
+    pub color: i32,
+    pub true_color: Option<u32>,
+    pub linetype: Option<String>,
+    pub lineweight: Option<i32>,
+    /// Group 67: 1 = PaperSpace, 0 = ModelSpace.
+    pub paperspace: bool,
+    /// Group 60: 1 = invisible.
+    pub invisible: bool,
+    /// Group 210/220/230 extrusion vector (default (0,0,1)).
+    pub extrusion: Point3,
+}
+
+impl CommonEntity {
+    pub fn new(dxftype: String) -> Self {
+        Self {
+            dxftype,
+            handle: String::new(),
+            owner_handle: String::new(),
+            layer: "0".to_string(),
+            color: 256,
+            true_color: None,
+            linetype: None,
+            lineweight: None,
+            paperspace: false,
+            invisible: false,
+            extrusion: Point3::new(0.0, 0.0, 1.0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LwVertex {
+    pub x: f64,
+    pub y: f64,
+    pub bulge: f64,
+}
+
+#[derive(Debug, Clone)]
+pub enum HatchEdge {
+    Line {
+        start: Point2,
+        end: Point2,
+    },
+    Arc {
+        center: Point2,
+        radius: f64,
+        start_deg: f64,
+        end_deg: f64,
+        ccw: bool,
+    },
+    Ellipse {
+        center: Point2,
+        major: Point2,
+        ratio: f64,
+        start_deg: f64,
+        end_deg: f64,
+        ccw: bool,
+    },
+    Spline {
+        degree: usize,
+        knots: Vec<f64>,
+        control_points: Vec<Point2>,
+        weights: Vec<f64>,
+        fit_points: Vec<Point2>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum HatchBoundary {
+    Polyline {
+        vertices: Vec<LwVertex>,
+        closed: bool,
+    },
+    Edges(Vec<HatchEdge>),
+}
+
+#[derive(Debug, Clone)]
+pub struct TextData {
+    pub text: String,
+    pub insert: Point3,
+    pub align: Option<Point3>,
+    pub height: f64,
+    pub rotation_deg: f64,
+    pub width_factor: f64,
+    pub halign: i32,
+    pub valign: i32,
+}
+
+#[derive(Debug, Clone)]
+pub enum EntityKind {
+    Line {
+        start: Point3,
+        end: Point3,
+    },
+    Point {
+        location: Point3,
+    },
+    Circle {
+        center: Point3,
+        radius: f64,
+    },
+    Arc {
+        center: Point3,
+        radius: f64,
+        start_deg: f64,
+        end_deg: f64,
+    },
+    LwPolyline {
+        vertices: Vec<LwVertex>,
+        closed: bool,
+        elevation: f64,
+    },
+    Polyline {
+        vertices: Vec<(Point3, f64)>,
+        closed: bool,
+        is_3d: bool,
+    },
+    Ellipse {
+        center: Point3,
+        major: Point3,
+        ratio: f64,
+        start_param: f64,
+        end_param: f64,
+    },
+    Spline {
+        degree: usize,
+        flags: i32,
+        knots: Vec<f64>,
+        control_points: Vec<Point3>,
+        weights: Vec<f64>,
+        fit_points: Vec<Point3>,
+    },
+    Solid {
+        /// Stored in DXF order (p0, p1, p2, p3); SOLID/TRACE perimeter is (0, 1, 3, 2).
+        points: Vec<Point3>,
+        /// True for 3DFACE (sequential perimeter 0,1,2,3), false for SOLID/TRACE (bow-tie 0,1,3,2).
+        is_3dface: bool,
+    },
+    Hatch {
+        pattern_name: String,
+        solid_fill: bool,
+        pattern_angle: f64,
+        pattern_scale: f64,
+        boundaries: Vec<HatchBoundary>,
+    },
+    Insert {
+        block_name: String,
+        insert: Point3,
+        xscale: f64,
+        yscale: f64,
+        zscale: f64,
+        rotation_deg: f64,
+        col_count: i32,
+        row_count: i32,
+        col_spacing: f64,
+        row_spacing: f64,
+        attribs: Vec<Entity>,
+    },
+    Dimension {
+        block_name: String,
+        defpoint: Point3,
+        text_midpoint: Point3,
+        defpoint2: Option<Point3>,
+        defpoint3: Option<Point3>,
+        text_override: String,
+        measurement: Option<f64>,
+    },
+    Text(TextData),
+    MText {
+        text: String,
+        insert: Point3,
+        x_dir: Option<Point3>,
+        height: f64,
+        ref_width: f64,
+        rotation_deg: f64,
+        attachment: i32,
+    },
+    Leader {
+        vertices: Vec<Point3>,
+    },
+    Viewport {
+        center: Point3,
+        width: f64,
+        height: f64,
+        id: i32,
+    },
+    Other,
+}
+
+#[derive(Debug, Clone)]
+pub struct Entity {
+    pub common: CommonEntity,
+    pub kind: EntityKind,
+}
+
+#[derive(Debug, Clone)]
+pub struct DxfDocument {
+    pub header: Header,
+    pub layers: HashMap<String, Layer>,
+    pub block_records: Vec<BlockRecord>,
+    pub blocks: HashMap<String, Block>,
+    pub entities: Vec<Entity>,
+    pub layouts: Vec<LayoutObject>,
+    /// Structural warnings encountered during parsing (for `include_audit=true`).
+    pub parse_warnings: Vec<String>,
+}
+
+impl DxfDocument {
+    /// Look up a layer case-insensitively (DXF layer names are case-insensitive).
+    pub fn find_layer(&self, name: &str) -> Option<&Layer> {
+        if let Some(l) = self.layers.get(name) {
+            return Some(l);
+        }
+        self.layers
+            .values()
+            .find(|l| l.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Look up a block case-insensitively.
+    pub fn find_block(&self, name: &str) -> Option<&Block> {
+        if let Some(b) = self.blocks.get(name) {
+            return Some(b);
+        }
+        self.blocks
+            .values()
+            .find(|b| b.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Resolve all layouts in the document: returns `(layout_name, block_record_handle, block_name, paper_size)`.
+    pub fn resolved_layouts(&self) -> Vec<(String, String, String, Option<[f64; 2]>)> {
+        let mut br_by_handle: HashMap<String, &BlockRecord> = HashMap::new();
+        for br in &self.block_records {
+            if !br.handle.is_empty() {
+                br_by_handle.insert(br.handle.to_ascii_uppercase(), br);
+            }
+        }
+
+        if self.layouts.is_empty() {
+            // R12 or minimal DXF without OBJECTS/LAYOUT section
+            let mut out = vec![(
+                "Model".to_string(),
+                String::new(),
+                "*Model_Space".to_string(),
+                None,
+            )];
+            if self.entities.iter().any(|e| e.common.paperspace) {
+                out.push((
+                    "Layout1".to_string(),
+                    String::new(),
+                    "*Paper_Space".to_string(),
+                    None,
+                ));
+            }
+            return out;
+        }
+
+        let mut sorted: Vec<&LayoutObject> = self.layouts.iter().collect();
+        sorted.sort_by_key(|l| l.taborder);
+
+        let mut out = Vec::with_capacity(sorted.len());
+        for ly in sorted {
+            let br_key = ly.block_record_handle.to_ascii_uppercase();
+            let block_name = br_by_handle
+                .get(&br_key)
+                .map(|br| br.name.clone())
+                .unwrap_or_else(|| {
+                    if ly.name.eq_ignore_ascii_case("Model") {
+                        "*Model_Space".to_string()
+                    } else {
+                        String::new()
+                    }
+                });
+            let paper = if ly.paper_width > 0.0 && ly.paper_height > 0.0 {
+                Some([
+                    (ly.paper_width * 10.0).round() / 10.0,
+                    (ly.paper_height * 10.0).round() / 10.0,
+                ])
+            } else {
+                None
+            };
+            out.push((
+                ly.name.clone(),
+                ly.block_record_handle.clone(),
+                block_name,
+                paper,
+            ));
+        }
+        out
+    }
+
+    /// Return references to all entities belonging to ModelSpace.
+    pub fn modelspace_entities(&self) -> Vec<&Entity> {
+        let model_br = self
+            .resolved_layouts()
+            .into_iter()
+            .find(|(n, _, _, _)| n.eq_ignore_ascii_case("Model"))
+            .map(|(_, br, _, _)| br)
+            .unwrap_or_default();
+
+        let mut out = Vec::new();
+        for e in &self.entities {
+            if !e.common.paperspace
+                || (!model_br.is_empty() && e.common.owner_handle.eq_ignore_ascii_case(&model_br))
+            {
+                out.push(e);
+            }
+        }
+        out
+    }
+
+    /// Return references to all entities belonging to a named layout (Model or PaperSpace).
+    pub fn layout_entities(&self, layout_name: &str) -> Result<(String, Vec<&Entity>), String> {
+        if layout_name.is_empty() || layout_name.eq_ignore_ascii_case("Model") {
+            return Ok(("Model".to_string(), self.modelspace_entities()));
+        }
+
+        let layouts = self.resolved_layouts();
+        let found = layouts
+            .iter()
+            .find(|(n, _, _, _)| n.eq_ignore_ascii_case(layout_name));
+
+        let Some((resolved_name, br_handle, block_name, _)) = found else {
+            let avail: Vec<&str> = layouts.iter().map(|(n, _, _, _)| n.as_str()).collect();
+            return Err(format!(
+                "Layout '{layout_name}' not found. Available layouts: {avail:?}"
+            ));
+        };
+
+        let mut out: Vec<&Entity> = Vec::new();
+        let mut seen_handles: HashMap<String, ()> = HashMap::new();
+
+        // 1. Entities in BLOCKS section belonging to this layout's block (*Paper_Space0, etc.)
+        let block_match = if !block_name.is_empty() {
+            self.find_block(block_name)
+        } else if !br_handle.is_empty() {
+            self.blocks
+                .values()
+                .find(|b| b.owner_handle.eq_ignore_ascii_case(br_handle))
+        } else {
+            None
+        };
+        if let Some(blk) = block_match {
+            for e in &blk.entities {
+                if !e.common.handle.is_empty() {
+                    seen_handles.insert(e.common.handle.to_ascii_uppercase(), ());
+                }
+                out.push(e);
+            }
+        }
+
+        // 2. Entities in ENTITIES section matching this layout's block_record handle (or active *Paper_Space)
+        let is_active_ps = block_name.eq_ignore_ascii_case("*Paper_Space");
+        // Collect other PaperSpace layout block_record handles so we don't steal their entities
+        let other_ps_handles: Vec<&str> = layouts
+            .iter()
+            .filter(|(n, _, _, _)| !n.eq_ignore_ascii_case("Model") && n != resolved_name)
+            .map(|(_, h, _, _)| h.as_str())
+            .filter(|h| !h.is_empty())
+            .collect();
+
+        for e in &self.entities {
+            let matches_br = !br_handle.is_empty()
+                && !e.common.owner_handle.is_empty()
+                && e.common.owner_handle.eq_ignore_ascii_case(br_handle);
+            let matches_active_ps = is_active_ps
+                && e.common.paperspace
+                && !other_ps_handles
+                    .iter()
+                    .any(|oh| e.common.owner_handle.eq_ignore_ascii_case(oh));
+
+            if matches_br || matches_active_ps {
+                if !e.common.handle.is_empty()
+                    && seen_handles.contains_key(&e.common.handle.to_ascii_uppercase())
+                {
+                    continue;
+                }
+                out.push(e);
+            }
+        }
+
+        Ok((resolved_name.clone(), out))
+    }
+}

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Headless DXF -> DWG converter for macOS via AutoCAD's AcCoreConsole."""
 
+from __future__ import annotations
+
 import argparse
 import glob
 import json
@@ -11,6 +13,37 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+
+def _find_ac_tools() -> Path | None:
+    if os.environ.get("AC_TOOLS_DISABLE") == "1":
+        return None
+    env_bin = os.environ.get("AC_TOOLS_BIN")
+    if env_bin:
+        p = Path(env_bin)
+        if p.is_file() and os.access(str(p), os.X_OK):
+            return p
+    local = Path(__file__).resolve().parent.parent / "rust/ac-tools/dist/ac-tools"
+    if local.is_file() and os.access(str(local), os.X_OK):
+        return local
+    home_bin = Path.home() / ".local/bin/ac-tools"
+    if home_bin.is_file() and os.access(str(home_bin), os.X_OK):
+        return home_bin
+    return None
+
+
+def _dispatch_ac_tools(argv: list[str]) -> int | None:
+    bin_path = _find_ac_tools()
+    if bin_path is None:
+        return None
+    if sys.stdout is sys.__stdout__ and sys.stderr is sys.__stderr__:
+        return subprocess.run([str(bin_path), "dxf-to-dwg", *argv]).returncode
+    proc = subprocess.run([str(bin_path), "dxf-to-dwg", *argv], capture_output=True, text=True)
+    if proc.stdout:
+        sys.stdout.write(proc.stdout)
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+    return proc.returncode
 
 DWG_VERSIONS = {"R14", "2000", "2004", "2007", "2010", "2013", "2018"}
 
@@ -141,6 +174,9 @@ def dxf_to_dwg(src_dxf: Path, dst_dwg: Path, version: str = "2018", verify: bool
 
 
 def main() -> int:
+    dispatched = _dispatch_ac_tools(sys.argv[1:])
+    if dispatched is not None:
+        return dispatched
     ap = argparse.ArgumentParser(description="Headless DXF to DWG via macOS AutoCAD AcCoreConsole.")
     ap.add_argument("input_dxf", type=Path)
     ap.add_argument("output_dwg", type=Path, nargs="?")

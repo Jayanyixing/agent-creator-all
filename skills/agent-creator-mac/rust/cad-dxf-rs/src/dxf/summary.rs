@@ -1,0 +1,845 @@
+//! LRU read cache, `drawing_summary`, 2D/3D extents computation, and structural DXF audit.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
+
+use serde_json::{json, Map, Value};
+
+use crate::dxf::geom::{
+    ocs_point_to_wcs_2d, tessellate_arc, tessellate_bulge_segment, tessellate_circle,
+    tessellate_ellipse, tessellate_spline, Point2, Transform2D,
+};
+use crate::dxf::model::{unit_name, DxfDocument, Entity, EntityKind, HatchBoundary, HatchEdge};
+use crate::dxf::parser::parse_file;
+
+const CACHE_CAPACITY: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CacheKey {
+    canonical_path: PathBuf,
+    mtime_ns: u128,
+    size: u64,
+}
+
+struct LruCache {
+    order: VecDeque<CacheKey>,
+    entries: HashMap<CacheKey, Arc<DxfDocument>>,
+    hits: u64,
+    misses: u64,
+}
+
+impl LruCache {
+    fn new() -> Self {
+        Self {
+            order: VecDeque::with_capacity(CACHE_CAPACITY),
+            entries: HashMap::with_capacity(CACHE_CAPACITY),
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    fn get(&mut self, key: &CacheKey) -> Option<Arc<DxfDocument>> {
+        if let Some(doc) = self.entries.get(key).cloned() {
+            if let Some(pos) = self.order.iter().position(|k| k == key) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(key.clone());
+            self.hits += 1;
+            Some(doc)
+        } else {
+            self.misses += 1;
+            None
+        }
+    }
+
+    fn insert(&mut self, key: CacheKey, doc: Arc<DxfDocument>) {
+        if let Some(pos) = self.order.iter().position(|k| k == &key) {
+            self.order.remove(pos);
+        } else if self.entries.len() >= CACHE_CAPACITY {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, doc);
+    }
+
+    fn invalidate_path(&mut self, canonical_path: &Path) {
+        let keys_to_remove: Vec<CacheKey> = self
+            .entries
+            .keys()
+            .filter(|k| k.canonical_path == canonical_path)
+            .cloned()
+            .collect();
+        for k in keys_to_remove {
+            self.entries.remove(&k);
+            if let Some(pos) = self.order.iter().position(|x| x == &k) {
+                self.order.remove(pos);
+            }
+        }
+    }
+}
+
+fn cache() -> &'static Mutex<LruCache> {
+    static CACHE: OnceLock<Mutex<LruCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(LruCache::new()))
+}
+
+fn file_signature(path: &Path) -> Result<CacheKey, String> {
+    let canonical =
+        fs::canonicalize(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let meta =
+        fs::metadata(&canonical).map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Ok(CacheKey {
+        canonical_path: canonical,
+        mtime_ns,
+        size: meta.len(),
+    })
+}
+
+/// Load a DXF document using the in-memory LRU cache keyed by `(canonical_path, mtime_ns, size)`.
+pub fn load_cached(path: &Path) -> Result<Arc<DxfDocument>, String> {
+    if path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("dwg"))
+    {
+        return Err(
+            "ezdxf/cad-dxf-rs cannot read DWG directly. Use `autocad_convert` (DWG -> DXF) \
+             or `autocad_run_lisp` / `autocad_live_*` to work directly with DWG."
+                .to_string(),
+        );
+    }
+
+    let sig = file_signature(path)?;
+    if let Ok(mut guard) = cache().lock() {
+        if let Some(doc) = guard.get(&sig) {
+            return Ok(doc);
+        }
+    }
+    let parsed = Arc::new(parse_file(&sig.canonical_path)?);
+    if let Ok(mut guard) = cache().lock() {
+        guard.insert(sig, Arc::clone(&parsed));
+    }
+    Ok(parsed)
+}
+
+/// Explicitly invalidate any cached document for `path` (e.g., after `drawing_run` saves).
+pub fn invalidate_cache(path: &Path) {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        if let Ok(mut guard) = cache().lock() {
+            guard.invalidate_path(&canonical);
+        }
+    }
+}
+
+/// Return `(hits, misses)` for cache verification tests.
+pub fn cache_stats() -> (u64, u64) {
+    cache().lock().map(|g| (g.hits, g.misses)).unwrap_or((0, 0))
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BBox2D {
+    pub min_x: f64,
+    pub min_y: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+    pub has_data: bool,
+}
+
+impl Default for BBox2D {
+    fn default() -> Self {
+        Self {
+            min_x: f64::INFINITY,
+            min_y: f64::INFINITY,
+            max_x: f64::NEG_INFINITY,
+            max_y: f64::NEG_INFINITY,
+            has_data: false,
+        }
+    }
+}
+
+impl BBox2D {
+    pub fn expand(&mut self, p: Point2) {
+        if p.is_finite() {
+            self.min_x = self.min_x.min(p.x);
+            self.min_y = self.min_y.min(p.y);
+            self.max_x = self.max_x.max(p.x);
+            self.max_y = self.max_y.max(p.y);
+            self.has_data = true;
+        }
+    }
+
+    pub fn expand_iter(&mut self, pts: impl IntoIterator<Item = Point2>) {
+        for p in pts {
+            self.expand(p);
+        }
+    }
+}
+
+/// Compute 2D extents of a set of entities (recursively resolving INSERT and DIMENSION blocks).
+pub fn compute_entities_extents(doc: &DxfDocument, entities: &[&Entity]) -> BBox2D {
+    let mut bbox = BBox2D::default();
+    let mut visited = Vec::new();
+    for e in entities {
+        accumulate_entity_bbox(doc, e, Transform2D::IDENTITY, &mut bbox, &mut visited, 0);
+    }
+    bbox
+}
+
+fn accumulate_entity_bbox(
+    doc: &DxfDocument,
+    ent: &Entity,
+    xform: Transform2D,
+    bbox: &mut BBox2D,
+    visited: &mut Vec<String>,
+    depth: usize,
+) {
+    if ent.common.invisible || depth > 16 {
+        return;
+    }
+    let ext = ent.common.extrusion;
+    let ocs_tf = xform.compose(Transform2D::from_ocs_extrusion(ext));
+
+    match &ent.kind {
+        EntityKind::Line { start, end } => {
+            bbox.expand(xform.apply(start.xy()));
+            bbox.expand(xform.apply(end.xy()));
+        }
+        EntityKind::Point { location } => {
+            bbox.expand(xform.apply(location.xy()));
+        }
+        EntityKind::Circle { center, radius } => {
+            if *radius > 0.0 && radius.is_finite() {
+                let c = ocs_point_to_wcs_2d(*center, ext);
+                for p in tessellate_circle(c, *radius, 32) {
+                    bbox.expand(xform.apply(p));
+                }
+            }
+        }
+        EntityKind::Arc {
+            center,
+            radius,
+            start_deg,
+            end_deg,
+        } => {
+            if *radius > 0.0 && radius.is_finite() {
+                let pts = tessellate_arc(center.xy(), *radius, *start_deg, *end_deg, true);
+                for p in pts {
+                    bbox.expand(ocs_tf.apply(p));
+                }
+            }
+        }
+        EntityKind::LwPolyline {
+            vertices, closed, ..
+        } => {
+            if vertices.is_empty() {
+                return;
+            }
+            let n = vertices.len();
+            let seg_count = if *closed && n > 1 {
+                n
+            } else {
+                n.saturating_sub(1)
+            };
+            let mut pts = Vec::with_capacity(n * 2);
+            pts.push(Point2::new(vertices[0].x, vertices[0].y));
+            for i in 0..seg_count {
+                let v1 = vertices[i];
+                let v2 = vertices[(i + 1) % n];
+                tessellate_bulge_segment(
+                    Point2::new(v1.x, v1.y),
+                    Point2::new(v2.x, v2.y),
+                    v1.bulge,
+                    &mut pts,
+                );
+            }
+            for p in pts {
+                bbox.expand(ocs_tf.apply(p));
+            }
+        }
+        EntityKind::Polyline {
+            vertices,
+            closed,
+            is_3d,
+        } => {
+            if vertices.is_empty() {
+                return;
+            }
+            let tf = if *is_3d { xform } else { ocs_tf };
+            let n = vertices.len();
+            let seg_count = if *closed && n > 1 {
+                n
+            } else {
+                n.saturating_sub(1)
+            };
+            let mut pts = Vec::with_capacity(n * 2);
+            pts.push(vertices[0].0.xy());
+            for i in 0..seg_count {
+                let (p1, b1) = vertices[i];
+                let (p2, _) = vertices[(i + 1) % n];
+                tessellate_bulge_segment(p1.xy(), p2.xy(), b1, &mut pts);
+            }
+            for p in pts {
+                bbox.expand(tf.apply(p));
+            }
+        }
+        EntityKind::Ellipse {
+            center,
+            major,
+            ratio,
+            start_param,
+            end_param,
+        } => {
+            let pts = tessellate_ellipse(
+                center.xy(),
+                major.xy(),
+                *ratio,
+                *start_param,
+                *end_param,
+                true,
+            );
+            for p in pts {
+                bbox.expand(xform.apply(p));
+            }
+        }
+        EntityKind::Spline {
+            degree,
+            flags,
+            knots,
+            control_points,
+            weights,
+            fit_points,
+        } => {
+            let c2: Vec<Point2> = control_points.iter().map(|p| p.xy()).collect();
+            let f2: Vec<Point2> = fit_points.iter().map(|p| p.xy()).collect();
+            let pts = tessellate_spline(*degree, knots, &c2, weights, &f2, (flags & 1) != 0);
+            for p in pts {
+                bbox.expand(xform.apply(p));
+            }
+        }
+        EntityKind::Solid { points, is_3dface } => {
+            let tf = if *is_3dface { xform } else { ocs_tf };
+            for p in points {
+                bbox.expand(tf.apply(p.xy()));
+            }
+        }
+        EntityKind::Hatch { boundaries, .. } => {
+            for b in boundaries {
+                match b {
+                    HatchBoundary::Polyline { vertices, closed } => {
+                        if vertices.is_empty() {
+                            continue;
+                        }
+                        let n = vertices.len();
+                        let seg_count = if *closed && n > 1 {
+                            n
+                        } else {
+                            n.saturating_sub(1)
+                        };
+                        let mut pts = vec![Point2::new(vertices[0].x, vertices[0].y)];
+                        for i in 0..seg_count {
+                            let v1 = vertices[i];
+                            let v2 = vertices[(i + 1) % n];
+                            tessellate_bulge_segment(
+                                Point2::new(v1.x, v1.y),
+                                Point2::new(v2.x, v2.y),
+                                v1.bulge,
+                                &mut pts,
+                            );
+                        }
+                        for p in pts {
+                            bbox.expand(ocs_tf.apply(p));
+                        }
+                    }
+                    HatchBoundary::Edges(edges) => {
+                        for edge in edges {
+                            match edge {
+                                HatchEdge::Line { start, end } => {
+                                    bbox.expand(ocs_tf.apply(*start));
+                                    bbox.expand(ocs_tf.apply(*end));
+                                }
+                                HatchEdge::Arc {
+                                    center,
+                                    radius,
+                                    start_deg,
+                                    end_deg,
+                                    ccw,
+                                } => {
+                                    for p in
+                                        tessellate_arc(*center, *radius, *start_deg, *end_deg, *ccw)
+                                    {
+                                        bbox.expand(ocs_tf.apply(p));
+                                    }
+                                }
+                                HatchEdge::Ellipse {
+                                    center,
+                                    major,
+                                    ratio,
+                                    start_deg,
+                                    end_deg,
+                                    ccw,
+                                } => {
+                                    for p in tessellate_ellipse(
+                                        *center,
+                                        *major,
+                                        *ratio,
+                                        start_deg.to_radians(),
+                                        end_deg.to_radians(),
+                                        *ccw,
+                                    ) {
+                                        bbox.expand(ocs_tf.apply(p));
+                                    }
+                                }
+                                HatchEdge::Spline {
+                                    degree,
+                                    knots,
+                                    control_points,
+                                    weights,
+                                    fit_points,
+                                } => {
+                                    for p in tessellate_spline(
+                                        *degree,
+                                        knots,
+                                        control_points,
+                                        weights,
+                                        fit_points,
+                                        false,
+                                    ) {
+                                        bbox.expand(ocs_tf.apply(p));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        EntityKind::Insert {
+            block_name,
+            insert,
+            xscale,
+            yscale,
+            rotation_deg,
+            col_count,
+            row_count,
+            col_spacing,
+            row_spacing,
+            attribs,
+            ..
+        } => {
+            if let Some(blk) = doc.find_block(block_name) {
+                let key = blk.name.to_ascii_uppercase();
+                if !visited.contains(&key) {
+                    visited.push(key);
+                    let cols = (*col_count).clamp(1, 200);
+                    let rows = (*row_count).clamp(1, 200);
+                    let base = Transform2D::translate(-blk.base_point.x, -blk.base_point.y);
+                    let sc = Transform2D::scale(*xscale, *yscale);
+                    let rot = Transform2D::rotate_deg(*rotation_deg);
+                    for r in 0..rows {
+                        for c in 0..cols {
+                            let gx = (c as f64) * col_spacing;
+                            let gy = (r as f64) * row_spacing;
+                            let grid = Transform2D::translate(gx, gy);
+                            let ins = Transform2D::translate(insert.x, insert.y);
+                            let child_tf = ocs_tf
+                                .compose(ins)
+                                .compose(rot)
+                                .compose(grid)
+                                .compose(sc)
+                                .compose(base);
+                            for child in &blk.entities {
+                                accumulate_entity_bbox(
+                                    doc,
+                                    child,
+                                    child_tf,
+                                    bbox,
+                                    visited,
+                                    depth + 1,
+                                );
+                            }
+                        }
+                    }
+                    visited.pop();
+                }
+            }
+            for attr in attribs {
+                accumulate_entity_bbox(doc, attr, xform, bbox, visited, depth + 1);
+            }
+        }
+        EntityKind::Dimension {
+            block_name,
+            defpoint,
+            text_midpoint,
+            defpoint2,
+            defpoint3,
+            ..
+        } => {
+            if !block_name.is_empty() {
+                if let Some(blk) = doc.find_block(block_name) {
+                    let key = blk.name.to_ascii_uppercase();
+                    if !visited.contains(&key) {
+                        visited.push(key);
+                        for child in &blk.entities {
+                            accumulate_entity_bbox(doc, child, xform, bbox, visited, depth + 1);
+                        }
+                        visited.pop();
+                        return;
+                    }
+                }
+            }
+            bbox.expand(xform.apply(defpoint.xy()));
+            bbox.expand(xform.apply(text_midpoint.xy()));
+            if let Some(p2) = defpoint2 {
+                bbox.expand(xform.apply(p2.xy()));
+            }
+            if let Some(p3) = defpoint3 {
+                bbox.expand(xform.apply(p3.xy()));
+            }
+        }
+        EntityKind::Text(td) => {
+            let pt = match td.align {
+                Some(a) if td.halign != 0 || td.valign != 0 => a.xy(),
+                _ => td.insert.xy(),
+            };
+            let p0 = ocs_tf.apply(pt);
+            bbox.expand(p0);
+            let h = td.height.abs().max(0.0);
+            let approx_w = (td.text.chars().count() as f64) * h * 0.65 * td.width_factor.abs();
+            let rad = td.rotation_deg.to_radians();
+            let (s, c) = rad.sin_cos();
+            let p1 = ocs_tf.apply(Point2::new(
+                pt.x + approx_w * c - h * s,
+                pt.y + approx_w * s + h * c,
+            ));
+            bbox.expand(p1);
+        }
+        EntityKind::MText {
+            text,
+            insert,
+            height,
+            ref_width,
+            ..
+        } => {
+            let p0 = xform.apply(insert.xy());
+            bbox.expand(p0);
+            let h = height.abs().max(0.0);
+            let w = if *ref_width > 0.0 {
+                *ref_width
+            } else {
+                (text.chars().count().min(40) as f64) * h * 0.6
+            };
+            bbox.expand(xform.apply(Point2::new(insert.x + w, insert.y - h)));
+        }
+        EntityKind::Leader { vertices } => {
+            for v in vertices {
+                bbox.expand(xform.apply(v.xy()));
+            }
+        }
+        EntityKind::Viewport {
+            center,
+            width,
+            height,
+            id,
+        } => {
+            if *id != 1 && *width > 0.0 && *height > 0.0 {
+                let hw = 0.5 * width;
+                let hh = 0.5 * height;
+                bbox.expand(xform.apply(Point2::new(center.x - hw, center.y - hh)));
+                bbox.expand(xform.apply(Point2::new(center.x + hw, center.y + hh)));
+            }
+        }
+        EntityKind::Other => {}
+    }
+}
+
+/// Run structural audit checks on a parsed DXF document (read-only, never mutates the doc).
+pub fn audit_document(doc: &DxfDocument) -> Value {
+    let mut errors: Vec<String> = Vec::new();
+    let fixes: Vec<String> = Vec::new();
+
+    for w in &doc.parse_warnings {
+        errors.push(w.clone());
+    }
+
+    let is_r12 = doc.header.acadver.eq_ignore_ascii_case("AC1009");
+    let known_layers: HashSet<String> = doc.layers.keys().map(|k| k.to_ascii_uppercase()).collect();
+    let known_blocks: HashSet<String> = doc.blocks.keys().map(|k| k.to_ascii_uppercase()).collect();
+
+    let mut seen_handles: HashSet<String> = HashSet::new();
+
+    let mut check_entity = |e: &Entity| {
+        if !is_r12 && e.common.handle.is_empty() {
+            errors.push(format!(
+                "Entity {} is missing a DXF handle (code 5)",
+                e.common.dxftype
+            ));
+        } else if !e.common.handle.is_empty() {
+            let h = e.common.handle.to_ascii_uppercase();
+            if !seen_handles.insert(h.clone()) {
+                errors.push(format!(
+                    "Duplicate entity handle '{h}' on {}",
+                    e.common.dxftype
+                ));
+            }
+        }
+
+        let layer_upper = e.common.layer.to_ascii_uppercase();
+        if layer_upper != "0" && layer_upper != "DEFPOINTS" && !known_layers.contains(&layer_upper)
+        {
+            errors.push(format!(
+                "Entity {} (#{}) references undefined layer '{}'",
+                e.common.dxftype, e.common.handle, e.common.layer
+            ));
+        }
+
+        match &e.kind {
+            EntityKind::Circle { center, radius } | EntityKind::Arc { center, radius, .. } => {
+                if !center.is_finite() || !radius.is_finite() || *radius < 0.0 {
+                    errors.push(format!(
+                        "Degenerate {} (#{}): invalid center/radius ({radius})",
+                        e.common.dxftype, e.common.handle
+                    ));
+                }
+            }
+            EntityKind::Line { start, end } => {
+                if !start.is_finite() || !end.is_finite() {
+                    errors.push(format!(
+                        "Degenerate LINE (#{}): non-finite coordinates",
+                        e.common.handle
+                    ));
+                }
+            }
+            EntityKind::LwPolyline { vertices, .. } => {
+                if vertices.is_empty() {
+                    errors.push(format!(
+                        "Degenerate LWPOLYLINE (#{}): zero vertices",
+                        e.common.handle
+                    ));
+                } else if vertices
+                    .iter()
+                    .any(|v| !v.x.is_finite() || !v.y.is_finite() || !v.bulge.is_finite())
+                {
+                    errors.push(format!(
+                        "Degenerate LWPOLYLINE (#{}): non-finite vertex",
+                        e.common.handle
+                    ));
+                }
+            }
+            EntityKind::Insert { block_name, .. } => {
+                let bkey = block_name.to_ascii_uppercase();
+                if !bkey.is_empty() && !known_blocks.contains(&bkey) {
+                    errors.push(format!(
+                        "INSERT (#{}) references undefined block '{block_name}'",
+                        e.common.handle
+                    ));
+                }
+            }
+            _ => {}
+        }
+    };
+
+    for e in &doc.entities {
+        check_entity(e);
+    }
+    for blk in doc.blocks.values() {
+        for e in &blk.entities {
+            check_entity(e);
+        }
+    }
+
+    let error_samples: Vec<String> = errors.iter().take(10).cloned().collect();
+    let fix_samples: Vec<String> = fixes.iter().take(10).cloned().collect();
+
+    json!({
+        "has_errors": !errors.is_empty(),
+        "error_count": errors.len(),
+        "fix_count": fixes.len(),
+        "error_samples": error_samples,
+        "fix_samples": fix_samples,
+    })
+}
+
+fn sorted_counts_map(counts: HashMap<String, usize>) -> Value {
+    let mut pairs: Vec<(String, usize)> = counts.into_iter().collect();
+    pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut map = Map::new();
+    for (k, v) in pairs {
+        map.insert(k, json!(v));
+    }
+    Value::Object(map)
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+/// Produce the complete `drawing_summary` JSON response matching `drawings.py`.
+pub fn summary(
+    path: &str,
+    include_layouts: bool,
+    include_layers_detail: bool,
+    include_audit: bool,
+    compute_extents: bool,
+) -> Value {
+    let p = Path::new(path);
+    let doc = match load_cached(p) {
+        Ok(d) => d,
+        Err(e) => return json!({ "ok": false, "error": e }),
+    };
+
+    let msp = doc.modelspace_entities();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut proxy_count: usize = 0;
+
+    for e in &msp {
+        *counts.entry(e.common.dxftype.clone()).or_insert(0) += 1;
+        if e.common.dxftype == "ACAD_PROXY_ENTITY" {
+            proxy_count += 1;
+        }
+    }
+
+    let mut layer_names: Vec<String> = doc.layers.keys().cloned().collect();
+    layer_names.sort();
+
+    let mut blocks: Vec<String> = Vec::new();
+    let mut xrefs: Vec<Value> = Vec::new();
+    let mut block_list: Vec<_> = doc.blocks.values().collect();
+    block_list.sort_by(|a, b| a.name.cmp(&b.name));
+    for b in block_list {
+        if b.name.starts_with('*') {
+            continue;
+        }
+        if b.is_xref() {
+            xrefs.push(json!({
+                "name": b.name,
+                "path": b.xref_path,
+                "is_overlay": b.is_overlay(),
+            }));
+        } else {
+            blocks.push(b.name.clone());
+        }
+    }
+
+    let total_entities: usize = counts.values().sum();
+
+    let mut out = Map::new();
+    out.insert("ok".into(), json!(true));
+    out.insert("file".into(), json!(path));
+    out.insert("dxfversion".into(), json!(doc.header.acadver));
+    out.insert("units".into(), json!(doc.header.insunits));
+    out.insert("units_name".into(), json!(unit_name(doc.header.insunits)));
+    out.insert("layers".into(), json!(layer_names));
+    out.insert("entity_counts".into(), sorted_counts_map(counts));
+    out.insert("total_entities".into(), json!(total_entities));
+    out.insert("blocks".into(), json!(blocks));
+    out.insert("xrefs".into(), json!(xrefs));
+
+    if include_layers_detail {
+        let mut sorted_layers: Vec<_> = doc.layers.values().collect();
+        sorted_layers.sort_by(|a, b| a.name.cmp(&b.name));
+        let details: Vec<Value> = sorted_layers
+            .into_iter()
+            .map(|l| {
+                json!({
+                    "name": l.name,
+                    "color": l.color_abs(),
+                    "linetype": l.linetype,
+                    "lineweight_mm": l.lineweight_mm(),
+                    "on": l.is_on(),
+                    "frozen": l.is_frozen(),
+                    "locked": l.is_locked(),
+                    "plot": l.plot,
+                })
+            })
+            .collect();
+        out.insert("layers_detail".into(), json!(details));
+    }
+
+    if include_layouts {
+        let mut layouts_info = Vec::new();
+        for (lname, _, _, paper_size) in doc.resolved_layouts() {
+            if lname.eq_ignore_ascii_case("Model") {
+                continue;
+            }
+            let ents = doc
+                .layout_entities(&lname)
+                .map(|(_, v)| v)
+                .unwrap_or_default();
+            let mut l_counts: HashMap<String, usize> = HashMap::new();
+            let mut vp_count: usize = 0;
+            for e in ents {
+                *l_counts.entry(e.common.dxftype.clone()).or_insert(0) += 1;
+                if e.common.dxftype == "VIEWPORT" {
+                    vp_count += 1;
+                }
+                if e.common.dxftype == "ACAD_PROXY_ENTITY" {
+                    proxy_count += 1;
+                }
+            }
+            let ent_count: usize = l_counts.values().sum();
+            layouts_info.push(json!({
+                "name": lname,
+                "entity_count": ent_count,
+                "viewport_count": vp_count.saturating_sub(1),
+                "entity_counts": sorted_counts_map(l_counts),
+                "paper_size": paper_size,
+            }));
+        }
+        out.insert("layouts".into(), json!(layouts_info));
+    }
+
+    out.insert("proxy_entity_count".into(), json!(proxy_count));
+    if proxy_count > 0 {
+        out.insert(
+            "proxy_warning".into(),
+            json!(format!(
+                "Found {proxy_count} ACAD_PROXY_ENTITY objects (e.g. Tianzheng/custom objects). \
+                 DXF parser cannot explode or read their semantic geometry; inspect via AutoCAD."
+            )),
+        );
+    }
+
+    if compute_extents {
+        let bbox = compute_entities_extents(&doc, &msp);
+        if bbox.has_data
+            && bbox.min_x.is_finite()
+            && bbox.min_y.is_finite()
+            && bbox.max_x.is_finite()
+            && bbox.max_y.is_finite()
+        {
+            let min_x = round3(bbox.min_x);
+            let min_y = round3(bbox.min_y);
+            let max_x = round3(bbox.max_x);
+            let max_y = round3(bbox.max_y);
+            out.insert(
+                "extents".into(),
+                json!({
+                    "min": [min_x, min_y],
+                    "max": [max_x, max_y],
+                    "size": [round3(max_x - min_x), round3(max_y - min_y)],
+                }),
+            );
+        } else {
+            out.insert("extents".into(), Value::Null);
+        }
+    } else {
+        out.insert("extents".into(), Value::Null);
+    }
+
+    if include_audit {
+        out.insert("audit".into(), audit_document(&doc));
+    }
+
+    Value::Object(out)
+}

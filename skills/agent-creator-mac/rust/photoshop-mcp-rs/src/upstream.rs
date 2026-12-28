@@ -1,0 +1,238 @@
+//! Lazy upstream stdio JSON-RPC 2.0 client with bounded timeouts and clean dead-child teardown.
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use crate::config::find_node_binary;
+
+pub enum UpstreamErr {
+    /// Transport/process died or timed out -> drop child so next request reconnects cleanly.
+    Transport(String),
+    /// Upstream stayed alive and returned a JSON-RPC error response.
+    Rpc { code: i64, message: String },
+}
+
+impl UpstreamErr {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Transport(s) => s,
+            Self::Rpc { message, .. } => message,
+        }
+    }
+}
+
+pub struct UpstreamClient {
+    child: Child,
+    stdin: ChildStdin,
+    rx: Receiver<Result<String, String>>,
+    next_id: u64,
+}
+
+fn is_js_script(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some("js" | "mjs" | "cjs")
+    )
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    path.metadata()
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+        .unwrap_or(false)
+}
+
+impl UpstreamClient {
+    /// Spawn upstream process WITHOUT sending `initialize` (used for single-handshake `PSMCP_VISUAL=0` passthrough).
+    pub fn spawn_raw(
+        upstream_path: &Path,
+        node_override: Option<&PathBuf>,
+    ) -> Result<Self, String> {
+        if !upstream_path.is_file() {
+            return Err(format!(
+                "Upstream photoshop-mcp entry not found at {}",
+                upstream_path.display()
+            ));
+        }
+
+        let mut cmd = if node_override.is_some()
+            || is_js_script(upstream_path)
+            || !is_executable_file(upstream_path)
+        {
+            let node = find_node_binary(node_override).ok_or_else(|| {
+                "Could not locate Node.js binary to launch upstream photoshop-mcp (set PHOTOSHOP_MCP_NODE)."
+                    .to_string()
+            })?;
+            let mut c = Command::new(&node);
+            c.arg(upstream_path);
+            c
+        } else {
+            Command::new(upstream_path)
+        };
+
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| {
+                format!(
+                    "Failed to spawn upstream '{}': {e}",
+                    upstream_path.display()
+                )
+            })?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "Failed to acquire upstream stdin".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Failed to acquire upstream stdout".to_string())?;
+
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => {
+                        let _ = tx.send(Err(
+                            "Upstream photoshop-mcp closed stdout unexpectedly".into()
+                        ));
+                        break;
+                    }
+                    Ok(_) => {
+                        if tx.send(Ok(line.clone())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("Upstream read failed: {e}")));
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            child,
+            stdin,
+            rx,
+            next_id: 1,
+        })
+    }
+
+    /// Spawn upstream process and perform the MCP `initialize` + `notifications/initialized` handshake once.
+    pub fn spawn_handshaked(
+        upstream_path: &Path,
+        node_override: Option<&PathBuf>,
+        init_params: &Value,
+        handshake_timeout: Duration,
+    ) -> Result<Self, String> {
+        let mut client = Self::spawn_raw(upstream_path, node_override)?;
+        client
+            .request_with_timeout("initialize", Some(init_params.clone()), handshake_timeout)
+            .map_err(|e| e.message().to_string())?;
+        client
+            .notify("notifications/initialized", None)
+            .map_err(|e| e.message().to_string())?;
+        Ok(client)
+    }
+
+    pub fn notify(&mut self, method: &str, params: Option<Value>) -> Result<(), UpstreamErr> {
+        let msg = if let Some(p) = params {
+            json!({ "jsonrpc": "2.0", "method": method, "params": p })
+        } else {
+            json!({ "jsonrpc": "2.0", "method": method })
+        };
+        writeln!(self.stdin, "{msg}")
+            .map_err(|e| UpstreamErr::Transport(format!("Upstream write failed: {e}")))?;
+        self.stdin
+            .flush()
+            .map_err(|e| UpstreamErr::Transport(format!("Upstream flush failed: {e}")))
+    }
+
+    pub fn request_with_timeout(
+        &mut self,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Value, UpstreamErr> {
+        let id = format!("ps_rs_{}", self.next_id);
+        self.next_id += 1;
+        let msg = if let Some(p) = params {
+            json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": p })
+        } else {
+            json!({ "jsonrpc": "2.0", "id": id, "method": method })
+        };
+        writeln!(self.stdin, "{msg}")
+            .map_err(|e| UpstreamErr::Transport(format!("Upstream write failed: {e}")))?;
+        self.stdin
+            .flush()
+            .map_err(|e| UpstreamErr::Transport(format!("Upstream flush failed: {e}")))?;
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(UpstreamErr::Transport(format!(
+                    "Upstream photoshop-mcp timed out after {}ms on '{method}'",
+                    timeout.as_millis()
+                )));
+            }
+            let raw = match self.rx.recv_timeout(rem) {
+                Ok(Ok(line)) => line,
+                Ok(Err(e)) => return Err(UpstreamErr::Transport(e)),
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(UpstreamErr::Transport(format!(
+                        "Upstream photoshop-mcp timed out after {}ms on '{method}'",
+                        timeout.as_millis()
+                    )));
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(UpstreamErr::Transport(
+                        "Upstream photoshop-mcp process exited unexpectedly".into(),
+                    ));
+                }
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(resp) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if resp.get("id").and_then(|v| v.as_str()) == Some(id.as_str()) {
+                if let Some(err) = resp.get("error") {
+                    let code = err.get("code").and_then(|v| v.as_i64()).unwrap_or(-32603);
+                    let message = err
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Upstream MCP error")
+                        .to_string();
+                    return Err(UpstreamErr::Rpc { code, message });
+                }
+                return Ok(resp.get("result").cloned().unwrap_or(Value::Null));
+            }
+        }
+    }
+}
+
+impl Drop for UpstreamClient {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}

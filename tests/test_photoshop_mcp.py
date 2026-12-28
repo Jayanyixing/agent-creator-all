@@ -1,8 +1,11 @@
-"""The installed Photoshop entry must work without any original Codex home or live app."""
+"""Tests for both the legacy JS visual wrapper and the native Rust `photoshop-mcp-rs` MCP server."""
+from __future__ import annotations
+
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -10,25 +13,339 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = Path("skills/agent-creator-mac")
 PS = SKILL / "mcp/photoshop"
+PS_RS_DIST = ROOT / SKILL / "rust/photoshop-mcp-rs/dist/photoshop-mcp-rs"
+PS_RS_HOME = Path.home() / ".local/bin/photoshop-mcp-rs"
 NODE = shutil.which("node")
+
+# Real 4x4 PNG and 4x4 JPEG fixtures (no Pillow dependency required on macOS system Python 3.9).
+VALID_PNG_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEUlEQVR4nGOoWHACjhiI4wAAB2EeAcWMSPoAAAAASUVORK5CYII="
+)
+VALID_JPG_B64 = (
+    "/9j/4AAQSkZJRgABAQAASABIAAD/4QBMRXhpZgAATU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKAC"
+    "AAQAAAABAAAABKADAAQAAAABAAAABAAAAAD/7QA4UGhvdG9zaG9wIDMuMAA4QklNBAQAAAAAAAA4QklNBCUAAAAAABDUHYzZ"
+    "jwCyBOmACZjs+EJ+/8AAEQgABAAEAwEiAAIRAQMRAf/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIB"
+    "AwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNE"
+    "RUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfI"
+    "ycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/EAB8BAAMBAQEBAQEBAQEAAAAAAAABAgMEBQYHCAkKC//EALURAAIB"
+    "AgQEAwQHBQQEAAECdwABAgMRBAUhMQYSQVEHYXETIjKBCBRCkaGxwQkjM1LwFWJy0QoWJDThJfEXGBkaJicoKSo1Njc4OTpD"
+    "REVGR0hJSlNUVVZXWFlaY2RlZmdoaWpzdHV2d3h5eoKDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXG"
+    "x8jJytLT1NXW19jZ2uLj5OXm5+jp6vLz9PX29/j5+v/bAEMAAgICAgICAwICAwUDAwMFBgUFBQUGCAYGBgYGCAoICAgICAgK"
+    "CgoKCgoKCgwMDAwMDA4ODg4ODw8PDw8PDw8PD//bAEMBAgICBAQEBwQEBxALCQsQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ"
+    "EBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEP/dAAQAAf/aAAwDAQACEQMRAD8A9kooor9sPyM//9k="
+)
+
+
+def _find_rust_binary() -> Path | None:
+    for cand in (PS_RS_DIST, PS_RS_HOME):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+class _McpSession:
+    def __init__(self, binary: Path, extra_env: dict[str, str] | None = None) -> None:
+        env = dict(os.environ)
+        for key in (
+            "PSMCP_VISUAL",
+            "PHOTOSHOP_MCP_UPSTREAM",
+            "PHOTOSHOP_MCP_QUEUE_WAIT_MS",
+            "PHOTOSHOP_MCP_TIMEOUT",
+            "PHOTOSHOP_MCP_TIMEOUT_MS",
+            "AC_TOOLS_BIN",
+        ):
+            env.pop(key, None)
+        if extra_env:
+            env.update(extra_env)
+        self.proc = subprocess.Popen(
+            [str(binary)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        self._next_id = 1
+
+    def __enter__(self) -> _McpSession:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        try:
+            if self.proc.stdin:
+                self.proc.stdin.close()
+            self.proc.wait(timeout=5)
+        except Exception:
+            self.proc.kill()
+            self.proc.wait(timeout=5)
+        finally:
+            if self.proc.stdout:
+                self.proc.stdout.close()
+            if self.proc.stderr:
+                self.proc.stderr.close()
+
+    def request(self, method: str, params: dict[str, object] | None = None) -> dict[str, object]:
+        req_id = self._next_id
+        self._next_id += 1
+        msg: dict[str, object] = {"jsonrpc": "2.0", "id": req_id, "method": method}
+        if params is not None:
+            msg["params"] = params
+        assert self.proc.stdin is not None and self.proc.stdout is not None
+        self.proc.stdin.write(json.dumps(msg) + "\n")
+        self.proc.stdin.flush()
+        line = self.proc.stdout.readline()
+        if not line:
+            stderr = self.proc.stderr.read() if self.proc.stderr else ""
+            raise AssertionError(f"Unexpected EOF from photoshop-mcp-rs. stderr={stderr!r}")
+        resp = json.loads(line)
+        assert resp.get("id") == req_id, f"Mismatched id: {resp}"
+        return resp
+
+    def notify(self, method: str, params: dict[str, object] | None = None) -> None:
+        msg: dict[str, object] = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            msg["params"] = params
+        assert self.proc.stdin is not None
+        self.proc.stdin.write(json.dumps(msg) + "\n")
+        self.proc.stdin.flush()
+
+    def initialize(self) -> dict[str, object]:
+        resp = self.request(
+            "initialize",
+            {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "py-test", "version": "1.0"},
+            },
+        )
+        self.notify("notifications/initialized")
+        return resp
+
+    def call_tool(self, name: str, arguments: dict[str, object]) -> dict[str, object]:
+        resp = self.request("tools/call", {"name": name, "arguments": arguments})
+        assert "error" not in resp, f"Unexpected JSON-RPC error: {resp}"
+        return resp["result"]  # type: ignore[return-value]
+
+
+def _write_mock_upstream(dirpath: Path, log_path: Path) -> Path:
+    script = f"""
+import fs from 'node:fs';
+import readline from 'node:readline';
+
+const LOG = {json.dumps(str(log_path))};
+const VALID_JPG = Buffer.from({json.dumps(VALID_JPG_B64)}, 'base64');
+const VALID_PNG = Buffer.from({json.dumps(VALID_PNG_B64)}, 'base64');
+const activeDocId = Number(process.env.MOCK_ACTIVE_ID ?? 77);
+const captureMode = process.env.MOCK_CAPTURE_MODE ?? 'ok';
+
+function logEvent(ev) {{
+  fs.appendFileSync(LOG, JSON.stringify(ev) + '\\n');
+}}
+
+const TOOLS = [
+  {{
+    name: 'photoshop_execute_script',
+    description: 'Execute JSX',
+    annotations: {{ readOnlyHint: false }},
+    inputSchema: {{ type: 'object', properties: {{ code: {{ type: 'string' }}, document_id: {{ type: ['number', 'null'] }} }} }}
+  }},
+  {{
+    name: 'photoshop_move_layer',
+    description: 'Move layer',
+    annotations: {{ readOnlyHint: false }},
+    inputSchema: {{ type: 'object', properties: {{ document_id: {{ type: ['number', 'null'] }}, deltaX: {{ type: 'number' }}, crash: {{ type: 'boolean' }} }} }}
+  }},
+  {{
+    name: 'photoshop_apply_gaussian_blur',
+    description: 'Blur',
+    annotations: {{ readOnlyHint: false }},
+    inputSchema: {{ type: 'object', properties: {{ radius: {{ type: 'number' }} }} }}
+  }},
+  {{
+    name: 'photoshop_apply_readonly_probe',
+    description: 'RO apply',
+    annotations: {{ readOnlyHint: true }},
+    inputSchema: {{ type: 'object', properties: {{}} }}
+  }},
+  {{
+    name: 'photoshop_get_state',
+    description: 'State',
+    annotations: {{ readOnlyHint: true }},
+    inputSchema: {{ type: 'object', properties: {{}} }}
+  }},
+  {{
+    name: 'photoshop_close_document',
+    description: 'Close',
+    annotations: {{ readOnlyHint: false }},
+    inputSchema: {{ type: 'object', properties: {{ document_id: {{ type: ['number', 'null'] }} }} }}
+  }}
+];
+
+function extractFileLit(code, suffix) {{
+  const escaped = suffix.replace('.', '\\\\.');
+  const re = new RegExp('new File\\\\(("[^"]*' + escaped + '")\\\\)');
+  const m = re.exec(code);
+  return m ? JSON.parse(m[1]) : null;
+}}
+
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+rl.on('line', line => {{
+  const t = line.trim();
+  if (!t) return;
+  const msg = JSON.parse(t);
+  if (msg.id === undefined) {{
+    logEvent({{ notify: msg.method }});
+    return;
+  }}
+  logEvent({{ method: msg.method, name: msg.params?.name, args: msg.params?.arguments }});
+
+  if (msg.method === 'initialize') {{
+    process.stdout.write(JSON.stringify({{
+      jsonrpc: '2.0', id: msg.id,
+      result: {{
+        protocolVersion: msg.params?.protocolVersion || '2025-03-26',
+        serverInfo: {{ name: 'mock-stock-ps', version: '1.7.38' }},
+        capabilities: {{ tools: {{}} }}
+      }}
+    }}) + '\\n');
+    return;
+  }}
+  if (msg.method === 'tools/list') {{
+    const upMode = process.env.MOCK_UPSTREAM_MODE ?? 'stock';
+    const list = upMode === 'no_execute_script'
+      ? TOOLS.filter(t => t.name !== 'photoshop_execute_script')
+      : TOOLS;
+    process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: msg.id, result: {{ tools: list }} }}) + '\\n');
+    return;
+  }}
+  if (msg.method === 'tools/call') {{
+    const {{ name, arguments: args = {{}} }} = msg.params;
+    if (args.crash) process.exit(1);
+    if (name === 'photoshop_apply_readonly_probe') {{
+      process.stdout.write(JSON.stringify({{
+        jsonrpc: '2.0', id: msg.id,
+        result: {{ content: [{{ type: 'text', text: JSON.stringify({{ ok: true, readonly: true }}) }}] }}
+      }}) + '\\n');
+      return;
+    }}
+    if (name === 'photoshop_get_state') {{
+      process.stdout.write(JSON.stringify({{
+        jsonrpc: '2.0', id: msg.id,
+        result: {{ content: [{{ type: 'text', text: JSON.stringify({{ ok: true, id: activeDocId }}) }}] }}
+      }}) + '\\n');
+      return;
+    }}
+    if (name === 'photoshop_close_document') {{
+      process.stdout.write(JSON.stringify({{
+        jsonrpc: '2.0', id: msg.id,
+        result: {{ content: [{{ type: 'text', text: 'closed' }}] }}
+      }}) + '\\n');
+      return;
+    }}
+    if (name === 'photoshop_move_layer') {{
+      process.stdout.write(JSON.stringify({{
+        jsonrpc: '2.0', id: msg.id,
+        result: {{
+          content: [{{ type: 'text', text: 'moved' }}],
+          structuredContent: {{ moved: true, document_id: args.document_id }}
+        }}
+      }}) + '\\n');
+      return;
+    }}
+    if (name === 'photoshop_execute_script') {{
+      const code = String(args.code || '');
+      if (code.trim() === 'return app.documents.length ? app.activeDocument.id : 0;') {{
+        process.stdout.write(JSON.stringify({{
+          jsonrpc: '2.0', id: msg.id,
+          result: {{ content: [{{ type: 'text', text: 'Custom script executed\\nResult: ' + JSON.stringify(String(activeDocId)) }}] }}
+        }}) + '\\n');
+        return;
+      }}
+      if (code.includes('__MCP_review__')) {{
+        const idMatch = /app\\.activeDocument\\.id !== (\\d+)/.exec(code);
+        const docId = idMatch ? Number(idMatch[1]) : activeDocId;
+        const modeMatch = /var mode=("[^"]+"), box=(null|\\[[^\\]]+\\])/.exec(code);
+        const mode = modeMatch ? JSON.parse(modeMatch[1]) : 'auto';
+        const box = modeMatch ? JSON.parse(modeMatch[2]) : null;
+        const viewPath = extractFileLit(code, 'view.jpg');
+        const detailPath = extractFileLit(code, 'detail.png');
+        let overview = false;
+        let detail = false;
+        let rect = box;
+        if (mode !== 'detail' && viewPath) {{
+          if (captureMode === 'corrupt_jpg') {{
+            fs.writeFileSync(viewPath, Buffer.concat([Buffer.from([0xFF, 0xD8, 0xFF, 0xE0]), Buffer.alloc(64, 0xEE)]));
+          }} else {{
+            fs.writeFileSync(viewPath, VALID_JPG);
+          }}
+          overview = true;
+        }}
+        if ((mode === 'detail' || mode === 'both' || box) && detailPath) {{
+          if (captureMode === 'corrupt_png_iend_crc') {{
+            const bad = Buffer.from(VALID_PNG);
+            bad[bad.length - 1] ^= 0xFF;
+            fs.writeFileSync(detailPath, bad);
+          }} else {{
+            fs.writeFileSync(detailPath, VALID_PNG);
+          }}
+          detail = true;
+          if (!rect) rect = [0, 0, 4, 4];
+        }}
+        const toSource = `({{id:${{docId}}, width:1900, height:3000, revision:9, overview:${{overview}}, detail:${{detail}}, ow:973, oh:1536${{rect ? ', rect:' + JSON.stringify(rect) : ''}}}})`;
+        process.stdout.write(JSON.stringify({{
+          jsonrpc: '2.0', id: msg.id,
+          result: {{ content: [{{ type: 'text', text: 'Custom script executed\\nResult: ' + JSON.stringify(toSource) }}] }}
+        }}) + '\\n');
+        return;
+      }}
+      const stampPath = extractFileLit(code, 'stamp');
+      if (stampPath) {{
+        if (code.includes('UNCHANGED')) fs.writeFileSync(stampPath, `unchanged:${{activeDocId}}:9`);
+        else if (code.includes('DETACHED')) fs.writeFileSync(stampPath, `detached:99:9`);
+        else fs.writeFileSync(stampPath, `ready:${{activeDocId}}:9`);
+      }}
+      process.stdout.write(JSON.stringify({{
+        jsonrpc: '2.0', id: msg.id,
+        result: {{ content: [{{ type: 'text', text: 'Custom script executed\\nResult: "ok"' }}] }}
+      }}) + '\\n');
+    }}
+  }}
+}});
+"""
+    mock_path = dirpath / "mock_upstream.mjs"
+    mock_path.write_text(script, encoding="utf-8")
+    return mock_path
 
 
 @unittest.skipUnless(NODE, "requires Node.js")
 class PhotoshopMCPTest(unittest.TestCase):
-    def test_feedback_contract(self):
-        subprocess.run([NODE, "--test", str(ROOT / PS / "feedback.test.mjs")],
-                       check=True, capture_output=True, timeout=30)
+    def test_feedback_contract(self) -> None:
+        subprocess.run(
+            [NODE, "--test", str(ROOT / PS / "feedback.test.mjs")],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
 
     @unittest.skipUnless(shutil.which("rsync"), "requires rsync")
-    def test_isolated_install_and_opt_out(self):
+    def test_isolated_install_and_opt_out(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
             profile = root / "非默认 目录"
-            env = dict(os.environ, HOME=str(root), CODEX_HOME=str(profile),
-                       XDG_STATE_HOME=str(root / "state"))
+            env = dict(
+                os.environ,
+                HOME=str(root),
+                CODEX_HOME=str(profile),
+                XDG_STATE_HOME=str(root / "state"),
+            )
             env.pop("PSMCP_VISUAL", None)
-            subprocess.run(["bash", str(ROOT / "install.sh"), "--client", "codex"],
-                           env=env, check=True, capture_output=True, timeout=30)
+            subprocess.run(
+                ["bash", str(ROOT / "install.sh"), "--client", "codex"],
+                env=env,
+                check=True,
+                capture_output=True,
+                timeout=30,
+            )
             entry = profile / PS / "visual.mjs"
             self.assertEqual(entry.read_bytes(), (ROOT / PS / "visual.mjs").read_bytes())
             self.assertIn("--expected-text", (profile / SKILL / "scripts/psd_audit.py").read_text())
@@ -37,7 +354,8 @@ class PhotoshopMCPTest(unittest.TestCase):
             for dirname in ["core", "tools", "utils"]:
                 (dist / dirname).mkdir(parents=True)
             (dist / "package.json").write_text('{"type":"module"}')
-            (dist / "core/server.js").write_text("""
+            (dist / "core/server.js").write_text(
+                """
 export class PhotoshopMCPServer {
   toolRegistry = new Map([["photoshop_execute_script", {
     name:"photoshop_execute_script", description:"script", inputSchema:{properties:{}}
@@ -52,17 +370,279 @@ export class PhotoshopMCPServer {
   }
   async start(){ console.log(JSON.stringify([...this.toolRegistry.keys()])) }
 }
-""")
+"""
+            )
             (dist / "tools/atomic-shared.js").write_text("export function runSnippet() {}")
-            (dist / "utils/extendscript-result.js").write_text("export function parseExtendScriptPayload() {}")
+            (dist / "utils/extendscript-result.js").write_text(
+                "export function parseExtendScriptPayload() {}"
+            )
             (dist / "index.js").write_text(
-                "import {PhotoshopMCPServer} from './core/server.js'; await new PhotoshopMCPServer().start()")
+                "import {PhotoshopMCPServer} from './core/server.js'; await new PhotoshopMCPServer().start()"
+            )
             for enabled in (True, False):
                 with self.subTest(enabled=enabled):
                     if not enabled:
                         env["PSMCP_VISUAL"] = "0"
-                    data = subprocess.check_output([NODE, str(entry)], env=env, cwd=root,
-                                                   text=True, timeout=10)
+                    data = subprocess.check_output(
+                        [NODE, str(entry)], env=env, cwd=root, text=True, timeout=10
+                    )
                     names = json.loads(data)
                     self.assertIn("photoshop_execute_script", names)
                     self.assertEqual("photoshop_inspect_canvas" in names, enabled)
+
+
+@unittest.skipUnless(_find_rust_binary() is not None, "requires built photoshop-mcp-rs binary")
+class PhotoshopRustMCPTest(unittest.TestCase):
+    def setUp(self) -> None:
+        bin_path = _find_rust_binary()
+        assert bin_path is not None
+        self.bin = bin_path
+
+    def test_version_and_instant_initialize_without_upstream(self) -> None:
+        ver_out = subprocess.check_output([str(self.bin), "--version"], text=True, timeout=5).strip()
+        self.assertRegex(ver_out, r"^photoshop-mcp-rs \d+\.\d+\.\d+\+[0-9a-f]+$")
+        expected_ver = ver_out.split(" ", 1)[1]
+
+        with _McpSession(self.bin, {"PHOTOSHOP_MCP_UPSTREAM": "/nonexistent/never.mjs"}) as mcp:
+            init = mcp.initialize()["result"]
+            self.assertEqual(init["serverInfo"]["version"], expected_ver)
+            self.assertIn("Canvas feedback", init["instructions"])
+            self.assertIn("photoshop_inspect_canvas", init["instructions"])
+
+    @unittest.skipUnless(NODE, "requires Node.js for mock upstream")
+    def test_tools_list_and_passthrough_single_handshake(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            log_vis = root / "visual.jsonl"
+            mock_vis = _write_mock_upstream(root, log_vis)
+
+            with _McpSession(self.bin, {"PHOTOSHOP_MCP_UPSTREAM": str(mock_vis)}) as mcp:
+                mcp.initialize()
+                tools = mcp.request("tools/list", {})["result"]["tools"]
+                by_name = {t["name"]: t for t in tools}
+                self.assertIn("photoshop_inspect_canvas", by_name)
+                self.assertIn("photoshop_audit_psd", by_name)
+                for native in ("photoshop_inspect_canvas", "photoshop_audit_psd"):
+                    self.assertTrue(by_name[native]["annotations"]["readOnlyHint"])
+                    self.assertFalse(by_name[native]["annotations"]["destructiveHint"])
+                for vis in (
+                    "photoshop_execute_script",
+                    "photoshop_move_layer",
+                    "photoshop_apply_gaussian_blur",
+                ):
+                    props = by_name[vis]["inputSchema"]["properties"]
+                    self.assertIn("feedback", props)
+                    self.assertIn("focus_rect", props)
+                    self.assertIn("compare", props)
+                for ro in ("photoshop_apply_readonly_probe", "photoshop_get_state"):
+                    self.assertNotIn("feedback", by_name[ro]["inputSchema"]["properties"])
+
+            # Pure passthrough PSMCP_VISUAL=0: exactly ONE initialize handshake, no injected tools.
+            log_pt = root / "passthrough.jsonl"
+            mock_pt = _write_mock_upstream(root, log_pt)
+            with _McpSession(
+                self.bin,
+                {"PSMCP_VISUAL": "0", "PHOTOSHOP_MCP_UPSTREAM": str(mock_pt)},
+            ) as mcp:
+                init = mcp.initialize()["result"]
+                self.assertEqual(init["serverInfo"]["name"], "mock-stock-ps")
+                tools = mcp.request("tools/list", {})["result"]["tools"]
+                names = {t["name"] for t in tools}
+                self.assertNotIn("photoshop_inspect_canvas", names)
+                self.assertNotIn("photoshop_audit_psd", names)
+                mv = next(t for t in tools if t["name"] == "photoshop_move_layer")
+                self.assertNotIn("feedback", mv["inputSchema"]["properties"])
+
+            events = [json.loads(line) for line in log_pt.read_text().splitlines() if line.strip()]
+            init_calls = [e for e in events if e.get("method") == "initialize"]
+            self.assertEqual(len(init_calls), 1, f"Expected 1 initialize handshake, got {init_calls}")
+
+    @unittest.skipUnless(NODE, "requires Node.js for mock upstream")
+    def test_visual_feedback_compare_corrupt_and_crash_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            log = root / "events.jsonl"
+            mock = _write_mock_upstream(root, log)
+
+            with _McpSession(self.bin, {"PHOTOSHOP_MCP_UPSTREAM": str(mock)}) as mcp:
+                mcp.initialize()
+
+                # Pre-pin ACTIVE_ID (77) for null document_id and strip control flags.
+                r1 = mcp.call_tool(
+                    "photoshop_move_layer",
+                    {"document_id": None, "deltaX": 8, "compare": True},
+                )
+                imgs1 = [b for b in r1["content"] if b["type"] == "image"]
+                self.assertEqual(len(imgs1), 1)
+                self.assertEqual(r1["structuredContent"], {"moved": True, "document_id": 77})
+
+                # Compare=True shows cached previous overview + current overview (2 images).
+                r2 = mcp.call_tool("photoshop_inspect_canvas", {"document_id": 77, "compare": True})
+                imgs2 = [b for b in r2["content"] if b["type"] == "image"]
+                self.assertEqual(len(imgs2), 2)
+                self.assertEqual(r2["structuredContent"]["id"], 77)
+
+                # Close invalidates compare cache.
+                mcp.call_tool("photoshop_close_document", {"document_id": 77})
+                r3 = mcp.call_tool("photoshop_inspect_canvas", {"document_id": 77, "compare": True})
+                self.assertEqual(len([b for b in r3["content"] if b["type"] == "image"]), 1)
+
+                # Script unchanged skips capture; detached warns & clears cache.
+                r_un = mcp.call_tool(
+                    "photoshop_execute_script",
+                    {"code": "// UNCHANGED\nreturn 1;", "document_id": None},
+                )
+                self.assertEqual(len([b for b in r_un["content"] if b["type"] == "image"]), 0)
+                r_det = mcp.call_tool(
+                    "photoshop_execute_script",
+                    {"code": "// DETACHED\nreturn 2;", "document_id": None},
+                )
+                self.assertFalse(r_det.get("isError", False))
+                self.assertIn("Do not replay the script.", "\n".join(b.get("text", "") for b in r_det["content"]))
+
+                # Invalid focus_rect rejected cleanly before mutation.
+                r_bad = mcp.call_tool("photoshop_move_layer", {"document_id": 77, "focus_rect": [0, 0, 0, 1]})
+                self.assertTrue(r_bad.get("isError"))
+
+                # Crash during write: returns error, NEVER replays write, next call reconnects!
+                r_crash = mcp.call_tool("photoshop_move_layer", {"document_id": 77, "crash": True})
+                self.assertTrue(r_crash.get("isError"))
+                r_recover = mcp.call_tool("photoshop_get_state", {})
+                self.assertFalse(r_recover.get("isError", False))
+
+            events = [json.loads(line) for line in log.read_text().splitlines() if line.strip()]
+            crashed_moves = [
+                e for e in events if e.get("name") == "photoshop_move_layer" and e.get("args", {}).get("crash")
+            ]
+            self.assertEqual(len(crashed_moves), 1)
+
+            # Corrupt JPEG rejected by real Rust image decode (edit stays succeeded, preview unavailable).
+            log_bad = root / "corrupt.jsonl"
+            mock_bad = _write_mock_upstream(root, log_bad)
+            with _McpSession(
+                self.bin,
+                {"PHOTOSHOP_MCP_UPSTREAM": str(mock_bad), "MOCK_CAPTURE_MODE": "corrupt_jpg"},
+            ) as mcp:
+                mcp.initialize()
+                r_corrupt = mcp.call_tool("photoshop_move_layer", {"document_id": 77})
+                self.assertFalse(r_corrupt.get("isError", False))
+                self.assertEqual(len([b for b in r_corrupt["content"] if b["type"] == "image"]), 0)
+                txt = "\n".join(b.get("text", "") for b in r_corrupt["content"])
+                self.assertIn("Preview unavailable:", txt)
+
+    def test_photoshop_audit_psd_offline_zero_upstream_spawn(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sentinel = root / "upstream_spawned"
+            trap = root / "trap_upstream.mjs"
+            trap.write_text(
+                f"import fs from 'node:fs'; fs.writeFileSync({json.dumps(str(sentinel))}, '1'); process.exit(99);\n",
+                encoding="utf-8",
+            )
+            mock_ac = root / "mock-ac-tools"
+            mock_ac.write_text(
+                """#!/usr/bin/env bash
+set -euo pipefail
+sub="$1"; shift
+psd="$1"; shift
+case "$(basename "$psd")" in
+  pass.psd)
+    echo '{"file":"pass.psd","size_px":[1000,1000],"color_mode":"RGB","depth":8,"counts":{"layers":9,"groups":3,"text":1,"smart_objects":1,"adjustments":1,"masked":1},"top_level":["参考线与网格"],"fail":[],"warn":[]}'
+    exit 0
+    ;;
+  fail.psd)
+    echo '{"file":"fail.psd","size_px":[1000,1000],"color_mode":"RGB","depth":8,"counts":{"layers":1,"groups":0,"text":0,"smart_objects":0,"adjustments":0,"masked":0},"top_level":["Background"],"fail":["PSD 是拼合的"],"warn":["无智能对象"]}'
+    exit 1
+    ;;
+  *)
+    echo "invalid psd" >&2
+    exit 2
+    ;;
+esac
+""",
+                encoding="utf-8",
+            )
+            mock_ac.chmod(mock_ac.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+            pass_psd = root / "pass.psd"
+            fail_psd = root / "fail.psd"
+            bad_psd = root / "bad.psd"
+            pass_psd.write_bytes(b"8BPS")
+            fail_psd.write_bytes(b"8BPS")
+            bad_psd.write_bytes(b"NOPE")
+
+            with _McpSession(
+                self.bin,
+                {"PHOTOSHOP_MCP_UPSTREAM": str(trap), "AC_TOOLS_BIN": str(mock_ac)},
+            ) as mcp:
+                mcp.initialize()
+
+                r_pass = mcp.call_tool("photoshop_audit_psd", {"path": str(pass_psd)})
+                self.assertFalse(r_pass.get("isError", False))
+                self.assertTrue(r_pass["structuredContent"]["passed"])
+
+                # Exit code 1 returns structured JSON report cleanly with passed=False (not isError).
+                r_fail = mcp.call_tool("photoshop_audit_psd", {"path": str(fail_psd)})
+                self.assertFalse(r_fail.get("isError", False))
+                self.assertFalse(r_fail["structuredContent"]["passed"])
+                self.assertEqual(len(r_fail["structuredContent"]["fail"]), 1)
+
+                # Exit code 2 and missing file return isError=True with structured JSON.
+                r_bad = mcp.call_tool("photoshop_audit_psd", {"path": str(bad_psd)})
+                self.assertTrue(r_bad.get("isError"))
+                r_missing = mcp.call_tool("photoshop_audit_psd", {"path": str(root / "missing.psd")})
+                self.assertTrue(r_missing.get("isError"))
+
+            self.assertFalse(sentinel.exists(), "photoshop_audit_psd must never launch upstream Node")
+
+    @unittest.skipUnless(NODE, "requires Node.js for mock upstream")
+    def test_readonly_before_tools_list_unsupported_upstream_and_png_iend_crc(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1. Read-only photoshop_apply_* called BEFORE tools/list with no active doc must pass through!
+            mock_ro = _write_mock_upstream(root, root / "ro.jsonl")
+            with _McpSession(
+                self.bin,
+                {"PHOTOSHOP_MCP_UPSTREAM": str(mock_ro), "MOCK_ACTIVE_ID": "0"},
+            ) as mcp:
+                mcp.initialize()
+                res = mcp.call_tool("photoshop_apply_readonly_probe", {})
+                self.assertFalse(res.get("isError", False), f"unexpected error: {res}")
+                self.assertIn("readonly", "\n".join(b.get("text", "") for b in res["content"]))
+
+            # 2. Upstream omitting photoshop_execute_script must not intercept visual tool calls!
+            log_no_exec = root / "no_exec.jsonl"
+            mock_no_exec = _write_mock_upstream(root, log_no_exec)
+            with _McpSession(
+                self.bin,
+                {
+                    "PHOTOSHOP_MCP_UPSTREAM": str(mock_no_exec),
+                    "MOCK_UPSTREAM_MODE": "no_execute_script",
+                    "MOCK_ACTIVE_ID": "0",
+                },
+            ) as mcp:
+                mcp.initialize()
+                tools = mcp.request("tools/list", {})["result"]["tools"]
+                self.assertNotIn("photoshop_inspect_canvas", {t["name"] for t in tools})
+                mv = mcp.call_tool("photoshop_move_layer", {"deltaX": 5})
+                self.assertFalse(mv.get("isError", False), f"unexpected error: {mv}")
+                self.assertEqual(len([b for b in mv["content"] if b["type"] == "image"]), 0)
+            self.assertNotIn("photoshop_execute_script", log_no_exec.read_text())
+
+            # 3. Valid PNG with 1 byte flipped in IEND CRC must be rejected!
+            mock_crc = _write_mock_upstream(root, root / "crc.jsonl")
+            with _McpSession(
+                self.bin,
+                {
+                    "PHOTOSHOP_MCP_UPSTREAM": str(mock_crc),
+                    "MOCK_CAPTURE_MODE": "corrupt_png_iend_crc",
+                },
+            ) as mcp:
+                mcp.initialize()
+                insp = mcp.call_tool(
+                    "photoshop_inspect_canvas",
+                    {"document_id": 77, "feedback": "detail", "focus_rect": [0, 0, 4, 4]},
+                )
+                self.assertTrue(insp.get("isError"), f"expected IEND CRC rejection, got: {insp}")
+                self.assertIn("CRC mismatch", "\n".join(b.get("text", "") for b in insp["content"]))

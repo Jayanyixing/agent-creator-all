@@ -1,14 +1,48 @@
 #!/usr/bin/env python3
 """Bind review scopes to file versions and verify the bytes before delivery."""
+from __future__ import annotations
+
 import argparse
 import hashlib
 import json
 import os
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+
+def _find_ac_tools() -> Path | None:
+    if os.environ.get("AC_TOOLS_DISABLE") == "1":
+        return None
+    env_bin = os.environ.get("AC_TOOLS_BIN")
+    if env_bin:
+        p = Path(env_bin)
+        if p.is_file() and os.access(str(p), os.X_OK):
+            return p
+    local = Path(__file__).resolve().parent.parent / "rust/ac-tools/dist/ac-tools"
+    if local.is_file() and os.access(str(local), os.X_OK):
+        return local
+    home_bin = Path.home() / ".local/bin/ac-tools"
+    if home_bin.is_file() and os.access(str(home_bin), os.X_OK):
+        return home_bin
+    return None
+
+
+def _dispatch_ac_tools(argv: list[str]) -> int | None:
+    bin_path = _find_ac_tools()
+    if bin_path is None:
+        return None
+    if sys.stdout is sys.__stdout__ and sys.stderr is sys.__stderr__:
+        return subprocess.run([str(bin_path), "delivery-version", *argv]).returncode
+    proc = subprocess.run([str(bin_path), "delivery-version", *argv], capture_output=True, text=True)
+    if proc.stdout:
+        sys.stdout.write(proc.stdout)
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+    return proc.returncode
 
 
 def file_version(path):
@@ -81,6 +115,9 @@ def verify(receipt):
 
 
 def main():
+    dispatched = _dispatch_ac_tools(sys.argv[1:])
+    if dispatched is not None:
+        return dispatched
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     create = commands.add_parser("record", help="Record the exact files and scopes being reviewed")

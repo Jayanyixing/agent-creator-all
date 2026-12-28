@@ -1,13 +1,18 @@
 """Comprehensive regression tests for the native Rust SketchUp headless + desktop dual-engine MCP server."""
+from __future__ import annotations
+
+import base64
 import ctypes
 import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
 import zipfile
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = Path("skills/agent-creator-mac")
@@ -49,10 +54,44 @@ def _find_sketchup_framework() -> Path | None:
 SKETCHUP_FW = _find_sketchup_framework()
 
 
-def _make_synthetic_skp(dest: Path, version: str = "26.0.428", *, include_zip: bool = True, include_thumb: bool = True) -> None:
-    hdr = f"\ufeff\u0effSketchUp Model\ufeff{{{version}}}VFF".encode("utf-16-le")
+def _png_chunk(ctype: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+
+def _make_valid_png(width: int = 1, height: int = 1) -> bytes:
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    raw_rows = b"".join(b"\x00" + b"\x11\x88\xff\xff" * width for _ in range(height))
+    idat = zlib.compress(raw_rows)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", idat)
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+# Minimal valid 1x1 baseline JPEG (decodable by jpeg-decoder)
+VALID_1X1_JPEG = base64.b64decode(
+    "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////"
+    "////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAA"
+    "AAAAAAAAAAAAAP/aAAgBAQABPxA="
+)
+
+
+def _make_synthetic_skp(
+    dest: Path,
+    version: str | None = "26.0.428",
+    *,
+    include_zip: bool = True,
+    include_thumb: bool = True,
+    thumb_bytes: bytes | None = None,
+    fill_byte: bytes = b"\x00",
+) -> None:
+    ver_tok = f"{{{version}}}" if version is not None else "{not_a_ver}"
+    hdr = f"\ufeff\u0effSketchUp Model\ufeff{ver_tok}VFF".encode("utf-16-le")
     if not include_zip:
-        dest.write_bytes(hdr + b"\x00" * 4096)
+        dest.write_bytes(hdr + fill_byte * 4096)
         return
     with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tf:
         tmp_zip = Path(tf.name)
@@ -60,7 +99,10 @@ def _make_synthetic_skp(dest: Path, version: str = "26.0.428", *, include_zip: b
         with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_STORED) as zf:
             zf.writestr("model.dat", b"SKP_PAYLOAD" * 200)
             if include_thumb:
-                zf.writestr("meta/preview_thumbnail.png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+                zf.writestr(
+                    "meta/preview_thumbnail.png",
+                    thumb_bytes if thumb_bytes is not None else _make_valid_png(2, 2),
+                )
         dest.write_bytes(hdr + tmp_zip.read_bytes())
     finally:
         tmp_zip.unlink(missing_ok=True)
@@ -310,6 +352,39 @@ class SketchUpRustMCPTest(unittest.TestCase):
         )
         self.assertEqual(fmt.returncode, 0, f"cargo fmt --check failed:\n{fmt.stdout}\n{fmt.stderr}")
 
+        # P2-E: --version and MCP serverInfo.version embed git short SHA
+        ver_proc = subprocess.run(
+            [str(self.bin_path), "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=10,
+        )
+        self.assertEqual(ver_proc.returncode, 0)
+        ver_line = ver_proc.stdout.strip()
+        self.assertRegex(ver_line, r"^sketchup-mcp-rs \d+\.\d+\.\d+\+[0-9a-f]{7,}$")
+        expected_ver = ver_line.split(" ", 1)[1]
+
+        env_headless = dict(os.environ, SKETCHUP_MCP_UPSTREAM="/nonexistent/missing.mjs")
+        env_headless.pop("SKETCHUP_MCP_ENHANCED", None)
+        init_resps = _run_mcp_session(
+            self.bin_path,
+            [
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "ci", "version": "1"},
+                    },
+                }
+            ],
+            env=env_headless,
+        )
+        self.assertEqual(init_resps[0]["result"]["serverInfo"]["version"], expected_ver)
+
     def test_p1_thumbnail_extraction_safety_and_audit_hardening(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
@@ -499,19 +574,114 @@ class SketchUpRustMCPTest(unittest.TestCase):
                 self.assertEqual(sv["operations"]["purge_unused_materials"]["status"], "skipped")
                 self.assertTrue(any(s["operation"] == "purge_unused_materials" for s in sv["skipped_operations"]))
 
+            # P2-A: Headless export_obj with overwrite=true when _sun.json is pre-created as a directory
+            # MUST fail and keep pre-existing .obj / .mtl bytes 100% intact!
+            tx_dir = root / "tx_overwrite_dir_fail"
+            tx_dir.mkdir()
+            (tx_dir / "tx.obj").write_bytes(b"ORIGINAL_OBJ_BYTES")
+            (tx_dir / "tx.mtl").write_bytes(b"ORIGINAL_MTL_BYTES")
+            (tx_dir / "tx_sun.json").mkdir()
+            r_tx = _run_mcp_session(
+                self.bin_path,
+                [
+                    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "ci", "version": "1"}}},
+                    {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "skp_headless_export_obj", "arguments": {"path": str(skp), "folder": str(tx_dir), "name": "tx", "overwrite": True}}},
+                ],
+                env=env_headless,
+            )
+            r_tx_by = {r["id"]: r for r in r_tx}
+            self.assertTrue(r_tx_by[2]["result"].get("isError"), "Should fail when _sun.json is a directory")
+            self.assertEqual((tx_dir / "tx.obj").read_bytes(), b"ORIGINAL_OBJ_BYTES")
+            self.assertEqual((tx_dir / "tx.mtl").read_bytes(), b"ORIGINAL_MTL_BYTES")
+            self.assertTrue((tx_dir / "tx_sun.json").is_dir())
+
+            # P2-B: Audit without --expected-version on unparseable version, 2020+ZIP, corrupt PNG, and truncated 4096-byte real 2020 SKP with --verify-sdk
+            bad_ver = root / "p2b_bad_ver.skp"
+            _make_synthetic_skp(bad_ver, version=None, include_zip=False, fill_byte=b"\x77")
+            p_bv = subprocess.run([str(self.bin_path), "audit", str(bad_ver)], capture_output=True, text=True, encoding="utf-8", timeout=15)
+            self.assertEqual(p_bv.returncode, 1, p_bv.stdout)
+            self.assertIn("invalid_version", {c["code"] for c in json.loads(p_bv.stdout)["checks"] if c["status"] == "FAIL"})
+
+            hybrid_2020 = root / "p2b_hybrid_2020_zip.skp"
+            _make_synthetic_skp(hybrid_2020, version="20.2.172", include_zip=True)
+            p_hyb = subprocess.run([str(self.bin_path), "audit", str(hybrid_2020)], capture_output=True, text=True, encoding="utf-8", timeout=15)
+            self.assertEqual(p_hyb.returncode, 1, p_hyb.stdout)
+            self.assertIn("container_version_mismatch", {c["code"] for c in json.loads(p_hyb.stdout)["checks"] if c["status"] == "FAIL"})
+
+            bad_png_skp = root / "p2b_corrupt_png.skp"
+            _make_synthetic_skp(bad_png_skp, version="26.0.428", include_zip=True, thumb_bytes=b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
+            p_bp = subprocess.run([str(self.bin_path), "audit", str(bad_png_skp)], capture_output=True, text=True, encoding="utf-8", timeout=15)
+            self.assertEqual(p_bp.returncode, 1, p_bp.stdout)
+            self.assertIn("corrupt_thumbnail", {c["code"] for c in json.loads(p_bp.stdout)["checks"] if c["status"] == "FAIL"})
+
+            real_2020 = root / "v2020.skp"
+            p_ok_sdk = subprocess.run([str(self.bin_path), "audit", str(real_2020), "--verify-sdk"], capture_output=True, text=True, encoding="utf-8", timeout=30)
+            self.assertEqual(p_ok_sdk.returncode, 0, p_ok_sdk.stdout)
+            ok_sdk_rep = json.loads(p_ok_sdk.stdout)
+            self.assertEqual(ok_sdk_rep["verification_scope"], "container_and_sdk")
+            self.assertIn("sdk_readability", {c["code"] for c in ok_sdk_rep["checks"] if c["status"] == "PASS"})
+
+            trunc_2020 = root / "trunc_2020.skp"
+            trunc_2020.write_bytes(real_2020.read_bytes()[:4096])
+            p_tr_c = subprocess.run([str(self.bin_path), "audit", str(trunc_2020)], capture_output=True, text=True, encoding="utf-8", timeout=15)
+            tr_c_rep = json.loads(p_tr_c.stdout)
+            self.assertEqual(tr_c_rep["verification_scope"], "container_only")
+            self.assertIn("legacy_unverified_body", {c["code"] for c in tr_c_rep["checks"] if c["status"] == "WARN"})
+
+            p_tr_sdk = subprocess.run([str(self.bin_path), "audit", str(trunc_2020), "--verify-sdk"], capture_output=True, text=True, encoding="utf-8", timeout=30)
+            self.assertEqual(p_tr_sdk.returncode, 1, p_tr_sdk.stdout)
+            tr_sdk_rep = json.loads(p_tr_sdk.stdout)
+            self.assertFalse(tr_sdk_rep["ok"])
+            self.assertEqual(tr_sdk_rep["verification_scope"], "container_and_sdk")
+            self.assertIn("sdk_readability", {c["code"] for c in tr_sdk_rep["checks"] if c["status"] == "FAIL"})
+
+            # skp_headless_info (default verify_sdk=true) MUST also fail on truncated 4096-byte 2020 SKP
+            r_trunc_info = _run_mcp_session(
+                self.bin_path,
+                [
+                    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "ci", "version": "1"}}},
+                    {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "skp_headless_info", "arguments": {"path": str(trunc_2020)}}},
+                ],
+                env=env_headless,
+            )
+            self.assertTrue({r["id"]: r for r in r_trunc_info}[2]["result"].get("isError"))
+
+            # P2-D: skp_headless_save_version with "latest", "current", "versionless", "2021+", and "v2020" all pass readback!
+            save_alias_reqs = [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "ci", "version": "1"}}},
+            ]
+            aliases = [("latest", "out_latest.skp"), ("current", "out_current.skp"), ("versionless", "out_versionless.skp"), ("2021+", "out_2021p.skp"), ("v2020", "out_v2020.skp")]
+            for i, (ver_alias, fname) in enumerate(aliases, start=2):
+                save_alias_reqs.append({
+                    "jsonrpc": "2.0",
+                    "id": i,
+                    "method": "tools/call",
+                    "params": {"name": "skp_headless_save_version", "arguments": {"path": str(skp), "output_path": str(root / fname), "version": ver_alias}},
+                })
+            alias_resps = {r["id"]: r for r in _run_mcp_session(self.bin_path, save_alias_reqs, env=env_headless)}
+            for i, (ver_alias, fname) in enumerate(aliases, start=2):
+                self.assertFalse(alias_resps[i]["result"].get("isError", False), f"alias={ver_alias}: {alias_resps[i]}")
+                payload = json.loads(alias_resps[i]["result"]["content"][0]["text"])
+                self.assertTrue(payload["ok"] and payload["version_verified"], payload)
+                self.assertTrue((root / fname).is_file())
+
     @unittest.skipUnless(NODE, "requires Node.js for mock upstream desktop protocol tests")
     def test_p1_p2_desktop_proxy_protocols_undo_ensure_sun_passthrough_and_recovery(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
             state_file = root / "mock_state.json"
             state_file.write_text(json.dumps({"inits": 0, "undo_calls": 0, "runs": 0}), encoding="utf-8")
-            blocked_sun = root / "scene_sun.json"
-            blocked_sun.mkdir()  # Make target sun JSON path a directory so write fails!
+            blocked_dir = root / "blocked_export"
+            blocked_dir.mkdir()
+            (blocked_dir / "scene.obj").write_bytes(b"KEEP_OLD_OBJ")
+            (blocked_dir / "scene.mtl").write_bytes(b"KEEP_OLD_MTL")
+            (blocked_dir / "scene_sun.json").mkdir()  # Target sun JSON path is a directory!
 
             mock_upstream = root / "mock_upstream.mjs"
             mock_upstream.write_text(
                 f"""
 import fs from 'node:fs';
+import path from 'node:path';
 import readline from 'node:readline';
 
 const STATE = {json.dumps(str(state_file))};
@@ -547,11 +717,13 @@ rl.on('line', (line) => {{
         {{ name: 'undo', description: 'undo', inputSchema: {{ type: 'object', properties: {{}} }} }},
         {{ name: 'open_model', description: 'open', inputSchema: {{ type: 'object', properties: {{ path: {{ type: 'string' }} }} }} }},
         {{ name: 'model_info', description: 'info', inputSchema: {{ type: 'object', properties: {{}} }} }},
-        {{ name: 'export_for_render', description: 'export', inputSchema: {{ type: 'object', properties: {{ folder: {{ type: 'string' }} }} }} }}
+        {{ name: 'save_model', description: 'save', inputSchema: {{ type: 'object', properties: {{ path: {{ type: 'string' }} }} }} }},
+        {{ name: 'export_for_render', description: 'export', inputSchema: {{ type: 'object', properties: {{ folder: {{ type: 'string' }}, name: {{ type: 'string' }}, overwrite: {{ type: 'boolean' }} }} }} }}
       ] }}
     }}) + '\\n');
   }} else if (msg.method === 'tools/call') {{
     const name = msg.params?.name;
+    const args = msg.params?.arguments || {{}};
     if (MODE === 'crash_once' && name === 'ping') {{
       const run = bump('runs');
       if (run === 1) process.exit(1);
@@ -565,9 +737,8 @@ rl.on('line', (line) => {{
     }} else if (name === 'model_info') {{
       process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: msg.id, result: {{ isError: true, content: [{{ type: 'text', text: 'No active model' }}] }} }}) + '\\n');
     }} else if (name === 'run_ruby') {{
-      const code = msg.params?.arguments?.code || '';
+      const code = args.code || '';
       if (code.includes('Sketchup.undo')) {{
-        // Simulate undo executed inside SketchUp, but missing JSON sentinel receipt!
         process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: msg.id, result: {{ content: [{{ type: 'text', text: JSON.stringify({{ stdout: '' }}) }}] }} }}) + '\\n');
       }} else if (code.includes('__shadow_read')) {{
         process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: msg.id, result: {{ content: [{{ type: 'text', text: JSON.stringify({{ stdout: '__SU_ENH_JSON__' + JSON.stringify({{ display: true, sun_elevation_deg: 45, sun_azimuth_deg: 180, time_local_iso: '2026-06-21T12:00:00' }}) }}) }}] }} }}) + '\\n');
@@ -576,8 +747,22 @@ rl.on('line', (line) => {{
       bump('undo_calls');
       process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: msg.id, result: {{ content: [{{ type: 'text', text: '{{"ok":true}}' }}] }} }}) + '\\n');
     }} else if (name === 'export_for_render') {{
-      const obj = {json.dumps(str(root / "scene.obj"))};
-      process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: msg.id, result: {{ content: [{{ type: 'text', text: JSON.stringify({{ ok: true, files: {{ obj }} }}) }}] }} }}) + '\\n');
+      const dir = args.folder;
+      const stem = args.name || 'scene';
+      fs.mkdirSync(dir, {{ recursive: true }});
+      const obj = path.join(dir, stem + '.obj');
+      const mtl = path.join(dir, stem + '.mtl');
+      const cams = path.join(dir, stem + '_cameras.json');
+      const lights = path.join(dir, stem + '_lights.json');
+      const texDir = path.join(dir, stem + '_textures');
+      fs.mkdirSync(texDir, {{ recursive: true }});
+      const tex = path.join(texDir, 'wood.png');
+      fs.writeFileSync(obj, 'NEW_OBJ');
+      fs.writeFileSync(mtl, 'NEW_MTL');
+      fs.writeFileSync(cams, '[{{"name":"Scene 1"}}]');
+      fs.writeFileSync(lights, '[]');
+      fs.writeFileSync(tex, 'TEX');
+      process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: msg.id, result: {{ content: [{{ type: 'text', text: JSON.stringify({{ ok: true, files: {{ obj, mtl, cameras: cams, lights }} }}) }}] }} }}) + '\\n');
     }}
   }}
 }});
@@ -589,14 +774,16 @@ rl.on('close', () => process.exit(0));
             base_env = dict(os.environ, SKETCHUP_MCP_UPSTREAM=str(mock_upstream), SKETCHUP_MCP_NODE=NODE)
             base_env.pop("SKETCHUP_MCP_ENHANCED", None)
 
-            # A. P1-5 (undo no double call) + P2-1 (ensure_sketchup checks open_model failure) + P2-2 (sun write failure not published)
+            # A. P1-5 (undo no double call) + P2-1 (ensure_sketchup checks open_model failure) + P1-B (staged export pre-check/rollback)
             resps = _run_mcp_session(
                 self.bin_path,
                 [
                     {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "ci", "version": "1"}}},
                     {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "undo", "arguments": {}}},
                     {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "ensure_sketchup", "arguments": {"path": "/tmp/nonexistent.skp"}}},
-                    {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "export_for_render", "arguments": {"folder": str(root)}}},
+                    {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "export_for_render", "arguments": {"folder": str(blocked_dir), "overwrite": True}}},
+                    {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "export_for_render", "arguments": {"folder": str(root / "clean_out"), "name": "../escape"}}},
+                    {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "export_for_render", "arguments": {"folder": str(root / "clean_out"), "name": "villa"}}},
                 ],
                 env=base_env,
             )
@@ -604,9 +791,45 @@ rl.on('close', () => process.exit(0));
             self.assertTrue(by_id[2]["result"].get("isError"), "Missing undo receipt must surface error")
             self.assertEqual(json.loads(state_file.read_text())["undo_calls"], 0, "Must NEVER double-call upstream undo!")
             self.assertTrue(by_id[3]["result"].get("isError"), "ensure_sketchup must propagate open_model failure")
-            efr = json.loads(by_id[4]["result"]["content"][0]["text"])
-            self.assertNotIn("sun", efr["files"], "Failed sun JSON write must NOT be published in files.sun")
-            self.assertTrue(any("failed to write" in n.lower() for n in efr.get("notes", [])))
+            # P1-B: overwrite=true when _sun.json is a directory MUST fail AND keep existing .obj/.mtl intact
+            self.assertTrue(by_id[4]["result"].get("isError"), "export_for_render must fail when _sun.json is a directory")
+            self.assertEqual((blocked_dir / "scene.obj").read_bytes(), b"KEEP_OLD_OBJ")
+            self.assertEqual((blocked_dir / "scene.mtl").read_bytes(), b"KEEP_OLD_MTL")
+            # P1-B: path traversal rejected
+            self.assertTrue(by_id[5]["result"].get("isError"), "export_for_render must reject path traversal in name")
+            # P1-B: clean export succeeds and rewrites reported paths to real_folder
+            self.assertFalse(by_id[6]["result"].get("isError", False), by_id[6])
+            clean_res = json.loads(by_id[6]["result"]["content"][0]["text"])
+            clean_dir = root / "clean_out"
+            self.assertEqual(clean_res["files"]["obj"], str(clean_dir / "villa.obj"))
+            self.assertEqual(clean_res["files"]["sun"], str(clean_dir / "villa_sun.json"))
+            self.assertTrue((clean_dir / "villa.obj").is_file())
+            self.assertTrue((clean_dir / "villa_sun.json").is_file())
+            self.assertTrue((clean_dir / "villa_textures/wood.png").is_file())
+
+            # P1-B dedicated conflict test: pre-existing .mtl + _cameras.json + _lights.json + _sun.json and NO .obj with overwrite=false
+            companion_dir = root / "companion_conflict"
+            companion_dir.mkdir()
+            sentinels = {
+                companion_dir / "scene.mtl": b"PRE_MTL",
+                companion_dir / "scene_cameras.json": b"PRE_CAMS",
+                companion_dir / "scene_lights.json": b"PRE_LIGHTS",
+                companion_dir / "scene_sun.json": b"PRE_SUN",
+            }
+            for fp, data in sentinels.items():
+                fp.write_bytes(data)
+            r_comp = _run_mcp_session(
+                self.bin_path,
+                [
+                    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "ci", "version": "1"}}},
+                    {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "export_for_render", "arguments": {"folder": str(companion_dir), "name": "scene", "overwrite": False}}},
+                ],
+                env=base_env,
+            )
+            self.assertTrue({r["id"]: r for r in r_comp}[2]["result"].get("isError"), "Must fail when companion files exist even without .obj!")
+            self.assertFalse((companion_dir / "scene.obj").exists(), ".obj must NOT be created on companion conflict")
+            for fp, data in sentinels.items():
+                self.assertEqual(fp.read_bytes(), data, f"{fp.name} was modified despite overwrite=false!")
 
             # B. P2-3: Passthrough mode (SKETCHUP_MCP_ENHANCED=0) sends initialize exactly ONCE
             state_file.write_text(json.dumps({"inits": 0, "undo_calls": 0, "runs": 0}), encoding="utf-8")
@@ -647,15 +870,398 @@ rl.on('close', () => process.exit(0));
             self.assertIn("capture_views", reconnected_names)
             self.assertIn("skp_headless_info", reconnected_names)
 
+    @unittest.skipUnless(NODE and shutil.which("ruby"), "requires Node.js and Ruby for capture_views & ensure/save_model tests")
+    def test_p1c_capture_views_and_p2c_ensure_sketchup_and_save_model(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            valid_png_b64 = base64.b64encode(_make_valid_png(4, 4)).decode("ascii")
+            valid_jpg_b64 = base64.b64encode(VALID_1X1_JPEG).decode("ascii")
+
+            # Prepare real synthetic SKP files for save_model & ensure_sketchup path tests
+            target_skp = root / "project.skp"
+            other_skp = root / "other.skp"
+            _make_synthetic_skp(target_skp, "26.0.428")
+            _make_synthetic_skp(other_skp, "26.0.428")
+            target_sym = root / "project_link.skp"
+            target_sym.symlink_to(target_skp)
+
+            skp_26_bytes = target_skp.read_bytes()
+            skp_20_path = root / "template_2020.skp"
+            _make_synthetic_skp(skp_20_path, "20.2.172", include_zip=False, fill_byte=b"\x42")
+            skp_20_bytes = skp_20_path.read_bytes()
+
+            # Fake `open` launcher script in isolated PATH (NEVER launches real SketchUp!)
+            fake_bin_dir = root / "fake_bin"
+            fake_bin_dir.mkdir()
+            launch_marker = root / "launched.flag"
+            fake_open = fake_bin_dir / "open"
+            fake_open.write_text(
+                f"#!/bin/sh\necho launched > {json.dumps(str(launch_marker))}\nexit 0\n",
+                encoding="utf-8",
+            )
+            fake_open.chmod(0o755)
+            fake_app = root / "FakeSketchUp.app"
+            fake_app.mkdir()
+
+            # Ruby stub that executes the ACTUAL Ruby snippet produced by build_capture_views!
+            ruby_harness = root / "ruby_harness.rb"
+            ruby_harness.write_text(
+                f"""
+require 'base64'
+require 'fileutils'
+
+module Geom
+  class Point3d
+    attr_accessor :x, :y, :z
+    def initialize(x=0,y=0,z=0); @x=x; @y=y; @z=z; end
+    def offset(v, d); self; end
+  end
+  class Vector3d
+    attr_accessor :x, :y, :z
+    def initialize(x=0,y=0,z=1); @x=x; @y=y; @z=z; end
+    def normalize; self; end
+    def to_a; [@x, @y, @z]; end
+  end
+  class BoundingBox
+    def empty?; true; end
+    def center; Point3d.new; end
+    def diagonal; 10.0; end
+  end
+end
+ORIGIN = Geom::Point3d.new
+Y_AXIS = Geom::Vector3d.new(0, 1, 0)
+Z_AXIS = Geom::Vector3d.new(0, 0, 1)
+
+module Sketchup
+  class Camera
+    attr_accessor :eye, :target, :up, :fov, :height, :aspect_ratio
+    def initialize(e, t, u); @eye=e; @target=t; @up=u; @persp=true; @fov=35.0; @height=100.0; @aspect_ratio=1.5; end
+    def perspective?; @persp; end
+    def perspective=(v); @persp = !!v; end
+    def is_2d?; false; end
+  end
+  class FakeView
+    attr_accessor :camera
+    def initialize; @camera = Camera.new(ORIGIN, Geom::Point3d.new(1,0,0), Z_AXIS); end
+    def vpwidth; 800; end
+    def vpheight; 600; end
+    def invalidate; end
+    def zoom_extents; end
+    def write_image(opts)
+      fp = opts[:filename]
+      mode = ENV['CAPTURE_MODE'] || 'ok'
+      if mode == 'fail_with_stale'
+        # Simulate pre-existing stale non-empty file at target while write_image returns false!
+        File.binwrite(fp, Base64.decode64({json.dumps(valid_jpg_b64)}))
+        return false
+      elsif mode == 'corrupt_bytes'
+        File.binwrite(fp, 'NOT_A_REAL_JPEG_OR_PNG_FILE')
+        return true
+      elsif mode == 'ok_png'
+        File.binwrite(fp, Base64.decode64({json.dumps(valid_png_b64)}))
+        return true
+      else
+        File.binwrite(fp, Base64.decode64({json.dumps(valid_jpg_b64)}))
+        return true
+      end
+    end
+  end
+  class FakePages
+    attr_accessor :selected_page
+    def [](name); nil; end
+    def find; nil; end
+  end
+  class FakeLayers
+    def each; end
+    def [](i); nil; end
+    def folders; []; end
+  end
+  class FakeModel
+    def active_view; @v ||= FakeView.new; end
+    def pages; @p ||= FakePages.new; end
+    def layers; @l ||= FakeLayers.new; end
+    def options; {{ 'PageOptions' => {{ 'ShowTransition' => true }} }}; end
+    def shadow_info; {{}}; end
+    def bounds; Geom::BoundingBox.new; end
+  end
+  def self.active_model; @m ||= FakeModel.new; end
+end
+
+eval(File.read(ARGV[0]))
+""",
+                encoding="utf-8",
+            )
+
+            mock_upstream = root / "mock_p1c_p2c.mjs"
+            mock_upstream.write_text(
+                f"""
+import fs from 'node:fs';
+import readline from 'node:readline';
+import {{ execFileSync }} from 'node:child_process';
+
+const HARNESS = {json.dumps(str(ruby_harness))};
+const LAUNCH_MARKER = {json.dumps(str(launch_marker))};
+const SKP26 = Buffer.from({json.dumps(base64.b64encode(skp_26_bytes).decode("ascii"))}, 'base64');
+const SKP20 = Buffer.from({json.dumps(base64.b64encode(skp_20_bytes).decode("ascii"))}, 'base64');
+const MODE = process.env.TEST_MODE || 'capture';
+
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+rl.on('line', (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id === undefined) return;
+  if (msg.method === 'initialize') {{
+    process.stdout.write(JSON.stringify({{
+      jsonrpc: '2.0', id: msg.id,
+      result: {{ protocolVersion: '2025-03-26', serverInfo: {{ name: 'sketchup', version: '1.10.0' }}, capabilities: {{ tools: {{}} }}, instructions: 'stock' }}
+    }}) + '\\n');
+  }} else if (msg.method === 'tools/list') {{
+    process.stdout.write(JSON.stringify({{
+      jsonrpc: '2.0', id: msg.id,
+      result: {{ tools: [
+        {{ name: 'ping', description: 'ping', inputSchema: {{ type: 'object', properties: {{}} }} }},
+        {{ name: 'run_ruby', description: 'ruby', inputSchema: {{ type: 'object', properties: {{ code: {{ type: 'string' }} }} }} }},
+        {{ name: 'open_model', description: 'open', inputSchema: {{ type: 'object', properties: {{ path: {{ type: 'string' }} }} }} }},
+        {{ name: 'model_info', description: 'info', inputSchema: {{ type: 'object', properties: {{}} }} }},
+        {{ name: 'save_model', description: 'save', inputSchema: {{ type: 'object', properties: {{ path: {{ type: 'string' }} }} }} }}
+      ] }}
+    }}) + '\\n');
+  }} else if (msg.method === 'tools/call') {{
+    const name = msg.params?.name;
+    const args = msg.params?.arguments || {{}};
+    if (name === 'ping') {{
+      if (MODE.startsWith('cold_')) {{
+        if (!fs.existsSync(LAUNCH_MARKER)) {{
+          process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: msg.id, result: {{ isError: true, content: [{{ type: 'text', text: 'Cannot connect to SketchUp' }}] }} }}) + '\\n');
+        }} else {{
+          process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: msg.id, result: {{ content: [{{ type: 'text', text: JSON.stringify({{ connected: true, model: 'Loaded' }}) }}] }} }}) + '\\n');
+        }}
+      }} else if (MODE.startsWith('warm_')) {{
+        process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: msg.id, result: {{ isError: true, content: [{{ type: 'text', text: "undefined method `title' for nil:NilClass" }}] }} }}) + '\\n');
+      }} else {{
+        process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: msg.id, result: {{ content: [{{ type: 'text', text: JSON.stringify({{ connected: true, model: 'Active' }}) }}] }} }}) + '\\n');
+      }}
+    }} else if (name === 'open_model') {{
+      process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: msg.id, result: {{ content: [{{ type: 'text', text: JSON.stringify({{ ok: true }}) }}] }} }}) + '\\n');
+    }} else if (name === 'model_info') {{
+      const p = process.env.MOCK_ACTIVE_PATH ?? '';
+      process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: msg.id, result: {{ content: [{{ type: 'text', text: JSON.stringify({{ title: 'T', path: p }}) }}] }} }}) + '\\n');
+    }} else if (name === 'run_ruby') {{
+      const code = args.code || '';
+      if (MODE === 'save_mismatch' || MODE === 'save_match') {{
+        const m = code.match(/decode64\\("([^"]+)"\\)/);
+        const p = JSON.parse(Buffer.from(m[1], 'base64').toString('utf8'));
+        const payload = MODE === 'save_mismatch' ? SKP26 : SKP20;
+        fs.writeFileSync(p.path, payload);
+        process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: msg.id, result: {{ content: [{{ type: 'text', text: JSON.stringify({{ stdout: '__SU_ENH_JSON__' + JSON.stringify({{ ok: true, path: p.path, size_bytes: payload.length, requested_version: p.version }}) }}) }}] }} }}) + '\\n');
+        return;
+      }}
+      const tmpRb = {json.dumps(str(root / "snippet.rb"))};
+      fs.writeFileSync(tmpRb, code, 'utf8');
+      try {{
+        const out = execFileSync('ruby', [HARNESS, tmpRb], {{ encoding: 'utf8', env: process.env }});
+        process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: msg.id, result: {{ content: [{{ type: 'text', text: JSON.stringify({{ stdout: out }}) }}] }} }}) + '\\n');
+      }} catch (e) {{
+        const msgTxt = (e.stderr || e.message || 'ruby error').toString();
+        process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: msg.id, result: {{ isError: true, content: [{{ type: 'text', text: msgTxt }}] }} }}) + '\\n');
+      }}
+    }}
+  }}
+}});
+rl.on('close', () => process.exit(0));
+""",
+                encoding="utf-8",
+            )
+
+            base_env = dict(
+                os.environ,
+                SKETCHUP_MCP_UPSTREAM=str(mock_upstream),
+                SKETCHUP_MCP_NODE=NODE,
+                PATH=f"{fake_bin_dir}:{os.environ.get('PATH', '')}",
+            )
+            base_env.pop("SKETCHUP_MCP_ENHANCED", None)
+
+            # 1. P1-C: tools/list marks capture_views readOnlyHint: false
+            r_list = {
+                r["id"]: r
+                for r in _run_mcp_session(
+                    self.bin_path,
+                    [
+                        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "ci", "version": "1"}}},
+                        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                    ],
+                    env=base_env,
+                )
+            }
+            cv_tool = next(t for t in r_list[2]["result"]["tools"] if t["name"] == "capture_views")
+            self.assertFalse(cv_tool["annotations"]["readOnlyHint"], "capture_views must NOT be readOnlyHint: true")
+
+            # 2. P1-C: write_image returns false with pre-existing stale non-empty file -> MUST FAIL, 0 images!
+            stale_dir = root / "cap_stale"
+            stale_dir.mkdir()
+            stale_file = stale_dir / "01_current.jpg"
+            stale_file.write_bytes(VALID_1X1_JPEG)
+            r_fail = {
+                r["id"]: r
+                for r in _run_mcp_session(
+                    self.bin_path,
+                    [
+                        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "ci", "version": "1"}}},
+                        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "capture_views", "arguments": {"views": ["current"], "output_dir": str(stale_dir)}}},
+                    ],
+                    env=dict(base_env, CAPTURE_MODE="fail_with_stale"),
+                )
+            }
+            self.assertTrue(r_fail[2]["result"].get("isError"), f"Must fail when write_image returns false: {r_fail[2]}")
+            self.assertFalse(any(b.get("type") == "image" for b in r_fail[2]["result"].get("content", [])))
+
+            # 3. P1-C: write_image returns true but writes corrupt non-image bytes -> Rust image decode MUST REJECT!
+            r_corrupt = {
+                r["id"]: r
+                for r in _run_mcp_session(
+                    self.bin_path,
+                    [
+                        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "ci", "version": "1"}}},
+                        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "capture_views", "arguments": {"views": ["current"]}}},
+                    ],
+                    env=dict(base_env, CAPTURE_MODE="corrupt_bytes"),
+                )
+            }
+            self.assertTrue(r_corrupt[2]["result"].get("isError"), f"Must reject corrupt image bytes: {r_corrupt[2]}")
+
+            # 4. P1-C: valid capture respects overwrite=false in output_dir and succeeds on fresh dir
+            existing_png = stale_dir / "01_current.png"
+            existing_png.write_bytes(b"KEEP_PNG")
+            r_cap_ov = {
+                r["id"]: r
+                for r in _run_mcp_session(
+                    self.bin_path,
+                    [
+                        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "ci", "version": "1"}}},
+                        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "capture_views", "arguments": {"views": ["current"], "format": "png", "output_dir": str(stale_dir), "overwrite": False}}},
+                        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "capture_views", "arguments": {"views": ["current"], "format": "png", "output_dir": str(root / "cap_clean")}}},
+                    ],
+                    env=dict(base_env, CAPTURE_MODE="ok_png"),
+                )
+            }
+            self.assertTrue(r_cap_ov[2]["result"].get("isError"), "Must refuse overwriting existing capture file when overwrite=false")
+            self.assertEqual(existing_png.read_bytes(), b"KEEP_PNG")
+            self.assertFalse(r_cap_ov[3]["result"].get("isError", False), r_cap_ov[3])
+            self.assertTrue((root / "cap_clean/01_current.png").is_file())
+
+            # 5. P2-C: ensure_sketchup warm open with EMPTY active path MUST FAIL; symlink match MUST PASS
+            r_warm_empty = {
+                r["id"]: r
+                for r in _run_mcp_session(
+                    self.bin_path,
+                    [
+                        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "ci", "version": "1"}}},
+                        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "ensure_sketchup", "arguments": {"path": str(target_skp)}}},
+                    ],
+                    env=dict(base_env, TEST_MODE="warm_empty", MOCK_ACTIVE_PATH=""),
+                )
+            }
+            self.assertTrue(r_warm_empty[2]["result"].get("isError"), "Warm open with empty model_info.path MUST FAIL!")
+
+            r_warm_ok = {
+                r["id"]: r
+                for r in _run_mcp_session(
+                    self.bin_path,
+                    [
+                        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "ci", "version": "1"}}},
+                        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "ensure_sketchup", "arguments": {"path": str(target_sym)}}},
+                    ],
+                    env=dict(base_env, TEST_MODE="warm_ok", MOCK_ACTIVE_PATH=str(target_skp)),
+                )
+            }
+            self.assertFalse(r_warm_ok[2]["result"].get("isError", False), r_warm_ok[2])
+
+            # 6. P2-C: ensure_sketchup cold launch MUST verify model_info path (fail on empty or mismatch, pass on match)
+            launch_marker.unlink(missing_ok=True)
+            r_cold_mismatch = {
+                r["id"]: r
+                for r in _run_mcp_session(
+                    self.bin_path,
+                    [
+                        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "ci", "version": "1"}}},
+                        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "ensure_sketchup", "arguments": {"path": str(target_skp), "app_path": str(fake_app), "wait_sec": 2}}},
+                    ],
+                    env=dict(base_env, TEST_MODE="cold_mismatch", MOCK_ACTIVE_PATH=str(other_skp)),
+                )
+            }
+            self.assertTrue(r_cold_mismatch[2]["result"].get("isError"), "Cold launch with mismatched active model MUST FAIL!")
+
+            launch_marker.unlink(missing_ok=True)
+            r_cold_empty = {
+                r["id"]: r
+                for r in _run_mcp_session(
+                    self.bin_path,
+                    [
+                        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "ci", "version": "1"}}},
+                        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "ensure_sketchup", "arguments": {"path": str(target_skp), "app_path": str(fake_app), "wait_sec": 2}}},
+                    ],
+                    env=dict(base_env, TEST_MODE="cold_empty", MOCK_ACTIVE_PATH=""),
+                )
+            }
+            self.assertTrue(r_cold_empty[2]["result"].get("isError"), "Cold launch with empty active model path MUST FAIL!")
+
+            launch_marker.unlink(missing_ok=True)
+            r_cold_ok = {
+                r["id"]: r
+                for r in _run_mcp_session(
+                    self.bin_path,
+                    [
+                        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "ci", "version": "1"}}},
+                        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "ensure_sketchup", "arguments": {"path": str(target_sym), "app_path": str(fake_app), "wait_sec": 3}}},
+                    ],
+                    env=dict(base_env, TEST_MODE="cold_ok", MOCK_ACTIVE_PATH=str(target_skp)),
+                )
+            }
+            self.assertFalse(r_cold_ok[2]["result"].get("isError", False), r_cold_ok[2])
+            cold_payload = json.loads(r_cold_ok[2]["result"]["content"][0]["text"])
+            self.assertTrue(cold_payload["launched"])
+            self.assertEqual(cold_payload["model_info"]["path"], str(target_skp))
+
+            # 7. P2-C: versioned save_model MUST fail when saved file header mismatches requested version (asked 2020, got 26.0.428)
+            r_save_bad = {
+                r["id"]: r
+                for r in _run_mcp_session(
+                    self.bin_path,
+                    [
+                        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "ci", "version": "1"}}},
+                        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "save_model", "arguments": {"path": str(root / "saved_wrong.skp"), "version": "2020"}}},
+                    ],
+                    env=dict(base_env, TEST_MODE="save_mismatch"),
+                )
+            }
+            self.assertTrue(r_save_bad[2]["result"].get("isError"), f"save_model must fail when 2020 requested but 26.x saved: {r_save_bad[2]}")
+
+            r_save_ok = {
+                r["id"]: r
+                for r in _run_mcp_session(
+                    self.bin_path,
+                    [
+                        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "ci", "version": "1"}}},
+                        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "save_model", "arguments": {"path": str(root / "saved_2020.skp"), "version": "2020"}}},
+                    ],
+                    env=dict(base_env, TEST_MODE="save_match"),
+                )
+            }
+            self.assertFalse(r_save_ok[2]["result"].get("isError", False), r_save_ok[2])
+            save_ok_payload = json.loads(r_save_ok[2]["result"]["content"][0]["text"])
+            self.assertTrue(save_ok_payload["version_verified"])
+            self.assertEqual(save_ok_payload["skp_header_version"], "20.2.172")
+
     @unittest.skipUnless(shutil.which("rsync"), "requires rsync")
     def test_p2_install_sh_detects_rust_source_only_changes(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
             profile = root / "非默认 目录"
-            fake_bin = root / ".local/bin/sketchup-mcp-rs"
-            fake_bin.parent.mkdir(parents=True)
-            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            fake_bin.chmod(0o755)
+            for bin_name in ("sketchup-mcp-rs", "ac-tools", "cad-dxf-rs", "photoshop-mcp-rs"):
+                fake_bin = root / ".local/bin" / bin_name
+                fake_bin.parent.mkdir(parents=True, exist_ok=True)
+                fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                fake_bin.chmod(0o755)
             env = dict(os.environ, HOME=str(root), CODEX_HOME=str(profile), XDG_STATE_HOME=str(root / "state"))
 
             subprocess.run(["bash", str(ROOT / "install.sh"), "--client", "codex"], env=env, check=True, capture_output=True, timeout=30)

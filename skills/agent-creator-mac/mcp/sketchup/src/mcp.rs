@@ -7,7 +7,7 @@
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
@@ -19,9 +19,11 @@ use serde_json::{json, Map, Value};
 use tempfile::TempDir;
 
 use crate::headless::{
-    headless_export_obj, headless_extract_thumbnail, headless_find, headless_hierarchy,
-    headless_info, headless_save_version, headless_scenes, headless_tags_materials,
-    paths_refer_to_same_file, read_skp_header_version,
+    audit_skp_container, headless_export_obj, headless_extract_thumbnail, headless_find,
+    headless_hierarchy, headless_info, headless_save_version, headless_scenes,
+    headless_tags_materials, normalize_path_best_effort, paths_refer_to_same_file,
+    publish_staged_files_transactionally, read_skp_header_version, validate_export_stem,
+    validate_jpeg_bytes, validate_png_bytes,
 };
 use crate::ruby_ops::{
     build_capture_views, build_edit_material, build_export_obj_with_options, build_find_entities,
@@ -30,8 +32,10 @@ use crate::ruby_ops::{
     build_set_shadow_info, build_set_visibility, build_sync_undo, JSON_SENTINEL,
 };
 use crate::tools::{decorate_stock_tools, headless_tools, is_headless_tool, EXTRA_INSTRUCTIONS};
+use crate::version::parse_version_spec;
 
-pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const SERVER_VERSION: &str =
+    concat!(env!("CARGO_PKG_VERSION"), "+", env!("SKETCHUP_MCP_GIT_SHA"));
 
 pub struct McpConfig {
     pub upstream_path: PathBuf,
@@ -208,6 +212,154 @@ fn parse_ruby_json_result(tool_res: &Value) -> Result<Value, String> {
     let rest = &stdout_str[idx + JSON_SENTINEL.len()..];
     let first_line = rest.lines().next().unwrap_or("");
     serde_json::from_str(first_line).map_err(|e| format!("Failed to parse Ruby JSON payload: {e}"))
+}
+
+fn rel_within_dir(path: &Path, dir_raw: &Path, dir_canon: &Path) -> Option<PathBuf> {
+    let rel = path
+        .strip_prefix(dir_canon)
+        .or_else(|_| path.strip_prefix(dir_raw))
+        .ok()
+        .map(PathBuf::from)
+        .or_else(|| {
+            normalize_path_best_effort(path)
+                .strip_prefix(dir_canon)
+                .ok()
+                .map(PathBuf::from)
+        })?;
+    if rel.as_os_str().is_empty() {
+        return None;
+    }
+    for comp in rel.components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return None;
+        }
+    }
+    Some(rel)
+}
+
+fn collect_staged_files(
+    base_canon: &Path,
+    cur: &Path,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(cur)
+        .map_err(|e| format!("Failed to scan staging dir '{}': {e}", cur.display()))?
+        .filter_map(|e| e.ok().map(|de| de.path()))
+        .collect();
+    entries.sort();
+    for entry in entries {
+        let meta = fs::symlink_metadata(&entry)
+            .map_err(|e| format!("Failed to stat staged entry '{}': {e}", entry.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to publish unexpected symlink from staging dir: '{}'",
+                entry.display()
+            ));
+        }
+        if meta.is_dir() {
+            collect_staged_files(base_canon, &entry, out)?;
+        } else if meta.is_file() {
+            if rel_within_dir(&entry, base_canon, base_canon).is_none() {
+                return Err(format!(
+                    "Staged file '{}' escaped staging directory",
+                    entry.display()
+                ));
+            }
+            out.push(entry);
+        }
+    }
+    Ok(())
+}
+
+fn rewrite_string_prefix(
+    s: &str,
+    staging_canon: &str,
+    staging_raw: &str,
+    real_str: &str,
+) -> String {
+    let mut out = s.to_string();
+    if !staging_canon.is_empty() {
+        out = out.replace(staging_canon, real_str);
+    }
+    if !staging_raw.is_empty() && staging_raw != staging_canon {
+        out = out.replace(staging_raw, real_str);
+    }
+    out
+}
+
+fn rewrite_json_paths(val: &mut Value, staging_canon: &str, staging_raw: &str, real_str: &str) {
+    match val {
+        Value::String(s) => {
+            *s = rewrite_string_prefix(s, staging_canon, staging_raw, real_str);
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                rewrite_json_paths(item, staging_canon, staging_raw, real_str);
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                rewrite_json_paths(v, staging_canon, staging_raw, real_str);
+            }
+        }
+        _ => {}
+    }
+}
+
+enum ActivePathError {
+    Transient(String),
+    Mismatch(String),
+}
+
+impl ActivePathError {
+    fn into_string(self) -> String {
+        match self {
+            Self::Transient(s) | Self::Mismatch(s) => s,
+        }
+    }
+}
+
+fn verify_active_model_matches(
+    info_res: &Value,
+    requested_path: &str,
+) -> Result<Value, ActivePathError> {
+    let info_txt = extract_tool_text(info_res);
+    if info_res.get("isError").and_then(|v| v.as_bool()) == Some(true) {
+        return Err(ActivePathError::Transient(format!(
+            "model_info failed while verifying '{requested_path}': {info_txt}"
+        )));
+    }
+    let info_json: Value = serde_json::from_str(&info_txt).map_err(|e| {
+        ActivePathError::Transient(format!(
+            "model_info returned invalid JSON while verifying '{requested_path}': {e}"
+        ))
+    })?;
+    let active_path = info_json
+        .get("path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ActivePathError::Transient(format!(
+                "model_info returned an empty active model path (requested '{requested_path}')"
+            ))
+        })?;
+
+    let req_p = Path::new(requested_path);
+    let act_p = Path::new(active_path);
+    let req_canon = fs::canonicalize(req_p).unwrap_or_else(|_| normalize_path_best_effort(req_p));
+    let act_canon = fs::canonicalize(act_p).unwrap_or_else(|_| normalize_path_best_effort(act_p));
+
+    if req_canon != act_canon && !paths_refer_to_same_file(req_p, act_p) {
+        return Err(ActivePathError::Mismatch(format!(
+            "Active SketchUp model '{}' (canonical '{}') does not match requested '{}' (canonical '{}')",
+            active_path,
+            act_canon.display(),
+            requested_path,
+            req_canon.display()
+        )));
+    }
+    Ok(info_json)
 }
 
 // ---- Lazy Upstream Child Client with Timeout & Broken-Pipe Recovery ----
@@ -495,7 +647,11 @@ impl McpServer {
                     .get("require_thumbnail")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                headless_info(&p, expected, req_thumb)
+                let verify_sdk = args
+                    .get("verify_sdk")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                headless_info(&p, expected, req_thumb, verify_sdk)
             })(),
             "skp_headless_extract_thumbnail" => (|| {
                 let p = req_path("path")?;
@@ -645,63 +801,180 @@ impl McpServer {
     }
 
     fn handle_capture_views(&mut self, args: &Value) -> Result<Value, String> {
+        let views_len = args
+            .get("views")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        if views_len == 0 {
+            return Err("'views' must be a non-empty array".to_string());
+        }
         let keep_dir = args
             .get("output_dir")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
-        let temp_dir = if keep_dir.is_none() {
-            Some(
-                TempDir::new()
-                    .map_err(|e| format!("Failed to create temp dir for capture_views: {e}"))?,
-            )
-        } else {
-            None
-        };
-        let work_dir = keep_dir
-            .as_deref()
-            .unwrap_or_else(|| temp_dir.as_ref().unwrap().path());
+        let overwrite = args
+            .get("overwrite")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        // ALWAYS capture into a brand-new empty scratch directory so stale files in output_dir
+        // can NEVER be mistaken for fresh output.
+        let scratch = TempDir::new()
+            .map_err(|e| format!("Failed to create scratch dir for capture_views: {e}"))?;
+        let scratch_canon =
+            fs::canonicalize(scratch.path()).unwrap_or_else(|_| scratch.path().to_path_buf());
 
         let mut merged = args.clone();
         if let Value::Object(ref mut m) = merged {
             m.insert(
                 "output_dir".into(),
-                json!(work_dir.to_string_lossy().to_string()),
+                json!(scratch_canon.to_string_lossy().to_string()),
             );
+            m.remove("overwrite");
         }
         let data = self.run_ruby_json(build_capture_views(&merged), false)?;
+        let caps = data
+            .get("captures")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| "capture_views returned no 'captures' array".to_string())?;
+        if caps.is_empty() || caps.len() != views_len {
+            return Err(format!(
+                "capture_views expected {views_len} image(s) but SketchUp returned {}",
+                caps.len()
+            ));
+        }
+
+        struct VerifiedShot {
+            scratch_path: PathBuf,
+            final_name: String,
+            bytes: Vec<u8>,
+            mime: &'static str,
+            fmt: String,
+            label: Value,
+            width: Value,
+            height: Value,
+            size_bytes: usize,
+        }
+
+        let mut verified: Vec<VerifiedShot> = Vec::with_capacity(caps.len());
+        for (idx, cap) in caps.iter().enumerate() {
+            if cap.get("write_ok").and_then(|v| v.as_bool()) != Some(true) {
+                return Err(format!(
+                    "capture_views shot #{}: view.write_image did not confirm write_ok=true",
+                    idx + 1
+                ));
+            }
+            let fp_str = cap
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("capture_views shot #{} missing output path", idx + 1))?;
+            let fp = PathBuf::from(fp_str);
+            if rel_within_dir(&fp, scratch.path(), &scratch_canon).is_none() {
+                return Err(format!(
+                    "capture_views shot #{} path '{}' is outside fresh scratch directory",
+                    idx + 1,
+                    fp.display()
+                ));
+            }
+            let bytes = fs::read(&fp)
+                .map_err(|e| format!("Failed to read captured image '{}': {e}", fp.display()))?;
+            if bytes.is_empty() {
+                return Err(format!(
+                    "Captured image '{}' is empty (0 bytes)",
+                    fp.display()
+                ));
+            }
+            let fmt = cap
+                .get("format")
+                .and_then(|v| v.as_str())
+                .unwrap_or("jpg")
+                .to_ascii_lowercase();
+            let (mime, dec_w, dec_h) = if fmt == "png" {
+                let (w, h) = validate_png_bytes(&bytes).map_err(|e| {
+                    format!(
+                        "Captured PNG '{}' failed decode validation: {e}",
+                        fp.display()
+                    )
+                })?;
+                ("image/png", w as u64, h as u64)
+            } else if fmt == "jpg" || fmt == "jpeg" {
+                let (w, h) = validate_jpeg_bytes(&bytes).map_err(|e| {
+                    format!(
+                        "Captured JPEG '{}' failed decode validation: {e}",
+                        fp.display()
+                    )
+                })?;
+                ("image/jpeg", w as u64, h as u64)
+            } else {
+                return Err(format!("Unsupported captured image format '{fmt}'"));
+            };
+
+            let fallback_name = format!(
+                "{:02}_view_{}.{}",
+                idx + 1,
+                idx + 1,
+                if fmt == "png" { "png" } else { "jpg" }
+            );
+            let raw_name = cap
+                .get("filename")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&fallback_name);
+            let final_name = validate_export_stem(raw_name)?;
+
+            verified.push(VerifiedShot {
+                scratch_path: fp,
+                final_name,
+                size_bytes: bytes.len(),
+                bytes,
+                mime,
+                fmt,
+                label: cap
+                    .get("label")
+                    .cloned()
+                    .unwrap_or_else(|| json!(format!("view_{}", idx + 1))),
+                width: cap.get("width").cloned().unwrap_or_else(|| json!(dec_w)),
+                height: cap.get("height").cloned().unwrap_or_else(|| json!(dec_h)),
+            });
+        }
+
+        let published_paths: Option<Vec<PathBuf>> = if let Some(ref out_dir) = keep_dir {
+            let staged_pairs: Vec<(PathBuf, PathBuf)> = verified
+                .iter()
+                .map(|s| (s.scratch_path.clone(), out_dir.join(&s.final_name)))
+                .collect();
+            publish_staged_files_transactionally(&staged_pairs, out_dir, None, overwrite)?;
+            Some(staged_pairs.into_iter().map(|(_, dst)| dst).collect())
+        } else {
+            None
+        };
+
         let mut content: Vec<Value> = Vec::new();
         let mut meta_caps: Vec<Value> = Vec::new();
-
-        if let Some(caps) = data.get("captures").and_then(|v| v.as_array()) {
-            for cap in caps {
-                let fp = cap.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                let fmt = cap.get("format").and_then(|v| v.as_str()).unwrap_or("jpg");
-                let bytes = fs::read(fp)
-                    .map_err(|e| format!("Failed to read captured image '{fp}': {e}"))?;
-                let mime = if fmt == "png" {
-                    "image/png"
-                } else {
-                    "image/jpeg"
-                };
-                content.push(json!({
-                    "type": "image",
-                    "data": B64.encode(&bytes),
-                    "mimeType": mime
-                }));
-                let mut m = Map::new();
-                m.insert("label".into(), cap["label"].clone());
-                m.insert("width".into(), cap["width"].clone());
-                m.insert("height".into(), cap["height"].clone());
-                m.insert("size_bytes".into(), cap["size_bytes"].clone());
-                m.insert("format".into(), cap["format"].clone());
-                if keep_dir.is_some() {
-                    m.insert("path".into(), cap["path"].clone());
-                }
-                meta_caps.push(Value::Object(m));
+        for (idx, shot) in verified.into_iter().enumerate() {
+            content.push(json!({
+                "type": "image",
+                "data": B64.encode(&shot.bytes),
+                "mimeType": shot.mime
+            }));
+            let mut m = Map::new();
+            m.insert("label".into(), shot.label);
+            m.insert("width".into(), shot.width);
+            m.insert("height".into(), shot.height);
+            m.insert("size_bytes".into(), json!(shot.size_bytes));
+            m.insert("format".into(), json!(shot.fmt));
+            if let Some(ref paths) = published_paths {
+                m.insert("path".into(), json!(paths[idx].to_string_lossy()));
             }
+            meta_caps.push(Value::Object(m));
         }
+
         content.push(json!({
             "type": "text",
             "text": serde_json::to_string(&json!({
@@ -755,13 +1028,17 @@ impl McpServer {
         let result: Result<Value, String> = (|| match name {
             "ping" => self.handle_ping(args),
             "ensure_sketchup" => {
+                let req_path = args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 let first = self.handle_ping(json!({}))?;
                 let first_err = first.get("isError").and_then(|v| v.as_bool()) == Some(true);
                 let first_text = extract_tool_text(&first);
                 if !first_err {
                     let parsed: Value =
                         serde_json::from_str(&first_text).unwrap_or_else(|_| json!(first_text));
-                    let req_path = args.get("path").and_then(|v| v.as_str());
                     let no_model = parsed.get("model").is_none_or(|v| v.is_null())
                         || parsed.get("welcome_screen").and_then(|v| v.as_bool()) == Some(true);
                     if let Some(p) = req_path {
@@ -781,29 +1058,8 @@ impl McpServer {
                             }
 
                             let info = self.call_upstream_tool("model_info", json!({}))?;
-                            let info_txt = extract_tool_text(&info);
-                            if info.get("isError").and_then(|v| v.as_bool()) == Some(true) {
-                                return Err(format!(
-                                    "model_info failed after open_model('{p}'): {info_txt}"
-                                ));
-                            }
-                            let info_json: Value =
-                                serde_json::from_str(&info_txt).map_err(|e| {
-                                    format!(
-                                        "model_info returned invalid JSON after open_model: {e}"
-                                    )
-                                })?;
-                            if let Some(active_path) = info_json
-                                .get("path")
-                                .and_then(|v| v.as_str())
-                                .filter(|s| !s.is_empty())
-                            {
-                                if !paths_refer_to_same_file(Path::new(p), Path::new(active_path)) {
-                                    return Err(format!(
-                                        "open_model requested '{p}', but active SketchUp model is '{active_path}'"
-                                    ));
-                                }
-                            }
+                            let info_json = verify_active_model_matches(&info, p)
+                                .map_err(ActivePathError::into_string)?;
                             return Ok(ok_text(json!({
                                 "launched": false,
                                 "opened": p,
@@ -811,6 +1067,17 @@ impl McpServer {
                                 "model_info": info_json
                             })));
                         }
+                        // Already has an active model: query model_info and verify it matches `p`.
+                        let info = self.call_upstream_tool("model_info", json!({}))?;
+                        let info_json = verify_active_model_matches(&info, p)
+                            .map_err(ActivePathError::into_string)?;
+                        return Ok(ok_text(json!({
+                            "launched": false,
+                            "already_running": true,
+                            "opened": p,
+                            "status": parsed,
+                            "model_info": info_json
+                        })));
                     }
                     return Ok(ok_text(json!({
                         "launched": false,
@@ -826,7 +1093,7 @@ impl McpServer {
                     })?;
                 let mut cmd = Command::new("open");
                 cmd.arg("-a").arg(&app);
-                if let Some(p) = args.get("path").and_then(|v| v.as_str()) {
+                if let Some(p) = req_path {
                     cmd.arg(p);
                 }
                 let st = cmd
@@ -841,26 +1108,81 @@ impl McpServer {
                     .unwrap_or(25)
                     .clamp(2, 120);
                 let deadline = Instant::now() + Duration::from_secs(wait_sec);
+                let mut last_verify_err: Option<String> = None;
                 while Instant::now() < deadline {
-                    thread::sleep(Duration::from_secs(1));
+                    thread::sleep(Duration::from_millis(250));
                     if let Ok(probe) = self.handle_ping(json!({})) {
                         if probe.get("isError").and_then(|v| v.as_bool()) != Some(true) {
                             let t = extract_tool_text(&probe);
                             let status: Value =
                                 serde_json::from_str(&t).unwrap_or_else(|_| json!(t));
-                            return Ok(ok_text(json!({
-                                "launched": true,
-                                "app": app.to_string_lossy(),
-                                "opened": args.get("path").cloned().unwrap_or(Value::Null),
-                                "status": status
-                            })));
+                            if let Some(p) = req_path {
+                                if status.get("welcome_screen").and_then(|v| v.as_bool())
+                                    == Some(true)
+                                {
+                                    last_verify_err = Some(format!(
+                                        "SketchUp bridge came online on Welcome screen without opening '{p}'"
+                                    ));
+                                    continue;
+                                }
+                                match self.call_upstream_tool("model_info", json!({})) {
+                                    Ok(info) => match verify_active_model_matches(&info, p) {
+                                        Ok(info_json) => {
+                                            return Ok(ok_text(json!({
+                                                "launched": true,
+                                                "app": app.to_string_lossy(),
+                                                "opened": p,
+                                                "status": status,
+                                                "model_info": info_json
+                                            })));
+                                        }
+                                        Err(ActivePathError::Mismatch(e)) => {
+                                            return Err(e);
+                                        }
+                                        Err(ActivePathError::Transient(e)) => {
+                                            last_verify_err = Some(e);
+                                            continue;
+                                        }
+                                    },
+                                    Err(e) => {
+                                        last_verify_err = Some(format!(
+                                            "model_info RPC failed after launch: {e}"
+                                        ));
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                let info_json = self
+                                    .call_upstream_tool("model_info", json!({}))
+                                    .ok()
+                                    .filter(|r| {
+                                        r.get("isError").and_then(|v| v.as_bool()) != Some(true)
+                                    })
+                                    .and_then(|r| {
+                                        serde_json::from_str::<Value>(&extract_tool_text(&r)).ok()
+                                    });
+                                return Ok(ok_text(json!({
+                                    "launched": true,
+                                    "app": app.to_string_lossy(),
+                                    "opened": Value::Null,
+                                    "status": status,
+                                    "model_info": info_json
+                                })));
+                            }
                         }
                     }
                 }
-                Err(format!(
-                    "Launched {}, but SU MCP Bridge did not respond within {wait_sec}s. Check Extensions > SU MCP Bridge > Status (or dismiss the Welcome screen).",
-                    app.display()
-                ))
+                if let Some(detail) = last_verify_err {
+                    Err(format!(
+                        "Launched {}, but active model verification did not succeed within {wait_sec}s: {detail}",
+                        app.display()
+                    ))
+                } else {
+                    Err(format!(
+                        "Launched {}, but SU MCP Bridge did not respond within {wait_sec}s. Check Extensions > SU MCP Bridge > Status (or dismiss the Welcome screen).",
+                        app.display()
+                    ))
+                }
             }
             "get_hierarchy" => Ok(ok_text(
                 self.run_ruby_json(build_get_hierarchy(&args), false)?,
@@ -909,11 +1231,22 @@ impl McpServer {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
                 if let Some(ref tp) = target {
-                    if !overwrite && fs::symlink_metadata(tp).is_ok() {
-                        return Err(format!(
-                            "{} already exists: ask the user before replacing it (overwrite=true), or choose another file name.",
-                            tp.display()
-                        ));
+                    if let Ok(meta) = fs::symlink_metadata(tp) {
+                        if meta.is_dir()
+                            || (meta.file_type().is_symlink()
+                                && fs::metadata(tp).map(|m| m.is_dir()).unwrap_or(false))
+                        {
+                            return Err(format!(
+                                "Output path '{}' is an existing directory",
+                                tp.display()
+                            ));
+                        }
+                        if !overwrite {
+                            return Err(format!(
+                                "{} already exists: ask the user before replacing it (overwrite=true), or choose another file name.",
+                                tp.display()
+                            ));
+                        }
                     }
                     if let Some(parent) = tp.parent() {
                         let _ = fs::create_dir_all(parent);
@@ -924,19 +1257,49 @@ impl McpServer {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .trim();
-                if !ver.is_empty() && !ver.eq_ignore_ascii_case("current") {
-                    let mut r = self.run_ruby_json(
-                        build_save_model_versioned(&json!({
-                            "path": target.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
-                            "version": ver
-                        })),
-                        false,
-                    )?;
-                    if let Some(sp) = r.get("path").and_then(|v| v.as_str()) {
-                        let hv = read_skp_header_version(Path::new(sp));
-                        r["skp_header_version"] = json!(hv);
+                let parsed_spec = if !ver.is_empty() {
+                    Some(parse_version_spec(ver)?)
+                } else {
+                    None
+                };
+
+                if let Some(spec) = parsed_spec {
+                    if !ver.eq_ignore_ascii_case("current") {
+                        let ruby_ver = spec
+                            .ruby_version_suffix()
+                            .unwrap_or_else(|| "current".to_string());
+                        let mut r = self.run_ruby_json(
+                            build_save_model_versioned(&json!({
+                                "path": target.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+                                "version": ruby_ver
+                            })),
+                            false,
+                        )?;
+                        let saved_path = r
+                            .get("path")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(PathBuf::from)
+                            .or(target)
+                            .ok_or_else(|| {
+                                "save_model did not report saved file path".to_string()
+                            })?;
+                        let readback = audit_skp_container(&saved_path, Some(ver), 128, false)?;
+                        if readback.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                            return Err(format!(
+                                "Saved SKP '{}' failed version/container readback verification for requested version '{}': {}",
+                                saved_path.display(),
+                                ver,
+                                serde_json::to_string(&readback["checks"]).unwrap_or_default()
+                            ));
+                        }
+                        r["requested_version"] = json!(ver);
+                        r["skp_header_version"] = readback["header"]["version_raw"].clone();
+                        r["format_family"] = readback["container"]["format_family"].clone();
+                        r["version_verified"] = json!(true);
+                        return Ok(ok_text(r));
                     }
-                    return Ok(ok_text(r));
                 }
                 let mut up_args = Map::new();
                 if let Some(ref tp) = target {
@@ -964,10 +1327,31 @@ impl McpServer {
                         return Err(format!("SketchUp save_model failed ({txt})."));
                     }
                     let sz = fs::metadata(&sp).map(|m| m.len()).unwrap_or(0);
-                    let hv = read_skp_header_version(&sp);
+                    if !ver.is_empty() {
+                        let readback = audit_skp_container(&sp, Some(ver), 128, false)?;
+                        if readback.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                            return Err(format!(
+                                "Saved SKP '{}' failed version/container readback verification for requested version '{}': {}",
+                                sp.display(),
+                                ver,
+                                serde_json::to_string(&readback["checks"]).unwrap_or_default()
+                            ));
+                        }
+                        parsed.insert(
+                            "skp_header_version".into(),
+                            readback["header"]["version_raw"].clone(),
+                        );
+                        parsed.insert(
+                            "format_family".into(),
+                            readback["container"]["format_family"].clone(),
+                        );
+                        parsed.insert("version_verified".into(), json!(true));
+                    } else {
+                        let hv = read_skp_header_version(&sp);
+                        parsed.insert("skp_header_version".into(), json!(hv));
+                    }
                     parsed.insert("path".into(), json!(sp.to_string_lossy()));
                     parsed.insert("size_bytes".into(), json!(sz));
-                    parsed.insert("skp_header_version".into(), json!(hv));
                     return Ok(ok_text(Value::Object(parsed)));
                 }
                 Ok(up_res)
@@ -1035,6 +1419,39 @@ impl McpServer {
                 }
             }
             "export_for_render" => {
+                let uses_output_dir_key =
+                    args.get("folder").is_none() && args.get("output_dir").is_some();
+                let raw_folder = args
+                    .get("folder")
+                    .or_else(|| args.get("output_dir"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "'folder' is required for export_for_render".to_string())?;
+                let real_folder = PathBuf::from(raw_folder);
+                if fs::symlink_metadata(&real_folder).is_ok()
+                    && !fs::metadata(&real_folder)
+                        .map(|m| m.is_dir())
+                        .unwrap_or(false)
+                {
+                    return Err(format!(
+                        "Export folder '{}' exists and is not a directory",
+                        real_folder.display()
+                    ));
+                }
+
+                let explicit_name = match args.get("name") {
+                    Some(Value::Null) | None => None,
+                    Some(Value::String(s)) => Some(validate_export_stem(s)?),
+                    Some(_) => {
+                        return Err("Export 'name' must be a single-segment filename string".into());
+                    }
+                };
+
+                let overwrite = args
+                    .get("overwrite")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let export_sun = args
                     .get("export_sun")
                     .and_then(|v| v.as_bool())
@@ -1047,10 +1464,28 @@ impl McpServer {
                     .get("blender_script")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+
+                // Stage the ENTIRE upstream desktop export + sun JSON into a brand-new EMPTY
+                // temporary directory so real_folder is NEVER partially written on conflict/failure.
+                let staging = TempDir::new().map_err(|e| {
+                    format!("Failed to create staging dir for export_for_render: {e}")
+                })?;
+                let staging_raw = staging.path().to_path_buf();
+                let staging_canon =
+                    fs::canonicalize(&staging_raw).unwrap_or_else(|_| staging_raw.clone());
+                let staging_str = staging_canon.to_string_lossy().to_string();
+
                 let mut rest = args.as_object().cloned().unwrap_or_default();
                 rest.remove("export_sun");
                 rest.remove("doublesided_faces");
                 rest.insert("blender_script".into(), json!(blender_script));
+                rest.insert("folder".into(), json!(&staging_str));
+                if uses_output_dir_key {
+                    rest.insert("output_dir".into(), json!(&staging_str));
+                }
+                if let Some(ref valid_name) = explicit_name {
+                    rest.insert("name".into(), json!(valid_name));
+                }
 
                 let up_res = self.call_upstream_tool("export_for_render", Value::Object(rest))?;
                 if up_res.get("isError").and_then(|v| v.as_bool()) == Some(true) {
@@ -1060,11 +1495,30 @@ impl McpServer {
                 let Ok(mut parsed) = serde_json::from_str::<Value>(&txt) else {
                     return Ok(up_res);
                 };
+
+                // Verify every file path reported by upstream resides inside our staging dir.
+                if let Some(files_map) = parsed.get("files").and_then(|v| v.as_object()) {
+                    for (k, v) in files_map {
+                        if let Some(p_str) = v.as_str().filter(|s| !s.trim().is_empty()) {
+                            if rel_within_dir(Path::new(p_str), &staging_raw, &staging_canon)
+                                .is_none()
+                            {
+                                return Err(format!(
+                                    "Upstream export_for_render reported '{k}' path '{p_str}' outside staging directory"
+                                ));
+                            }
+                        }
+                    }
+                }
+
                 if let Some(obj_path) = parsed
                     .pointer("/files/obj")
                     .and_then(|v| v.as_str())
                     .map(String::from)
                 {
+                    if let Some(stem) = Path::new(&obj_path).file_stem().and_then(|s| s.to_str()) {
+                        validate_export_stem(stem)?;
+                    }
                     if doublesided {
                         let ds = self.run_ruby_json(
                             build_export_obj_with_options(
@@ -1088,32 +1542,20 @@ impl McpServer {
                                 };
                                 let serialized = serde_json::to_string_pretty(&sun)
                                     .unwrap_or_else(|_| "{}".into());
-                                match fs::write(&sun_path, serialized) {
-                                    Ok(()) => {
-                                        if let Some(files) =
-                                            parsed.get_mut("files").and_then(|v| v.as_object_mut())
-                                        {
-                                            files.insert("sun".into(), json!(sun_path));
-                                        }
-                                        parsed["sun"] = json!({
-                                            "display": sun["display"],
-                                            "sun_elevation_deg": sun["sun_elevation_deg"],
-                                            "sun_azimuth_deg": sun["sun_azimuth_deg"],
-                                            "time_local_iso": sun["time_local_iso"]
-                                        });
-                                    }
-                                    Err(e) => {
-                                        let mut notes = parsed
-                                            .get("notes")
-                                            .and_then(|v| v.as_array())
-                                            .cloned()
-                                            .unwrap_or_default();
-                                        notes.push(json!(format!(
-                                            "Sun metadata failed to write to '{sun_path}': {e}"
-                                        )));
-                                        parsed["notes"] = Value::Array(notes);
-                                    }
+                                fs::write(&sun_path, serialized).map_err(|e| {
+                                    format!("Failed to stage sun metadata at '{sun_path}': {e}")
+                                })?;
+                                if let Some(files) =
+                                    parsed.get_mut("files").and_then(|v| v.as_object_mut())
+                                {
+                                    files.insert("sun".into(), json!(sun_path));
                                 }
+                                parsed["sun"] = json!({
+                                    "display": sun["display"],
+                                    "sun_elevation_deg": sun["sun_elevation_deg"],
+                                    "sun_azimuth_deg": sun["sun_azimuth_deg"],
+                                    "time_local_iso": sun["time_local_iso"]
+                                });
                             }
                             Err(e) => {
                                 let mut notes = parsed
@@ -1127,6 +1569,63 @@ impl McpServer {
                         }
                     }
                 }
+
+                // Collect ALL files written into staging (obj, mtl, cameras, lights, sun, textures, subdirs).
+                let mut staged_files = Vec::new();
+                collect_staged_files(&staging_canon, &staging_canon, &mut staged_files)?;
+                if staged_files.is_empty() {
+                    return Err(
+                        "Upstream export_for_render produced no files in staging directory"
+                            .to_string(),
+                    );
+                }
+
+                // Rewrite staging directory paths inside any generated *_blender.py script before publish.
+                let raw_real_str = real_folder.to_string_lossy();
+                let real_folder_str = if raw_real_str.len() > 1 {
+                    raw_real_str.trim_end_matches('/').to_string()
+                } else {
+                    raw_real_str.to_string()
+                };
+                let staging_raw_str = staging_raw.to_string_lossy().to_string();
+                for sf in &staged_files {
+                    if sf
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.ends_with("_blender.py"))
+                    {
+                        if let Ok(body) = fs::read_to_string(sf) {
+                            let updated = rewrite_string_prefix(
+                                &body,
+                                &staging_str,
+                                &staging_raw_str,
+                                &real_folder_str,
+                            );
+                            let _ = fs::write(sf, updated);
+                        }
+                    }
+                }
+
+                let mut staged_pairs: Vec<(PathBuf, PathBuf)> =
+                    Vec::with_capacity(staged_files.len());
+                for sf in staged_files {
+                    let rel =
+                        rel_within_dir(&sf, &staging_raw, &staging_canon).ok_or_else(|| {
+                            format!("Failed to compute relative path for '{}'", sf.display())
+                        })?;
+                    staged_pairs.push((sf, real_folder.join(rel)));
+                }
+
+                // Pre-check EVERY target & publish transactionally (zero modifications on conflict/failure).
+                publish_staged_files_transactionally(&staged_pairs, &real_folder, None, overwrite)?;
+
+                // Rewrite reported staging paths in tool response to published paths in real_folder.
+                rewrite_json_paths(
+                    &mut parsed,
+                    &staging_str,
+                    &staging_raw_str,
+                    &real_folder_str,
+                );
                 Ok(ok_text(parsed))
             }
             _ => self.call_upstream_tool(name, args),

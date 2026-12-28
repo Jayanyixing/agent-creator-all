@@ -1,6 +1,6 @@
 # 交付版本校验
 
-正式出图时，把复核范围和文件的 SHA-256 一起存进 JSON 记录。脚本仅需 Python 3 标准库。下面在项目出图目录运行，`$skill_dir` 为已安装技能的目录（见[客户端配置](client-setup.md#技能目录)），脚本为 [delivery_version.py](../scripts/delivery_version.py)。
+正式出图时，把复核范围和文件的 SHA-256 一起存进 JSON 记录。优先使用原生 Rust `ac-tools delivery-version`（ARMv8 硬件加速并行 SHA-256，128 MB 约 **16.4 ms / 4.9x 提速**）；兼容入口 [delivery_version.py](../scripts/delivery_version.py) 也会自动分发至 `ac-tools`（无二进制时回退纯 Python 标准库）。下面在项目出图目录运行，`$skill_dir` 为已安装技能的目录（见[客户端配置](client-setup.md#技能目录)）。
 
 1. 选定本次图纸，在开始复核时记录版本。每个文件写一个 `--review`，列全要核的布局或页码和具体检查项。DXF 回读文件也可列入同一记录。
 

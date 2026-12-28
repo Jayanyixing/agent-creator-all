@@ -34,6 +34,7 @@
 | --- | --- |
 | 编辑后自动回看 | 支持的编辑工具默认 `feedback="auto"`。整图为长边最多 1536 px 的 JPEG。大画布上的小图层还会返回原尺寸 PNG。查询、保存和关闭通常不回图。 |
 | 单独看画面 | `photoshop_inspect_canvas` 需要当前活动文档正整数 ID。`feedback` 可选 `overview`、`detail`、`both`。只读脚本没有历史变化时，单独调用取图。 |
+| 离线审计 PSD | `photoshop_audit_psd`（`readOnlyHint: true`）直接调用 `ac-tools psd-audit` 检查磁盘 PSD/PSB 的分组、图层、0 透明度、隐藏/占位文字与 `--expected-text` 清单，**无需打开 Photoshop 或启动 Node**（103–126 MB 展板 3.5–4.3 ms）。 |
 | 看指定区域 | `focus_rect=[左,上,宽,高]` 以原稿左上角为原点，宽高各 1 至 1536 px。看边界时让相邻检查区域适当交叠。 |
 | 对比改动 | 先取基准总览，再以 `compare=true` 编辑并获取总览。上次总览只在同一服务进程的内存中保留一张，同文档、同尺寸才返回对照。换板后重新取基准。 |
 | 非视觉操作 | 需要原样执行纯数据脚本时用 `feedback="off"`。不得用它绕开可见改动的回看。 |
@@ -54,10 +55,12 @@ for (const block of result.content) {
 
 1. 交付真实分组、独立图层和可编辑文字的 PSD。按主图、分析图、技术图、图名及标注分组，按内容命名。图纸、渲染图用嵌入式智能对象，配合蒙版、调整图层和参考线。禁止拼合、栅格化文字或整图装进 PSD。审计下限为 3 个组、8 个非组图层，不用空组、隐藏复制或装饰凑数。
 2. 每板按任务书、批准版式和最新修改整理独立的应有文字清单，放在工作区。UTF-8，每行一项，多行按实际分行，重复项保留次数。不得从待验 PSD 反推。原 CAD 图内不要求重排的文字另按图纸核对，新增的标注逐项核查。
-3. 逐板在最终路径执行下列命令。没有清单时只能报告结构检查。清零 `FAIL`，逐条核实 `WARN`。脚本会排除隐藏、空白和零透明度文字，无法判断遮挡和烘焙在底图里的重字。
+3. 逐板在最终路径执行下列离线审计（优先 MCP 工具 `photoshop_audit_psd` 或原生 Rust CLI `ac-tools psd-audit`，同名脚本 `scripts/psd_audit.py` 也会自动分发至 `ac-tools`，**无需安装 `psd-tools` 或打开 Photoshop**）。没有清单时只能报告结构检查。清零 `FAIL`，逐条核实 `WARN`。脚本会排除隐藏、空白和零透明度文字，无法判断遮挡和烘焙在底图里的重字。
 
 ```sh
-uv run --with psd-tools python "$skill_dir/scripts/psd_audit.py" "$psd" --expected-text "$labels"
+ac-tools psd-audit "$psd" --expected-text "$labels" --json
+# 或兼容入口（自动调用 ac-tools）：
+python3 "$skill_dir/scripts/psd_audit.py" "$psd" --expected-text "$labels"
 ```
 
 4. 用 Photoshop 重开每份终稿，逐板对照清单和画面核实可见、位置、字形和可编辑性。在副本中试改标题、移动一张图、开关分组，验证其他内容独立。按成品尺寸和 100% 局部复查，检查实际导出的 PDF、JPG 或 PNG，定比例图纸实量。
@@ -65,42 +68,19 @@ uv run --with psd-tools python "$skill_dir/scripts/psd_audit.py" "$psd" --expect
 
 ## 首次配置
 
-内置入口 `mcp/photoshop/visual.mjs` 相对自身加载锁定的 `@alisaitteke/photoshop-mcp` 1.7.38。使用本机 Photoshop 和 Node.js。已有相同版本依赖时直接复用，首次安装在技能目录执行以下命令。若 `node_modules` 是共享链接，先检查依赖版本，避免在共享位置重装。
+推荐使用原生 Rust MCP 代理 `~/.local/bin/photoshop-mcp-rs`（[rust/photoshop-mcp-rs/](../rust/photoshop-mcp-rs/)，stdio 冷启动 **2.25 ms vs 140.2 ms / 62.2x 提速**，零 JS `prototype` monkey-patch，内置严格 PNG/JPEG 解码校验与离线 `photoshop_audit_psd`），懒加载上游锁定的 `@alisaitteke/photoshop-mcp` 1.7.38（仅在调用桌面 Photoshop 工具时拉起 Node）：
 
 ```sh
+# 1. 安装锁定的上游 @alisaitteke/photoshop-mcp 1.7.38
 cd "$skill_dir/mcp/photoshop"
 npm ci --omit=dev --omit=optional --ignore-scripts
 node --test feedback.test.mjs
-photoshop_node="$(command -v node)"
-photoshop_entry="$PWD/visual.mjs"
+
+# 2. 编译并安装原生 Rust MCP（~/.local/bin/photoshop-mcp-rs）与 ac-tools
+bash "$skill_dir/rust/ac-tools/build_and_install.sh"
+bash "$skill_dir/rust/photoshop-mcp-rs/build_and_install.sh"
 ```
 
-已有 `photoshop` 服务时，只把原启动脚本参数改为已安装技能的 `mcp/photoshop/visual.mjs` 绝对路径，保留命令、环境、开关和其他 MCP 配置。只需一个同名服务。不要同时启动两个客户端改同一份 PSD。运行时不依赖独立的画布反馈目录。
+注册时将 `photoshop` 的 `command` 指向 `~/.local/bin/photoshop-mcp-rs`，并配置 `PHOTOSHOP_MCP_UPSTREAM="$skill_dir/mcp/photoshop/node_modules/@alisaitteke/photoshop-mcp/dist/index.js"` 与 `AC_TOOLS_BIN="$HOME/.local/bin/ac-tools"`（详见[客户端配置](client-setup.md#mcp-注册)）；同时保留既有 `PHOTOSHOP_PATH`、`ANALYTICS_DISABLED=1`、`PSMCP_FEEDBACK=0`、`PSMCP_UPDATE_CHECK=0` 等环境变量。不要同时启动两个客户端改同一份 PSD。
 
-新注册时选用对应客户端的一条命令。
-
-```sh
-# Codex
-codex mcp add photoshop --env ANALYTICS_DISABLED=1 --env PSMCP_FEEDBACK=0 \
-  --env PSMCP_UPDATE_CHECK=0 -- "$photoshop_node" "$photoshop_entry"
-
-# Claude Code
-claude mcp add --scope user --transport stdio photoshop --env ANALYTICS_DISABLED=1 \
-  --env PSMCP_FEEDBACK=0 --env PSMCP_UPDATE_CHECK=0 -- "$photoshop_node" "$photoshop_entry"
-
-# Hermes
-hermes mcp add photoshop --command "$photoshop_node" --env ANALYTICS_DISABLED=1 \
-  --env PSMCP_FEEDBACK=0 --env PSMCP_UPDATE_CHECK=0 --args "$photoshop_entry"
-```
-
-Gemini CLI 或 Antigravity 把以下条目合入现有 `mcpServers`，路径换成实际绝对路径。
-
-```json
-"photoshop": {
-  "command": "/absolute/path/to/node",
-  "args": ["/absolute/path/to/agent-creator-mac/mcp/photoshop/visual.mjs"],
-  "env": {"ANALYTICS_DISABLED": "1", "PSMCP_FEEDBACK": "0", "PSMCP_UPDATE_CHECK": "0"}
-}
-```
-
-重新加载 MCP 或新开会话。若只有 `photoshop_ping` 而无 `photoshop_inspect_canvas`，检查启动路径和 `PSMCP_VISUAL`，再在临时文档测试一次回图。`PSMCP_VISUAL=0` 可回到上游原版工具。若出现 `-1743`，在 macOS「隐私与安全性 → 自动化」核对宿主控制 Photoshop 的权限。遇到超时先确认脚本是否仍在执行，勿重放已完成的修改。
+重新加载 MCP 或新开会话，确认存在 `photoshop_ping`、`photoshop_inspect_canvas` 与 `photoshop_audit_psd`。设 `PSMCP_VISUAL=0` 可进入零改写纯透传模式回退上游原版工具。若出现 `-1743`，在 macOS「隐私与安全性 → 自动化」核对宿主控制 Photoshop 的权限。遇到超时先确认脚本是否仍在执行，勿重放已完成的修改。

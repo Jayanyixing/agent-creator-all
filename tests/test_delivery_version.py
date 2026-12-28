@@ -1,4 +1,6 @@
 """Exercise delivery records through their installed CLI with no CAD dependencies."""
+from __future__ import annotations
+
 import hashlib
 import json
 import subprocess
@@ -79,6 +81,29 @@ class DeliveryVersionTest(unittest.TestCase):
         self.assertEqual(self.receipt.read_bytes(), original)
         self.assertEqual(list(self.folder.glob("tmp*")), [])
         self.assertEqual(self.cli(0, "verify", self.receipt)["status"], "matched")
+
+    def test_non_regular_file_and_parallel_multi_file_record(self):
+        subdir = self.folder / "目录"
+        subdir.mkdir()
+        self.assertEqual(
+            self.cli(2, "record", self.receipt, "--review", subdir, "目录")["status"],
+            "pending",
+        )
+        self.assertFalse(self.receipt.exists())
+
+        extras = []
+        args = ["record", self.receipt]
+        for idx in range(6):
+            p = self.folder / f"sheet_{idx}.pdf"
+            p.write_bytes(f"sheet-{idx}-payload".encode("utf-8") * 1024)
+            extras.append(p)
+            args.extend(["--review", p, f"第 {idx + 1} 页"])
+        rec = self.cli(0, *args)
+        self.assertEqual(rec["status"], "recorded")
+        self.assertEqual(len(rec["files"]), 6)
+        ver = self.cli(0, "verify", self.receipt)
+        self.assertEqual(ver["status"], "matched")
+        self.assertEqual([item["file"] for item in ver["files"]], [p.name for p in extras])
 
 
 if __name__ == "__main__":

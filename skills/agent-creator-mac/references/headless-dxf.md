@@ -1,14 +1,14 @@
 # 用 cad-dxf MCP 处理 DXF、无界面 DWG 与 AutoCAD 桌面实时桥接
 
-本技能内置的 [mcp/autocad/](../mcp/autocad/) 基于 [id0o0bi/autocad-mcp](https://github.com/id0o0bi/autocad-mcp)（MIT）扩展为 **macOS 三引擎统一 MCP**（注册名统一为 `cad-dxf`），共提供 13 个工具：
+本技能内置原生 Rust **macOS 三引擎统一 MCP**（[rust/cad-dxf-rs/](../rust/cad-dxf-rs/)，`cad-dxf-rs`，安装至 `~/.local/bin/cad-dxf-rs`，注册名统一为 `cad-dxf`），在 [id0o0bi/autocad-mcp](https://github.com/id0o0bi/autocad-mcp)（MIT）的接口契约上实现 13 个工具并大幅提速：
 
-| 引擎 | 工具 | 用途 |
+| 引擎 | 工具 | 用途与实测性能 |
 | :--- | :--- | :--- |
-| 文件引擎（`ezdxf`） | `drawing_summary`、`drawing_run`、`drawing_preview` | 隔离子进程防卡死 + 只读缓存 + 原子写入；读取 PaperSpace 布局/图层详表/外参/代理实体/审计；导出白纸高对比度 PNG/SVG 预览 |
-| 无界面内核（`AcCoreConsole`） | `autocad_status`、`autocad_accoreconsole_switches`、`autocad_run_lisp`、`autocad_convert` | 原生兼容 macOS AutoCAD `AcCoreConsole`（UTF-8、`stderr` 合并、无 `(vl-load-com)`、`cwd` 日志隔离、相对 XREF/CTB 同级挂载、`/readonly` 回读校验与原子替换） |
-| 桌面实时桥接（`AcMcpBridge`） | `autocad_live_status`、`autocad_live_documents`、`autocad_live_doc_info`、`autocad_live_get_selection`、`autocad_live_run_lisp`、`autocad_live_snapshot` | 通过原生 ARM64 CRX 插件与本地 Unix Domain Socket 直连运行中的 AutoCAD for Mac，支持多标签管理、无损读取画布选区、单步 `Cmd+Z` 撤销组执行完整命令与实时快照 |
+| 纯 Rust DXF 文件与渲染引擎 + 懒加载 `ezdxf` Worker | `drawing_summary`、`drawing_preview`、`drawing_run` | `drawing_summary`（纯 Rust 流式解析 + LRU 缓存，1,191 图元建筑图 **3.9 ms / 62.7x**）与 `drawing_preview`（纯 Rust `tiny-skia` 白纸 PNG **28.5 ms / 32.7x**、SVG **6.4 ms**，零 `matplotlib`）；仅用户任意 Python `ezdxf` 代码（`drawing_run`）懒加载隔离子进程 Worker（`mcp/autocad/drawings.py`）并强制进程组超时熔断与原子保存 |
+| 无界面内核（原生 Rust `AcCoreConsole` 封装） | `autocad_status`、`autocad_accoreconsole_switches`、`autocad_run_lisp`、`autocad_convert` | 原生兼容 macOS AutoCAD `AcCoreConsole`（UTF-8、`stderr` 合并、无 `(vl-load-com)`、`cwd` 日志隔离、相对 XREF/CTB 同级挂载、`/readonly` 回读校验、别名/目录预检与原子替换） |
+| 桌面实时桥接（原生 Unix Socket + `AcMcpBridge`） | `autocad_live_status`、`autocad_live_documents`、`autocad_live_doc_info`、`autocad_live_get_selection`、`autocad_live_run_lisp`、`autocad_live_snapshot` | 通过原生 Unix Domain Socket 直连 AutoCAD 宿主内 ARM64 CRX 插件 `AcMcpBridge.bundle`，支持多标签管理、无损读取画布选区、单步 `Cmd+Z` 撤销组与高速白纸快照 |
 
-> 若仍在使用未更新的上游 `id0o0bi/autocad-mcp`（仅 Windows `accoreconsole.exe`），DXF→DWG 仍可调用独立脚本 [dxf_to_dwg.py](../scripts/dxf_to_dwg.py)。
+> 独立 CLI 场景可直接调用 `ac-tools dxf-to-dwg`（或兼容脚本 [dxf_to_dwg.py](../scripts/dxf_to_dwg.py)）以及 `cad-dxf-rs summary|preview|status`。
 
 ## 按文件无界面工作
 
@@ -43,19 +43,23 @@ for x, y in [(20, 20), (100, 20), (20, 60), (100, 60)]:
 
 ## 首次配置 MCP 与桌面桥接
 
-技能已内置完整源码在 `<skill_dir>/mcp/autocad/`（执行 `./install.sh` 更新技能时会保留其中的 `.venv`）。需要 `uv`、Python 3.12+；启用桌面实时桥接还需 macOS Xcode Command Line Tools（`clang++`）与 AutoCAD for Mac（已在 AutoCAD 2027 Apple Silicon 实测）。
+技能已内置完整 Rust 引擎源码（`<skill_dir>/rust/cad-dxf-rs/`）与宿主桥接/Worker 源码（`<skill_dir>/mcp/autocad/`，执行 `./install.sh` 时保留 `.venv`、`target/`、`dist/`）：
 
 ```bash
+# 1. 编译并安装原生 Rust MCP（~/.local/bin/cad-dxf-rs）
+bash "$skill_dir/rust/cad-dxf-rs/build_and_install.sh"
+
+# 2. 为 drawing_run 准备 Python ezdxf Worker 环境（仅调用 drawing_run 时懒加载）
 cd "$skill_dir/mcp/autocad"
 uv venv --python 3.12
 uv pip install --python .venv/bin/python -r requirements.txt
 
-# 可选（强烈推荐）：编译并安装 AutoCAD 桌面原生实时桥接插件到
+# 3. 可选（强烈推荐）：编译并安装 AutoCAD 宿主原生 ARM64 CRX 桌面桥接插件到
 # ~/Library/Application Support/Autodesk/ApplicationAddins/AcMcpBridge.bundle
 ./bridge/build_and_install.sh
 ```
 
-随后按[客户端配置](client-setup.md#mcp-注册)把 `cad-dxf` 注册到 Codex、Claude Code、Antigravity、Gemini CLI 或 Hermes，填入 `"$skill_dir/mcp/autocad/.venv/bin/python"` 和 `"$skill_dir/mcp/autocad/server.py"` 的绝对路径。
+随后按[客户端配置](client-setup.md#mcp-注册)把 `cad-dxf` 注册到各客户端，将 `command` 指向 `~/.local/bin/cad-dxf-rs`，并按需设置 `CAD_DRAWING_PYTHON` 与 `CAD_DRAWINGS_PY`。
 
 注册后重启或重载 MCP，调用 `autocad_status` 验证：
 - `headless.available` 为 `true` → macOS 无界面 `AcCoreConsole` 已就绪；

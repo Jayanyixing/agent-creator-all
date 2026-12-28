@@ -1,16 +1,55 @@
 #!/usr/bin/env python3
 """Read-only, opt-in checks for editable DXF. Requires ezdxf."""
+from __future__ import annotations
+
 import argparse
 import hashlib
 import io
 import json
 import math
+import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
-import ezdxf
-from ezdxf.lldxf.tagwriter import TagCollector
+try:
+    import ezdxf
+    from ezdxf.lldxf.tagwriter import TagCollector
+except ImportError:  # pragma: no cover
+    ezdxf = None  # type: ignore[assignment]
+    TagCollector = None  # type: ignore[assignment]
+
+
+def _find_ac_tools() -> Path | None:
+    if os.environ.get("AC_TOOLS_DISABLE") == "1":
+        return None
+    env_bin = os.environ.get("AC_TOOLS_BIN")
+    if env_bin:
+        p = Path(env_bin)
+        if p.is_file() and os.access(str(p), os.X_OK):
+            return p
+    local = Path(__file__).resolve().parent.parent / "rust/ac-tools/dist/ac-tools"
+    if local.is_file() and os.access(str(local), os.X_OK):
+        return local
+    home_bin = Path.home() / ".local/bin/ac-tools"
+    if home_bin.is_file() and os.access(str(home_bin), os.X_OK):
+        return home_bin
+    return None
+
+
+def _dispatch_ac_tools(argv: list[str]) -> int | None:
+    bin_path = _find_ac_tools()
+    if bin_path is None:
+        return None
+    if sys.stdout is sys.__stdout__ and sys.stderr is sys.__stderr__:
+        return subprocess.run([str(bin_path), "dxf-qa", *argv]).returncode
+    proc = subprocess.run([str(bin_path), "dxf-qa", *argv], capture_output=True, text=True)
+    if proc.stdout:
+        sys.stdout.write(proc.stdout)
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+    return proc.returncode
 
 
 def read_dxf(path):
@@ -199,6 +238,13 @@ def run_diff(before, after, policy, findings):
 
 
 def main(argv=None):
+    cli_args = list(sys.argv[1:] if argv is None else argv)
+    dispatched = _dispatch_ac_tools(cli_args)
+    if dispatched is not None:
+        return dispatched
+    if ezdxf is None:
+        sys.stderr.write("ezdxf is required when ac-tools binary is unavailable\n")
+        return 2
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="mode", required=True)
     audit = sub.add_parser("check")
@@ -222,7 +268,7 @@ def main(argv=None):
             policy_bytes = args.policy.read_bytes()
             inputs["policy_sha256"] = hashlib.sha256(policy_bytes).hexdigest()
             run_diff(before, after, json.loads(policy_bytes), findings)
-    except (OSError, ValueError, TypeError, AttributeError, KeyError, NotImplementedError, ezdxf.DXFError) as exc:
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, NotImplementedError, *((ezdxf.DXFError,) if ezdxf is not None else ())) as exc:
         findings.append({"check": "input_or_coverage", "status": "pending", "reason": str(exc)})
     statuses = {item["status"] for item in findings}
     status = "failed" if "failed" in statuses else "pending" if "pending" in statuses else "passed"

@@ -231,35 +231,7 @@ pub fn su_material_type_name(code: c_int) -> &'static str {
 
 /// Verified empirically against SketchUp 2026 `SketchUpAPI.framework`:
 /// SU2018=11, SU2019=12, SU2020=13, SU2021=14 (= SUModelVersion_Current).
-pub fn parse_model_version(s: &str) -> Result<c_int, String> {
-    let k = s
-        .trim()
-        .to_ascii_lowercase()
-        .trim_start_matches("version_")
-        .trim_start_matches("su")
-        .trim_start_matches('v')
-        .to_string();
-    match k.as_str() {
-        "3" => Ok(0),
-        "4" => Ok(1),
-        "5" => Ok(2),
-        "6" => Ok(3),
-        "7" => Ok(4),
-        "8" => Ok(5),
-        "2013" => Ok(6),
-        "2014" => Ok(7),
-        "2015" => Ok(8),
-        "2016" => Ok(9),
-        "2017" => Ok(10),
-        "2018" => Ok(11),
-        "2019" => Ok(12),
-        "2020" => Ok(13),
-        "2021" | "2021+" | "current" | "latest" | "versionless" => Ok(14),
-        _ => Err(format!(
-            "Unsupported SKP version '{s}'. Supported: 3, 4, 5, 6, 7, 8, 2013..2021, current"
-        )),
-    }
-}
+pub use crate::version::parse_model_version;
 
 // ---- Opaque Handle Refs (C `struct { void *ptr; }`) ----
 

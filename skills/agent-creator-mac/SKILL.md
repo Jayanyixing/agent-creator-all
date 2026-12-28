@@ -39,7 +39,7 @@ macOS 上的 CAD、SketchUp、Blender、方案 PPT 与 Photoshop 展板工作流
    - AutoCAD 桌面：优先调用 `autocad_live_status` 确认 `AcMcpBridge.bundle` 实时桥接已连通（未启动 AutoCAD 时可用 `auto_launch=True` 后台拉起公制新图）；无桥接时再确认客户端桌面控制工具能读到目标 AutoCAD 窗口。
    - SketchUp：纯盘点/检索/审计/版本转换/导 OBJ 直接调用无头工具 `skp_headless_*`（无需启动桌面软件）；需桌面交互建模或视口截图时确认 `ping` 与 `model_info` 响应（未启动时调用 `ensure_sketchup` 拉起），建筑/改版任务沿用原模型标签体系，不强套室内算量码。
    - Blender 有磁盘文件时优先后台运行 `run_in_blender.py --tool env_report`。检查未保存的桌面场景用 `blender`，API 查询和独立试验可选 `blender_lab`。见 [MCP 配置与排错](references/blender-mcp.md)。
-   - Photoshop 展板用 `photoshop_ping` 核对连接，确认有 `photoshop_inspect_canvas`。已有文档先确认 ID、看原版。缺少自动回图时按[手动回看](references/photoshop-mcp.md#边做边看边改)逐步检查。
+   - 展板 PSD 离线结构与文字审查：直接调用 `photoshop_audit_psd` 或 `ac-tools psd-audit`（无需打开 Photoshop 或安装 `psd-tools`）；需要实时排版看图时再用 `photoshop_ping` 核对连接并确认有 `photoshop_inspect_canvas`。已有文档先确认 ID、看原版。缺少自动回图时按[手动回看](references/photoshop-mcp.md#边做边看边改)逐步检查。
    - 工具缺失时说明影响范围和对应指南；不要擅自换成交付不同格式或文件的路线。
 
 ## 建筑分析图制作规范
@@ -74,10 +74,10 @@ macOS 上的 CAD、SketchUp、Blender、方案 PPT 与 Photoshop 展板工作流
 - **正式交付 DWG、DXF、PDF 或 PSD**：对准备复核的文件建立[交付版本记录](references/delivery-review.md)，注明布局、页码和检查项。完成 DWG 重开、尺寸实测和 PDF 视觉检查后再验证版本；文件有变化就重新复核。
 - **对照两版 PDF**：按[可选 PDF 叠图](references/pdf-overlay.md)逐页对齐并定位差异。线宽、字体和打印比例按最终纸面核验；预期外观一致的重打件可逐页渲染比对。
 - **建筑汇报 PPTX**：从交付路径重开核对页数、版式、实际字体与图件编辑性；客户预览 PDF 另存并检查页码、水印和裁切。见[建筑汇报 PPT](architecture-ppt-design/SKILL.md)。
-- **展板 PSD** 保留真实分组、独立图层、可编辑文字，禁止拼合和栅格化文字。整套并排核对主次、风格和重复图，再逐区按原尺寸检查。按[终稿复核](references/photoshop-mcp.md#终稿复核)逐板运行 [psd_audit.py](scripts/psd_audit.py) 并传入 `--expected-text`，清零 `FAIL`，重开终稿试改并核对导出文件。
+- **展板 PSD** 保留真实分组、独立图层、可编辑文字，禁止拼合和栅格化文字。整套并排核对主次、风格和重复图，再逐区按原尺寸检查。按[终稿复核](references/photoshop-mcp.md#终稿复核)逐板运行 `photoshop_audit_psd` / `ac-tools psd-audit`（或 [psd_audit.py](scripts/psd_audit.py)）并传入 `--expected-text`，清零 `FAIL`，重开终稿试改并核对导出文件。
 - **原生生图渲染图**：与同机位 SketchUp/CAD 底图逐项比对体量、门窗洞口、屋面收口和透视比例，确认未发生擅自改形；不得以生成效果图冒充现场实拍照片。
 - **Blender 交付**按用途做[网格检查](blender-skills/blender-asset-qa/SKILL.md)。复刻另对照原图、重点局部和第二机位。GLB 等交换格式从最终交付路径[独立回读](blender-skills/blender-interchange-qa/SKILL.md)。区分运行成功、各检查通过和未核实部分。
-- **可编辑 SKP**：按 [SketchUp L1–L4 分级验收](references/sketchup-mcp.md#7-建模与-l1l4-分级验收)执行 `check_model`、运行 `skp_headless_info` / `sketchup-mcp-rs audit`（或 [skp_audit.py](scripts/skp_audit.py)）校验文件头/版本/容器/包围盒，并在桌面端用 `capture_views` 视觉抽查。
+- **可编辑 SKP**：按 [SketchUp L1–L4 分级验收](references/sketchup-mcp.md#7-建模与-l1l4-分级验收)执行 `check_model`、运行 `skp_headless_info`（默认 `verify_sdk=true`）或 `sketchup-mcp-rs audit --verify-sdk`（或 [skp_audit.py](scripts/skp_audit.py) `--verify-sdk`）校验文件头/版本/容器/PNG 缩略图与 `SketchUpAPI.framework` 真实可读性，并在桌面端用 `capture_views` 视觉抽查。
 
 ## AutoCAD 桌面操作
 

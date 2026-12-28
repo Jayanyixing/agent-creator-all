@@ -1,0 +1,1794 @@
+use encoding_rs::Encoding;
+use indexmap::IndexMap;
+use regex::Regex;
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+use std::sync::OnceLock;
+
+#[derive(Debug, Clone)]
+struct RawTag {
+    code: i32,
+    value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum NormVal {
+    Float(u64),
+    Int(i64),
+    Handle(String),
+    Str(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct NormTag {
+    code: i32,
+    value: NormVal,
+}
+
+#[derive(Debug, Clone)]
+struct DxfEntity {
+    dxftype: String,
+    tags: Vec<RawTag>,
+    sub_entities: Vec<DxfEntity>,
+}
+
+impl DxfEntity {
+    /// Iterate regular DXF tags excluding `102 { ... 102 }` appdata groups and `1001+` XDATA.
+    fn body_tags(&self) -> Vec<&RawTag> {
+        let mut out = Vec::with_capacity(self.tags.len());
+        let mut appdata_depth = 0usize;
+        for t in &self.tags {
+            if t.code == 1001 {
+                break;
+            }
+            if t.code == 102 {
+                if t.value.starts_with('{') {
+                    appdata_depth += 1;
+                } else if t.value == "}" {
+                    appdata_depth = appdata_depth.saturating_sub(1);
+                }
+                continue;
+            }
+            if appdata_depth == 0 {
+                out.push(t);
+            }
+        }
+        out
+    }
+
+    fn handle_raw(&self) -> Option<&str> {
+        self.body_tags()
+            .into_iter()
+            .find(|t| t.code == 5)
+            .map(|t| t.value.as_str())
+    }
+
+    fn str_group(&self, code: i32) -> Option<&str> {
+        self.body_tags()
+            .into_iter()
+            .find(|t| t.code == code)
+            .map(|t| t.value.as_str())
+    }
+
+    fn f64_group(&self, code: i32) -> Option<f64> {
+        self.body_tags()
+            .into_iter()
+            .find(|t| t.code == code)
+            .and_then(|t| t.value.trim().parse::<f64>().ok())
+    }
+
+    fn i32_group(&self, code: i32) -> Option<i32> {
+        self.body_tags()
+            .into_iter()
+            .find(|t| t.code == code)
+            .and_then(|t| t.value.trim().parse::<i32>().ok())
+    }
+
+    fn layer(&self) -> &str {
+        self.str_group(8).unwrap_or("0")
+    }
+
+    fn point(&self, x_code: i32, y_code: i32, z_code: i32) -> Result<[f64; 3], String> {
+        let x = finite_f64(self.f64_group(x_code).unwrap_or(0.0))?;
+        let y = finite_f64(self.f64_group(y_code).unwrap_or(0.0))?;
+        let z = finite_f64(self.f64_group(z_code).unwrap_or(0.0))?;
+        Ok([x, y, z])
+    }
+
+    fn mtext_raw(&self) -> String {
+        let mut s = String::new();
+        for t in self.body_tags() {
+            if t.code == 3 {
+                s.push_str(&t.value);
+            }
+        }
+        if let Some(last) = self.str_group(1) {
+            s.push_str(last);
+        }
+        s
+    }
+
+    fn acad_dstyle_overrides(&self) -> HashMap<i32, String> {
+        let mut out = HashMap::new();
+        let mut i = 0;
+        let tags = &self.tags;
+        while i < tags.len() {
+            if tags[i].code == 1001 && tags[i].value.eq_ignore_ascii_case("ACAD") {
+                i += 1;
+                while i < tags.len() && tags[i].code != 1001 {
+                    if tags[i].code == 1000 && tags[i].value == "DSTYLE" {
+                        i += 1;
+                        if i < tags.len() && tags[i].code == 1002 && tags[i].value == "{" {
+                            i += 1;
+                            let mut depth = 1usize;
+                            while i < tags.len() && depth > 0 {
+                                if tags[i].code == 1002 {
+                                    if tags[i].value == "{" {
+                                        depth += 1;
+                                        i += 1;
+                                        continue;
+                                    } else if tags[i].value == "}" {
+                                        depth -= 1;
+                                        i += 1;
+                                        continue;
+                                    }
+                                }
+                                if depth == 1 && i + 1 < tags.len() && tags[i].code == 1070 {
+                                    if let Ok(dimvar_code) = tags[i].value.trim().parse::<i32>() {
+                                        out.insert(dimvar_code, tags[i + 1].value.clone());
+                                    }
+                                    i += 2;
+                                } else {
+                                    i += 1;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            i += 1;
+        }
+        out
+    }
+
+    fn normalized_tags(&self) -> Vec<NormTag> {
+        let mut out = Vec::with_capacity(self.tags.len());
+        push_normalized_entity_tags(self, &mut out);
+        out
+    }
+}
+
+fn push_normalized_entity_tags(entity: &DxfEntity, out: &mut Vec<NormTag>) {
+    for t in &entity.tags {
+        out.push(normalize_tag(t));
+    }
+    for sub in &entity.sub_entities {
+        push_normalized_entity_tags(sub, out);
+    }
+}
+
+fn is_float_group(code: i32) -> bool {
+    matches!(
+        code,
+        10..=59 | 110..=149 | 210..=239 | 460..=469 | 1010..=1059
+    )
+}
+
+fn is_int_group(code: i32) -> bool {
+    matches!(
+        code,
+        60..=79
+            | 90..=99
+            | 170..=179
+            | 270..=299
+            | 370..=389
+            | 400..=409
+            | 420..=429
+            | 440..=459
+            | 1060..=1071
+    )
+}
+
+fn is_handle_group(code: i32) -> bool {
+    matches!(code, 5 | 105 | 320..=369 | 390..=399 | 480..=481 | 1005)
+}
+
+fn normalize_tag(t: &RawTag) -> NormTag {
+    let val = if is_float_group(t.code) {
+        if let Ok(f) = t.value.trim().parse::<f64>() {
+            let f = if f == 0.0 { 0.0 } else { f };
+            NormVal::Float(f.to_bits())
+        } else {
+            NormVal::Str(t.value.clone())
+        }
+    } else if is_int_group(t.code) {
+        if let Ok(n) = t.value.trim().parse::<i64>() {
+            NormVal::Int(n)
+        } else {
+            NormVal::Str(t.value.clone())
+        }
+    } else if is_handle_group(t.code) {
+        NormVal::Handle(t.value.trim().to_ascii_uppercase())
+    } else {
+        NormVal::Str(t.value.clone())
+    };
+    NormTag {
+        code: t.code,
+        value: val,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DimStyle {
+    dimlfac: f64,
+    dimalt: i32,
+    dimlunit: i32,
+}
+
+impl Default for DimStyle {
+    fn default() -> Self {
+        Self {
+            dimlfac: 1.0,
+            dimalt: 0,
+            dimlunit: 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DxfBlock {
+    name: String,
+    block_entity: Option<DxfEntity>,
+    entities: Vec<DxfEntity>,
+    endblk_entity: Option<DxfEntity>,
+}
+
+#[derive(Debug)]
+struct DxfDoc {
+    acadver: String,
+    insunits: i64,
+    fingerprint_guid: String,
+    dimstyles: HashMap<String, DimStyle>,
+    blocks: Vec<DxfBlock>,
+}
+
+impl DxfDoc {
+    fn modelspace_entities(&self) -> Vec<&DxfEntity> {
+        let mut out = Vec::new();
+        for blk in &self.blocks {
+            if blk.name.eq_ignore_ascii_case("*Model_Space") {
+                out.extend(blk.entities.iter());
+            }
+        }
+        out
+    }
+
+    fn dimstyle(&self, name: &str) -> DimStyle {
+        self.dimstyles
+            .get(&name.to_uppercase())
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+fn encoding_for_codepage(cp: &str) -> &'static Encoding {
+    let key = cp.trim().to_ascii_uppercase();
+    match key.as_str() {
+        "UTF-8" | "UTF8" => encoding_rs::UTF_8,
+        "ANSI_936" | "GBK" | "GB2312" | "CP936" => encoding_rs::GBK,
+        "ANSI_950" | "BIG5" | "CP950" => encoding_rs::BIG5,
+        "ANSI_932" | "SHIFT_JIS" | "SJIS" | "CP932" => encoding_rs::SHIFT_JIS,
+        "ANSI_949" | "CP949" | "KS_C_5601" => encoding_rs::EUC_KR,
+        "ANSI_1250" | "CP1250" => encoding_rs::WINDOWS_1250,
+        "ANSI_1251" | "CP1251" => encoding_rs::WINDOWS_1251,
+        "ANSI_1253" | "CP1253" => encoding_rs::WINDOWS_1253,
+        "ANSI_1254" | "CP1254" => encoding_rs::WINDOWS_1254,
+        "ANSI_1255" | "CP1255" => encoding_rs::WINDOWS_1255,
+        "ANSI_1256" | "CP1256" => encoding_rs::WINDOWS_1256,
+        "ANSI_1257" | "CP1257" => encoding_rs::WINDOWS_1257,
+        "ANSI_1258" | "CP1258" => encoding_rs::WINDOWS_1258,
+        _ => encoding_rs::WINDOWS_1252,
+    }
+}
+
+/// Lightweight ASCII scan of HEADER to detect `$ACADVER` and `$DWGCODEPAGE`.
+fn sniff_dxf_header_encoding(bytes: &[u8]) -> (String, String) {
+    let mut acadver = "AC1009".to_string();
+    let mut codepage = "ANSI_1252".to_string();
+
+    let mut lines = bytes.split(|&b| b == b'\n').map(|line| {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        String::from_utf8_lossy(line).into_owned()
+    });
+
+    let mut in_header = false;
+    let mut current_var: Option<String> = None;
+    let mut pairs_seen = 0usize;
+
+    while let (Some(code_line), Some(val_line)) = (lines.next(), lines.next()) {
+        pairs_seen += 1;
+        if pairs_seen > 50_000 {
+            break;
+        }
+        let Ok(code) = code_line.trim().parse::<i32>() else {
+            break;
+        };
+        let val = val_line.trim();
+        if code == 0 && val == "SECTION" {
+            if let (Some(c2), Some(v2)) = (lines.next(), lines.next()) {
+                if c2.trim() == "2" && v2.trim() == "HEADER" {
+                    in_header = true;
+                }
+            }
+            continue;
+        }
+        if !in_header {
+            continue;
+        }
+        if code == 0 && val == "ENDSEC" {
+            break;
+        }
+        if code == 9 {
+            current_var = Some(val.to_string());
+        } else if let Some(var) = &current_var {
+            if var == "$ACADVER" && code == 1 {
+                acadver = val.to_string();
+            } else if var == "$DWGCODEPAGE" && code == 3 {
+                codepage = val.to_string();
+            }
+        }
+    }
+
+    (acadver, codepage)
+}
+
+fn decode_dxf_bytes(bytes: &[u8]) -> String {
+    let (acadver, codepage) = sniff_dxf_header_encoding(bytes);
+    if acadver.as_str() >= "AC1021" {
+        match std::str::from_utf8(bytes) {
+            Ok(s) => s.to_string(),
+            Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+        }
+    } else {
+        let enc = encoding_for_codepage(&codepage);
+        let (cow, _, _) = enc.decode(bytes);
+        cow.into_owned()
+    }
+}
+
+fn split_dxf_lines(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            out.push(&text[start..i]);
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            start = i;
+        } else if bytes[i] == b'\n' {
+            out.push(&text[start..i]);
+            i += 1;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if start < bytes.len() {
+        out.push(&text[start..]);
+    }
+    out
+}
+
+fn parse_tags(text: &str) -> Result<Vec<RawTag>, String> {
+    let lines = split_dxf_lines(text);
+    if lines.len() < 2 {
+        return Err("Empty or invalid DXF file".to_string());
+    }
+    let mut tags = Vec::with_capacity(lines.len() / 2);
+    let mut i = 0;
+    while i + 1 < lines.len() {
+        let code_str = lines[i].trim();
+        if code_str.is_empty() && i + 2 >= lines.len() {
+            break;
+        }
+        let code = code_str
+            .parse::<i32>()
+            .map_err(|_| format!("Invalid DXF group code '{}' at line {}", code_str, i + 1))?;
+        let val = lines[i + 1].to_string();
+        let is_eof = code == 0 && val.trim() == "EOF";
+        tags.push(RawTag { code, value: val });
+        i += 2;
+        if is_eof {
+            break;
+        }
+    }
+    if tags.is_empty() {
+        return Err("Empty DXF tag stream".to_string());
+    }
+    Ok(tags)
+}
+
+fn split_into_entities(slice: &[RawTag]) -> Vec<DxfEntity> {
+    let mut raw_entities: Vec<DxfEntity> = Vec::new();
+    let mut cur: Option<DxfEntity> = None;
+
+    for tag in slice {
+        if tag.code == 0 {
+            if let Some(ent) = cur.take() {
+                raw_entities.push(ent);
+            }
+            cur = Some(DxfEntity {
+                dxftype: tag.value.trim().to_string(),
+                tags: vec![tag.clone()],
+                sub_entities: Vec::new(),
+            });
+        } else if let Some(ent) = cur.as_mut() {
+            ent.tags.push(tag.clone());
+        }
+    }
+    if let Some(ent) = cur {
+        raw_entities.push(ent);
+    }
+
+    // Group POLYLINE + VERTEX..SEQEND and INSERT(66=1) + ATTRIB..SEQEND identically to ezdxf.
+    let mut grouped: Vec<DxfEntity> = Vec::with_capacity(raw_entities.len());
+    let mut iter = raw_entities.into_iter().peekable();
+    while let Some(mut ent) = iter.next() {
+        let expects_sub = ent.dxftype == "POLYLINE"
+            || (ent.dxftype == "INSERT" && ent.i32_group(66).unwrap_or(0) != 0);
+        if expects_sub {
+            while let Some(next) = iter.peek() {
+                if next.dxftype == "VERTEX" || next.dxftype == "ATTRIB" {
+                    ent.sub_entities.push(iter.next().unwrap());
+                } else if next.dxftype == "SEQEND" {
+                    ent.sub_entities.push(iter.next().unwrap());
+                    break;
+                } else {
+                    break;
+                }
+            }
+        }
+        grouped.push(ent);
+    }
+    grouped
+}
+
+fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
+    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    let sha256 = hex::encode(Sha256::digest(&bytes));
+    if bytes.starts_with(b"AutoCAD Binary DXF") {
+        return Err("Only text DXF is supported".to_string());
+    }
+    let decoded = decode_dxf_bytes(&bytes);
+    let tags = parse_tags(&decoded)?;
+
+    let mut acadver = "AC1009".to_string();
+    let mut insunits: i64 = 0;
+    let mut fingerprint_guid = String::new();
+    let mut dimstyles: HashMap<String, DimStyle> = HashMap::new();
+    let mut block_record_names: HashMap<String, String> = HashMap::new();
+    let mut blocks: Vec<DxfBlock> = Vec::new();
+    let mut block_index_by_upper: HashMap<String, usize> = HashMap::new();
+    let mut loose_entities: Vec<DxfEntity> = Vec::new();
+
+    let mut i = 0;
+    let mut saw_section = false;
+    while i < tags.len() {
+        if tags[i].code == 0 && tags[i].value.trim() == "SECTION" {
+            saw_section = true;
+            if i + 1 >= tags.len() || tags[i + 1].code != 2 {
+                return Err("Malformed DXF SECTION header".to_string());
+            }
+            let sec_name = tags[i + 1].value.trim().to_ascii_uppercase();
+            let body_start = i + 2;
+            let mut body_end = body_start;
+            while body_end < tags.len()
+                && !(tags[body_end].code == 0 && tags[body_end].value.trim() == "ENDSEC")
+            {
+                body_end += 1;
+            }
+            let body = &tags[body_start..body_end];
+
+            match sec_name.as_str() {
+                "HEADER" => {
+                    let mut cur_var: Option<&str> = None;
+                    for t in body {
+                        if t.code == 9 {
+                            cur_var = Some(t.value.trim());
+                        } else if let Some(var) = cur_var {
+                            match (var, t.code) {
+                                ("$ACADVER", 1) => acadver = t.value.trim().to_string(),
+                                ("$INSUNITS", 70) => {
+                                    if let Ok(u) = t.value.trim().parse::<i64>() {
+                                        insunits = u;
+                                    }
+                                }
+                                ("$FINGERPRINTGUID", 2) => {
+                                    fingerprint_guid = t.value.trim().to_string();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                "TABLES" => {
+                    let mut j = 0;
+                    while j < body.len() {
+                        if body[j].code == 0 && body[j].value.trim() == "TABLE" {
+                            let table_name = if j + 1 < body.len() && body[j + 1].code == 2 {
+                                body[j + 1].value.trim().to_ascii_uppercase()
+                            } else {
+                                String::new()
+                            };
+                            let mut tend = j + 1;
+                            while tend < body.len()
+                                && !(body[tend].code == 0 && body[tend].value.trim() == "ENDTAB")
+                            {
+                                tend += 1;
+                            }
+                            if table_name == "DIMSTYLE" {
+                                let entries = split_into_entities(&body[j + 1..tend]);
+                                for ent in entries {
+                                    if ent.dxftype == "DIMSTYLE" {
+                                        if let Some(name) = ent.str_group(2) {
+                                            let ds = DimStyle {
+                                                dimlfac: ent.f64_group(144).unwrap_or(1.0),
+                                                dimalt: ent.i32_group(170).unwrap_or(0),
+                                                dimlunit: ent.i32_group(277).unwrap_or(2),
+                                            };
+                                            dimstyles.insert(name.to_uppercase(), ds);
+                                        }
+                                    }
+                                }
+                            } else if table_name == "BLOCK_RECORD" {
+                                let entries = split_into_entities(&body[j + 1..tend]);
+                                for ent in entries {
+                                    if ent.dxftype == "BLOCK_RECORD" {
+                                        if let (Some(h), Some(name)) =
+                                            (ent.handle_raw(), ent.str_group(2))
+                                        {
+                                            block_record_names.insert(
+                                                h.trim().to_ascii_uppercase(),
+                                                name.to_string(),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            j = tend + 1;
+                        } else {
+                            j += 1;
+                        }
+                    }
+                }
+                "BLOCKS" => {
+                    let ents = split_into_entities(body);
+                    let mut cur_block: Option<DxfBlock> = None;
+                    for ent in ents {
+                        if ent.dxftype == "BLOCK" {
+                            if let Some(prev) = cur_block.take() {
+                                let idx = blocks.len();
+                                block_index_by_upper.insert(prev.name.to_uppercase(), idx);
+                                blocks.push(prev);
+                            }
+                            let name = ent
+                                .str_group(2)
+                                .or_else(|| ent.str_group(3))
+                                .unwrap_or("")
+                                .to_string();
+                            cur_block = Some(DxfBlock {
+                                name,
+                                block_entity: Some(ent),
+                                entities: Vec::new(),
+                                endblk_entity: None,
+                            });
+                        } else if ent.dxftype == "ENDBLK" {
+                            if let Some(mut blk) = cur_block.take() {
+                                blk.endblk_entity = Some(ent);
+                                let idx = blocks.len();
+                                block_index_by_upper.insert(blk.name.to_uppercase(), idx);
+                                blocks.push(blk);
+                            }
+                        } else if let Some(blk) = cur_block.as_mut() {
+                            blk.entities.push(ent);
+                        }
+                    }
+                    if let Some(prev) = cur_block {
+                        let idx = blocks.len();
+                        block_index_by_upper.insert(prev.name.to_uppercase(), idx);
+                        blocks.push(prev);
+                    }
+                }
+                "ENTITIES" => {
+                    loose_entities = split_into_entities(body);
+                }
+                _ => {}
+            }
+
+            i = if body_end < tags.len() {
+                body_end + 1
+            } else {
+                body_end
+            };
+        } else {
+            i += 1;
+        }
+    }
+
+    if !saw_section {
+        return Err("No DXF SECTION found".to_string());
+    }
+
+    // Place ENTITIES into their owning layout block (*Model_Space / *Paper_Space*).
+    for ent in loose_entities {
+        let owner_block = ent
+            .str_group(330)
+            .and_then(|h| block_record_names.get(&h.trim().to_ascii_uppercase()))
+            .cloned()
+            .unwrap_or_else(|| {
+                if ent.i32_group(67).unwrap_or(0) == 1 {
+                    "*Paper_Space".to_string()
+                } else {
+                    "*Model_Space".to_string()
+                }
+            });
+        let upper = owner_block.to_uppercase();
+        if let Some(&idx) = block_index_by_upper.get(&upper) {
+            blocks[idx].entities.push(ent);
+        } else {
+            let idx = blocks.len();
+            block_index_by_upper.insert(upper, idx);
+            blocks.push(DxfBlock {
+                name: owner_block,
+                block_entity: None,
+                entities: vec![ent],
+                endblk_entity: None,
+            });
+        }
+    }
+
+    Ok((
+        DxfDoc {
+            acadver,
+            insunits,
+            fingerprint_guid,
+            dimstyles,
+            blocks,
+        },
+        sha256,
+    ))
+}
+
+fn validate_handle(val: &Value) -> Result<String, String> {
+    let s = val
+        .as_str()
+        .ok_or_else(|| "Expected a hexadecimal DXF entity handle".to_string())?;
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Expected a hexadecimal DXF entity handle".to_string());
+    }
+    Ok(s.to_ascii_uppercase())
+}
+
+fn validate_handle_str(s: &str) -> Result<String, String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Expected a hexadecimal DXF entity handle".to_string());
+    }
+    Ok(trimmed.to_ascii_uppercase())
+}
+
+fn checked_fields<'a>(
+    obj: &'a Value,
+    required: &[&str],
+    optional: &[&str],
+) -> Result<&'a Map<String, Value>, String> {
+    let Some(map) = obj.as_object() else {
+        return Err(format!(
+            "Expected fields {required:?}, optional {optional:?}"
+        ));
+    };
+    for &req in required {
+        if !map.contains_key(req) {
+            return Err(format!(
+                "Expected fields {required:?}, optional {optional:?}"
+            ));
+        }
+    }
+    for key in map.keys() {
+        if !required.contains(&key.as_str()) && !optional.contains(&key.as_str()) {
+            return Err(format!(
+                "Expected fields {required:?}, optional {optional:?}"
+            ));
+        }
+    }
+    Ok(map)
+}
+
+fn finite_f64(v: f64) -> Result<f64, String> {
+    if !v.is_finite() {
+        return Err("Expected a finite number".to_string());
+    }
+    Ok(v)
+}
+
+fn finite_json_number(val: &Value) -> Result<f64, String> {
+    let Some(num) = val.as_f64() else {
+        return Err("Expected a finite number".to_string());
+    };
+    finite_f64(num)
+}
+
+fn strict_json_int(val: &Value) -> Option<i64> {
+    match val {
+        Value::Number(n) => n.as_i64(),
+        _ => None,
+    }
+}
+
+fn endpoint_xyz(val: &Value) -> Result<[f64; 3], String> {
+    let arr = val
+        .as_array()
+        .filter(|a| a.len() == 2 || a.len() == 3)
+        .ok_or_else(|| "Expected an endpoint as [x,y] or [x,y,z]".to_string())?;
+    let x = finite_json_number(&arr[0])?;
+    let y = finite_json_number(&arr[1])?;
+    let z = if arr.len() == 3 {
+        finite_json_number(&arr[2])?
+    } else {
+        0.0
+    };
+    Ok([x, y, z])
+}
+
+fn dist3d(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn normalize_vec(v: [f64; 3]) -> [f64; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len == 0.0 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [v[0] / len, v[1] / len, v[2] / len]
+    }
+}
+
+fn ocs_to_wcs(v: [f64; 3], uz_raw: [f64; 3]) -> [f64; 3] {
+    let uz = normalize_vec(uz_raw);
+    if (uz[0]).abs() < 1e-12 && (uz[1]).abs() < 1e-12 && (uz[2] - 1.0).abs() < 1e-12 {
+        return v;
+    }
+    let threshold = 1.0 / 64.0;
+    let ux = if uz[0].abs() < threshold && uz[1].abs() < threshold {
+        normalize_vec(cross([0.0, 1.0, 0.0], uz))
+    } else {
+        normalize_vec(cross([0.0, 0.0, 1.0], uz))
+    };
+    let uy = cross(uz, ux);
+    [
+        ux[0] * v[0] + uy[0] * v[1] + uz[0] * v[2],
+        ux[1] * v[0] + uy[1] * v[1] + uz[1] * v[2],
+        ux[2] * v[0] + uy[2] * v[1] + uz[2] * v[2],
+    ]
+}
+
+fn linear_measurement(p1: [f64; 3], p2: [f64; 3], angle_rad: f64, extrusion: [f64; 3]) -> f64 {
+    let is_default_ocs =
+        extrusion[0] == 0.0 && extrusion[1] == 0.0 && (extrusion[2] == 1.0 || extrusion[2] == 0.0);
+    let (wp1, wp2, dir) = if is_default_ocs {
+        (p1, p2, [angle_rad.cos(), angle_rad.sin(), 0.0])
+    } else {
+        let wp1 = ocs_to_wcs(p1, extrusion);
+        let wp2 = ocs_to_wcs(p2, extrusion);
+        let dir = ocs_to_wcs([angle_rad.cos(), angle_rad.sin(), 0.0], extrusion);
+        (wp1, wp2, dir)
+    };
+    let diff = [wp2[0] - wp1[0], wp2[1] - wp1[1], wp2[2] - wp1[2]];
+    let proj = diff[0] * dir[0] + diff[1] * dir[1] + diff[2] * dir[2];
+    proj.abs()
+}
+
+fn caret_decode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '^' {
+            if let Some(&next) = chars.peek() {
+                if next != '\n' {
+                    chars.next();
+                    let decoded = ((next as i32) - 64).rem_euclid(126) as u32;
+                    if let Some(ch) = char::from_u32(decoded) {
+                        out.push(ch);
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn special_char(code: char) -> Option<char> {
+    match code.to_ascii_lowercase() {
+        'c' => Some('Ø'),
+        'd' => Some('°'),
+        'p' => Some('±'),
+        '%' => Some('%'),
+        _ => None,
+    }
+}
+
+fn plain_text(raw: &str) -> String {
+    let decoded = caret_decode(raw);
+    let cleaned = decoded.replace(['\n', '\r'], "");
+    let cleaned = cleaned.trim_end_matches('^');
+    let chars: Vec<char> = cleaned.chars().collect();
+    let mut out = String::with_capacity(cleaned.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '%' && i + 2 < chars.len() && chars[i + 1] == '%' {
+            let code = chars[i + 2];
+            if let Some(letter) = special_char(code) {
+                out.push(letter);
+                i += 3;
+                continue;
+            }
+            if matches!(code.to_ascii_lowercase(), 'k' | 'o' | 'u') {
+                i += 3;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn plain_mtext(raw: &str) -> String {
+    let decoded = caret_decode(raw);
+    let chars: Vec<char> = decoded.chars().collect();
+    let mut out = String::with_capacity(decoded.len());
+    let mut i = 0;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        i += 1;
+        if ch == '\\' {
+            if i >= chars.len() {
+                break;
+            }
+            let cmd = chars[i];
+            i += 1;
+            match cmd {
+                '\\' | '{' | '}' => out.push(cmd),
+                'P' => out.push('\n'),
+                'N' | '~' => out.push(' '),
+                'L' | 'l' | 'O' | 'o' | 'K' | 'k' | 'X' => {}
+                other => {
+                    let stacking = other == 'S';
+                    let mut j = i;
+                    let mut found_semi = false;
+                    let mut stack_buf = String::new();
+                    while j < chars.len() {
+                        let c = chars[j];
+                        j += 1;
+                        if c == ';' {
+                            found_semi = true;
+                            break;
+                        }
+                        if stacking {
+                            stack_buf.push(c);
+                        }
+                    }
+                    if found_semi {
+                        if stacking {
+                            out.push_str(&stack_buf);
+                        }
+                        i = j;
+                    } else {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+            }
+        } else if ch == '{' || ch == '}' {
+            // discard group braces
+        } else if ch == '%' {
+            if i < chars.len() && chars[i] == '%' {
+                i += 1;
+                if i < chars.len() {
+                    let code = chars[i];
+                    i += 1;
+                    if let Some(letter) = special_char(code) {
+                        out.push(letter);
+                    } else {
+                        out.push('%');
+                        out.push('%');
+                        out.push(code);
+                    }
+                }
+            } else {
+                out.push('%');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+
+    out
+}
+
+fn dim_num_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[+-]?(?:[0-9]+(?:[.,][0-9]*)?|[.,][0-9]+)$").unwrap())
+}
+
+fn linear_dimension(
+    doc: &DxfDoc,
+    entity: &DxfEntity,
+    tolerance: f64,
+) -> Result<(f64, bool), String> {
+    let dimtype = entity.i32_group(70).unwrap_or(0) & 15;
+    if dimtype != 0 && dimtype != 1 {
+        return Err("Only rotated and aligned model-space DIMENSION supported".to_string());
+    }
+
+    let p1 = entity.point(13, 23, 33)?;
+    let p2 = entity.point(14, 24, 34)?;
+    let measured = if dimtype == 1 {
+        finite_f64(dist3d(p1, p2))?
+    } else {
+        let angle_rad = entity.f64_group(50).unwrap_or(0.0).to_radians();
+        let extrusion = [
+            entity.f64_group(210).unwrap_or(0.0),
+            entity.f64_group(220).unwrap_or(0.0),
+            entity.f64_group(230).unwrap_or(1.0),
+        ];
+        finite_f64(linear_measurement(p1, p2, angle_rad, extrusion))?
+    };
+
+    let style_name = entity.str_group(3).unwrap_or("STANDARD");
+    let mut style = doc.dimstyle(style_name);
+    let overrides = entity.acad_dstyle_overrides();
+    if let Some(v) = overrides
+        .get(&144)
+        .and_then(|s| s.trim().parse::<f64>().ok())
+    {
+        style.dimlfac = v;
+    }
+    if let Some(v) = overrides
+        .get(&170)
+        .and_then(|s| s.trim().parse::<i32>().ok())
+    {
+        style.dimalt = v;
+    }
+    if let Some(v) = overrides
+        .get(&277)
+        .and_then(|s| s.trim().parse::<i32>().ok())
+    {
+        style.dimlunit = v;
+    }
+
+    let factor = finite_f64(style.dimlfac)?;
+    if factor <= 0.0 || style.dimalt != 0 || style.dimlunit != 2 {
+        return Err(
+            "Only ordinary decimal dimensions without alternate units supported".to_string(),
+        );
+    }
+
+    let text_raw = entity.str_group(1).unwrap_or("");
+    if text_raw == " " {
+        return Ok((measured, false));
+    }
+    let trimmed = text_raw.trim();
+    if trimmed.is_empty() || trimmed == "<>" {
+        return Ok((measured, true));
+    }
+    if !dim_num_re().is_match(trimmed) {
+        return Err(
+            "Unsupported dimension text formatting; inspect the exported sheet".to_string(),
+        );
+    }
+    let shown = finite_f64(
+        trimmed
+            .replace(',', ".")
+            .parse::<f64>()
+            .map_err(|_| "Expected a finite number".to_string())?,
+    )?;
+    Ok((measured, (shown - measured * factor).abs() <= tolerance))
+}
+
+fn json_f64(v: f64) -> Value {
+    let v = if v == 0.0 { 0.0 } else { v };
+    serde_json::Number::from_f64(v)
+        .map(Value::Number)
+        .unwrap_or(Value::Null)
+}
+
+fn run_rules(doc: &DxfDoc, contract: &Value, findings: &mut Vec<Value>) -> Result<(), String> {
+    let c_map = checked_fields(contract, &["units", "checks"], &[])?;
+    let units = strict_json_int(&c_map["units"])
+        .filter(|&u| u > 0)
+        .ok_or_else(|| "Specify explicit positive INSUNITS".to_string())?;
+
+    if doc.insunits != units {
+        let mut f = Map::new();
+        f.insert("check".to_string(), Value::String("INSUNITS".to_string()));
+        f.insert("status".to_string(), Value::String("failed".to_string()));
+        f.insert("expected".to_string(), Value::Number(units.into()));
+        f.insert("actual".to_string(), Value::Number(doc.insunits.into()));
+        findings.push(Value::Object(f));
+    }
+
+    let rules = c_map["checks"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| "checks must be a non-empty list".to_string())?;
+
+    let model = doc.modelspace_entities();
+    let mut by_handle: HashMap<String, &DxfEntity> = HashMap::with_capacity(model.len());
+    for ent in &model {
+        if let Some(h) = ent.handle_raw() {
+            by_handle.insert(h.trim().to_ascii_uppercase(), *ent);
+        }
+    }
+
+    for (idx, rule) in rules.iter().enumerate() {
+        let rule_num = (idx + 1) as i64;
+        let r_map = checked_fields(
+            rule,
+            &["kind", "expected"],
+            &["handle", "type", "layer", "tolerance"],
+        )?;
+        let kind = r_map["kind"]
+            .as_str()
+            .ok_or_else(|| "Unsupported check kind".to_string())?;
+        let expected_val = &r_map["expected"];
+
+        let mut item = Map::new();
+        item.insert("check".to_string(), Value::String(kind.to_string()));
+        item.insert("rule".to_string(), Value::Number(rule_num.into()));
+        item.insert("expected".to_string(), expected_val.clone());
+
+        if kind == "count" {
+            checked_fields(rule, &["kind", "expected", "type", "layer"], &[])?;
+            let ty = r_map["type"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "count requires a type, layer and nonnegative integer".to_string()
+                })?;
+            let layer = r_map["layer"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "count requires a type, layer and nonnegative integer".to_string()
+                })?;
+            let exp_count = strict_json_int(expected_val)
+                .filter(|&n| n >= 0)
+                .ok_or_else(|| {
+                    "count requires a type, layer and nonnegative integer".to_string()
+                })?;
+
+            let ty_upper = ty.to_ascii_uppercase();
+            let layer_lower = layer.to_lowercase();
+            let actual = model
+                .iter()
+                .filter(|e| e.dxftype == ty_upper && e.layer().to_lowercase() == layer_lower)
+                .count() as i64;
+            let ok = actual == exp_count;
+            item.insert(
+                "status".to_string(),
+                Value::String(if ok { "passed" } else { "failed" }.to_string()),
+            );
+            item.insert("actual".to_string(), Value::Number(actual.into()));
+            findings.push(Value::Object(item));
+            continue;
+        }
+
+        if matches!(
+            kind,
+            "length" | "dimension" | "closed" | "endpoints" | "radius" | "text"
+        ) {
+            let exact = matches!(kind, "closed" | "text");
+            if exact {
+                checked_fields(rule, &["kind", "expected", "handle"], &[])?;
+            } else {
+                checked_fields(rule, &["kind", "expected", "handle", "tolerance"], &[])?;
+            }
+            let tol = if exact {
+                0.0
+            } else {
+                let t = finite_json_number(&r_map["tolerance"])?;
+                if t <= 0.0 {
+                    return Err("tolerance must be positive".to_string());
+                }
+                t
+            };
+
+            let key = validate_handle(&r_map["handle"])?;
+            item.insert("handle".to_string(), Value::String(key.clone()));
+
+            // Validate expected BEFORE checking handle existence (matches dxf_qa.py!)
+            let mut exp_endpoints: Option<[[f64; 3]; 2]> = None;
+            let mut exp_num: f64 = 0.0;
+            let mut exp_bool: bool = false;
+            let mut exp_str: &str = "";
+
+            match kind {
+                "closed" => {
+                    exp_bool = expected_val
+                        .as_bool()
+                        .ok_or_else(|| "closed requires a boolean".to_string())?;
+                }
+                "text" => {
+                    exp_str = expected_val
+                        .as_str()
+                        .ok_or_else(|| "text requires a string".to_string())?;
+                }
+                "endpoints" => {
+                    let arr = expected_val
+                        .as_array()
+                        .filter(|a| a.len() == 2)
+                        .ok_or_else(|| {
+                            "endpoints requires a start point and an end point".to_string()
+                        })?;
+                    exp_endpoints = Some([endpoint_xyz(&arr[0])?, endpoint_xyz(&arr[1])?]);
+                }
+                _ => {
+                    exp_num = finite_json_number(expected_val)?;
+                    if kind == "radius" && exp_num <= 0.0 {
+                        return Err("radius requires a positive expected value".to_string());
+                    }
+                }
+            }
+
+            let Some(&entity) = by_handle.get(&key) else {
+                item.insert("status".to_string(), Value::String("failed".to_string()));
+                item.insert(
+                    "reason".to_string(),
+                    Value::String("Handle not found in model space".to_string()),
+                );
+                findings.push(Value::Object(item));
+                continue;
+            };
+
+            let dtype = entity.dxftype.as_str();
+            let (actual_val, ok) = match (kind, dtype) {
+                ("length", "LINE") => match (entity.point(10, 20, 30), entity.point(11, 21, 31)) {
+                    (Ok(p1), Ok(p2)) => match finite_f64(dist3d(p1, p2)) {
+                        Ok(d) => (json_f64(d), (d - exp_num).abs() <= tol),
+                        Err(e) => {
+                            item.insert("status".to_string(), Value::String("pending".to_string()));
+                            item.insert("reason".to_string(), Value::String(e));
+                            findings.push(Value::Object(item));
+                            continue;
+                        }
+                    },
+                    (Err(e), _) | (_, Err(e)) => {
+                        item.insert("status".to_string(), Value::String("pending".to_string()));
+                        item.insert("reason".to_string(), Value::String(e));
+                        findings.push(Value::Object(item));
+                        continue;
+                    }
+                },
+                ("radius", "ARC" | "CIRCLE") => match entity
+                    .f64_group(40)
+                    .ok_or_else(|| "Missing radius".to_string())
+                    .and_then(finite_f64)
+                {
+                    Ok(r) => (json_f64(r), (r - exp_num).abs() <= tol),
+                    Err(e) => {
+                        item.insert("status".to_string(), Value::String("pending".to_string()));
+                        item.insert("reason".to_string(), Value::String(e));
+                        findings.push(Value::Object(item));
+                        continue;
+                    }
+                },
+                ("endpoints", "LINE") => {
+                    match (entity.point(10, 20, 30), entity.point(11, 21, 31)) {
+                        (Ok(p1), Ok(p2)) => {
+                            let exp_pts = exp_endpoints.unwrap();
+                            let ok = dist3d(p1, exp_pts[0]) <= tol && dist3d(p2, exp_pts[1]) <= tol;
+                            let val = Value::Array(vec![
+                                Value::Array(vec![
+                                    json_f64(p1[0]),
+                                    json_f64(p1[1]),
+                                    json_f64(p1[2]),
+                                ]),
+                                Value::Array(vec![
+                                    json_f64(p2[0]),
+                                    json_f64(p2[1]),
+                                    json_f64(p2[2]),
+                                ]),
+                            ]);
+                            (val, ok)
+                        }
+                        (Err(e), _) | (_, Err(e)) => {
+                            item.insert("status".to_string(), Value::String("pending".to_string()));
+                            item.insert("reason".to_string(), Value::String(e));
+                            findings.push(Value::Object(item));
+                            continue;
+                        }
+                    }
+                }
+                ("text", "TEXT") => {
+                    let actual = plain_text(entity.str_group(1).unwrap_or(""));
+                    let ok = actual == exp_str;
+                    (Value::String(actual), ok)
+                }
+                ("text", "MTEXT") => {
+                    let actual = plain_mtext(&entity.mtext_raw());
+                    let ok = actual == exp_str;
+                    (Value::String(actual), ok)
+                }
+                ("dimension", "DIMENSION") => match linear_dimension(doc, entity, tol) {
+                    Ok((measured, display_ok)) => {
+                        item.insert(
+                            "manual_text_consistent".to_string(),
+                            Value::Bool(display_ok),
+                        );
+                        let ok = (measured - exp_num).abs() <= tol && display_ok;
+                        (json_f64(measured), ok)
+                    }
+                    Err(e) => {
+                        item.insert("status".to_string(), Value::String("pending".to_string()));
+                        item.insert("reason".to_string(), Value::String(e));
+                        findings.push(Value::Object(item));
+                        continue;
+                    }
+                },
+                ("closed", "LWPOLYLINE" | "POLYLINE") => {
+                    let actual = (entity.i32_group(70).unwrap_or(0) & 1) != 0;
+                    (Value::Bool(actual), actual == exp_bool)
+                }
+                _ => {
+                    item.insert("status".to_string(), Value::String("failed".to_string()));
+                    item.insert(
+                        "reason".to_string(),
+                        Value::String(format!("Incompatible entity type: {dtype}")),
+                    );
+                    findings.push(Value::Object(item));
+                    continue;
+                }
+            };
+
+            item.insert(
+                "status".to_string(),
+                Value::String(if ok { "passed" } else { "failed" }.to_string()),
+            );
+            item.insert("actual".to_string(), actual_val);
+            findings.push(Value::Object(item));
+        } else {
+            return Err(format!("Unsupported check kind: {kind}"));
+        }
+    }
+
+    Ok(())
+}
+
+type SnapshotMap = HashMap<String, (String, String, Vec<NormTag>)>;
+
+fn snapshot(doc: &DxfDoc) -> Result<SnapshotMap, String> {
+    let mut entities: SnapshotMap = HashMap::new();
+
+    for block in &doc.blocks {
+        let iter = block
+            .block_entity
+            .iter()
+            .chain(block.entities.iter())
+            .chain(block.endblk_entity.iter());
+        for ent in iter {
+            let raw_handle = ent
+                .handle_raw()
+                .ok_or_else(|| "Expected a hexadecimal DXF entity handle".to_string())?;
+            let key = validate_handle_str(raw_handle)?;
+            if entities.contains_key(&key) {
+                return Err("Duplicate DXF handle".to_string());
+            }
+            let tags = ent.normalized_tags();
+            if tags.is_empty() || ent.dxftype == "ACAD_PROXY_ENTITY" {
+                return Err(format!("Uncomparable record {key}: {}", ent.dxftype));
+            }
+            entities.insert(key, (block.name.clone(), ent.dxftype.clone(), tags));
+        }
+    }
+
+    Ok(entities)
+}
+
+fn is_zero_guid(guid: &str) -> bool {
+    guid.chars()
+        .all(|c| matches!(c, '{' | '}' | '0' | '-' | ' '))
+}
+
+fn run_diff(
+    before: &DxfDoc,
+    after: &DxfDoc,
+    policy: &Value,
+    findings: &mut Vec<Value>,
+) -> Result<(), String> {
+    let p_map = checked_fields(policy, &["allow"], &[])?;
+    let allowed = p_map["allow"]
+        .as_array()
+        .ok_or_else(|| "allow must be a list".to_string())?;
+
+    let mut permits: HashSet<(String, String)> = HashSet::new();
+    for entry in allowed {
+        let e_map = checked_fields(entry, &["handle", "operation"], &[])?;
+        let op = e_map["operation"]
+            .as_str()
+            .filter(|&o| matches!(o, "added" | "removed" | "modified"))
+            .ok_or_else(|| "Unknown operation".to_string())?;
+        let key = validate_handle(&e_map["handle"])?;
+        if !permits.insert((key, op.to_string())) {
+            return Err("Duplicate allowed change".to_string());
+        }
+    }
+
+    let old_guid = &before.fingerprint_guid;
+    let new_guid = &after.fingerprint_guid;
+    if old_guid.is_empty()
+        || new_guid.is_empty()
+        || !old_guid.eq_ignore_ascii_case(new_guid)
+        || is_zero_guid(old_guid)
+        || before.acadver != after.acadver
+    {
+        let mut f = Map::new();
+        f.insert("check".to_string(), Value::String("lineage".to_string()));
+        f.insert("status".to_string(), Value::String("pending".to_string()));
+        f.insert(
+            "reason".to_string(),
+            Value::String(
+                "Use same-version saved copies from the same source DXF with a matching nonzero fingerprint"
+                    .to_string(),
+            ),
+        );
+        findings.push(Value::Object(f));
+        return Ok(());
+    }
+
+    if before.insunits != after.insunits {
+        let mut f = Map::new();
+        f.insert("check".to_string(), Value::String("INSUNITS".to_string()));
+        f.insert("status".to_string(), Value::String("failed".to_string()));
+        f.insert(
+            "expected".to_string(),
+            Value::Number(before.insunits.into()),
+        );
+        f.insert("actual".to_string(), Value::Number(after.insunits.into()));
+        findings.push(Value::Object(f));
+    }
+
+    let a = snapshot(before)?;
+    let b = snapshot(after)?;
+
+    let mut all_keys: Vec<String> = a
+        .keys()
+        .chain(b.keys())
+        .cloned()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    all_keys.sort_by_key(|k| u128::from_str_radix(k, 16).unwrap_or(u128::MAX));
+
+    let mut any_scope = false;
+    for key in all_keys {
+        if let (Some(va), Some(vb)) = (a.get(&key), b.get(&key)) {
+            if va == vb {
+                continue;
+            }
+        }
+        let operation = if !a.contains_key(&key) {
+            "added"
+        } else if !b.contains_key(&key) {
+            "removed"
+        } else {
+            "modified"
+        };
+        let (container, dtype, _) = b.get(&key).or_else(|| a.get(&key)).unwrap();
+        let permitted = permits.contains(&(key.clone(), operation.to_string()));
+
+        let mut f = Map::new();
+        f.insert("check".to_string(), Value::String("scope".to_string()));
+        f.insert("handle".to_string(), Value::String(key));
+        f.insert(
+            "operation".to_string(),
+            Value::String(operation.to_string()),
+        );
+        f.insert("container".to_string(), Value::String(container.clone()));
+        f.insert("type".to_string(), Value::String(dtype.clone()));
+        f.insert(
+            "status".to_string(),
+            Value::String(if permitted { "passed" } else { "failed" }.to_string()),
+        );
+        findings.push(Value::Object(f));
+        any_scope = true;
+    }
+
+    if !any_scope {
+        let mut f = Map::new();
+        f.insert("check".to_string(), Value::String("scope".to_string()));
+        f.insert("status".to_string(), Value::String("passed".to_string()));
+        f.insert(
+            "reason".to_string(),
+            Value::String("No covered entity changes".to_string()),
+        );
+        findings.push(Value::Object(f));
+    }
+
+    Ok(())
+}
+
+pub fn run(args: &[String]) -> u8 {
+    if args.is_empty() {
+        eprintln!("usage: ac-tools dxf-qa {{check,diff}} ...");
+        return 2;
+    }
+    if args[0] == "-h" || args[0] == "--help" {
+        println!(
+            "usage: ac-tools dxf-qa {{check,diff}} ...\n\
+             \n\
+             Read-only, opt-in checks for editable DXF."
+        );
+        return 0;
+    }
+
+    let mode = args[0].as_str();
+    let mut findings: Vec<Value> = Vec::new();
+    let mut inputs: IndexMap<String, String> = IndexMap::new();
+
+    match mode {
+        "check" => {
+            let mut drawing: Option<String> = None;
+            let mut rules_path: Option<String> = None;
+            let mut i = 1;
+            let mut positional_only = false;
+            while i < args.len() {
+                let a = &args[i];
+                if !positional_only {
+                    if a == "--" {
+                        positional_only = true;
+                        i += 1;
+                        continue;
+                    }
+                    if a == "-h" || a == "--help" {
+                        println!("usage: ac-tools dxf-qa check drawing --rules RULES");
+                        return 0;
+                    }
+                    if a == "--rules" {
+                        if i + 1 >= args.len() {
+                            eprintln!(
+                                "dxf-qa check: error: argument --rules: expected one argument"
+                            );
+                            return 2;
+                        }
+                        rules_path = Some(args[i + 1].clone());
+                        i += 2;
+                        continue;
+                    }
+                    if let Some(val) = a.strip_prefix("--rules=") {
+                        rules_path = Some(val.to_string());
+                        i += 1;
+                        continue;
+                    }
+                    if a.starts_with('-') {
+                        eprintln!("dxf-qa check: error: unrecognized arguments: {a}");
+                        return 2;
+                    }
+                }
+                if drawing.is_none() {
+                    drawing = Some(a.clone());
+                } else {
+                    eprintln!("dxf-qa check: error: unrecognized arguments: {a}");
+                    return 2;
+                }
+                i += 1;
+            }
+            let (Some(drawing), Some(rules_path)) = (drawing, rules_path) else {
+                eprintln!("dxf-qa check: error: required arguments: drawing --rules RULES");
+                return 2;
+            };
+
+            let res: Result<(), String> = (|| {
+                let (doc, sha) = read_dxf(Path::new(&drawing))?;
+                inputs.insert("drawing_sha256".to_string(), sha);
+                let rule_bytes = fs::read(&rules_path).map_err(|e| e.to_string())?;
+                inputs.insert(
+                    "rules_sha256".to_string(),
+                    hex::encode(Sha256::digest(&rule_bytes)),
+                );
+                let contract: Value =
+                    serde_json::from_slice(&rule_bytes).map_err(|e| e.to_string())?;
+                run_rules(&doc, &contract, &mut findings)
+            })();
+
+            if let Err(reason) = res {
+                let mut f = Map::new();
+                f.insert(
+                    "check".to_string(),
+                    Value::String("input_or_coverage".to_string()),
+                );
+                f.insert("status".to_string(), Value::String("pending".to_string()));
+                f.insert("reason".to_string(), Value::String(reason));
+                findings.push(Value::Object(f));
+            }
+        }
+        "diff" => {
+            let mut before_path: Option<String> = None;
+            let mut after_path: Option<String> = None;
+            let mut policy_path: Option<String> = None;
+            let mut i = 1;
+            let mut positional_only = false;
+            while i < args.len() {
+                let a = &args[i];
+                if !positional_only {
+                    if a == "--" {
+                        positional_only = true;
+                        i += 1;
+                        continue;
+                    }
+                    if a == "-h" || a == "--help" {
+                        println!("usage: ac-tools dxf-qa diff before after --policy POLICY");
+                        return 0;
+                    }
+                    if a == "--policy" {
+                        if i + 1 >= args.len() {
+                            eprintln!(
+                                "dxf-qa diff: error: argument --policy: expected one argument"
+                            );
+                            return 2;
+                        }
+                        policy_path = Some(args[i + 1].clone());
+                        i += 2;
+                        continue;
+                    }
+                    if let Some(val) = a.strip_prefix("--policy=") {
+                        policy_path = Some(val.to_string());
+                        i += 1;
+                        continue;
+                    }
+                    if a.starts_with('-') {
+                        eprintln!("dxf-qa diff: error: unrecognized arguments: {a}");
+                        return 2;
+                    }
+                }
+                if before_path.is_none() {
+                    before_path = Some(a.clone());
+                } else if after_path.is_none() {
+                    after_path = Some(a.clone());
+                } else {
+                    eprintln!("dxf-qa diff: error: unrecognized arguments: {a}");
+                    return 2;
+                }
+                i += 1;
+            }
+            let (Some(before_path), Some(after_path), Some(policy_path)) =
+                (before_path, after_path, policy_path)
+            else {
+                eprintln!("dxf-qa diff: error: required arguments: before after --policy POLICY");
+                return 2;
+            };
+
+            let res: Result<(), String> = (|| {
+                let (before_doc, sha_b) = read_dxf(Path::new(&before_path))?;
+                inputs.insert("before_sha256".to_string(), sha_b);
+                let (after_doc, sha_a) = read_dxf(Path::new(&after_path))?;
+                inputs.insert("after_sha256".to_string(), sha_a);
+                let policy_bytes = fs::read(&policy_path).map_err(|e| e.to_string())?;
+                inputs.insert(
+                    "policy_sha256".to_string(),
+                    hex::encode(Sha256::digest(&policy_bytes)),
+                );
+                let policy: Value =
+                    serde_json::from_slice(&policy_bytes).map_err(|e| e.to_string())?;
+                run_diff(&before_doc, &after_doc, &policy, &mut findings)
+            })();
+
+            if let Err(reason) = res {
+                let mut f = Map::new();
+                f.insert(
+                    "check".to_string(),
+                    Value::String("input_or_coverage".to_string()),
+                );
+                f.insert("status".to_string(), Value::String("pending".to_string()));
+                f.insert("reason".to_string(), Value::String(reason));
+                findings.push(Value::Object(f));
+            }
+        }
+        other => {
+            eprintln!("dxf-qa: error: invalid choice: '{other}' (choose from 'check', 'diff')");
+            return 2;
+        }
+    }
+
+    let mut has_failed = false;
+    let mut has_pending = false;
+    for f in &findings {
+        match f.get("status").and_then(Value::as_str) {
+            Some("failed") => has_failed = true,
+            Some("pending") => has_pending = true,
+            _ => {}
+        }
+    }
+    let (status, code) = if has_failed {
+        ("failed", 1)
+    } else if has_pending {
+        ("pending", 2)
+    } else {
+        ("passed", 0)
+    };
+
+    let mut out = Map::new();
+    out.insert("schema_version".to_string(), Value::Number(1.into()));
+    out.insert("mode".to_string(), Value::String(mode.to_string()));
+    out.insert("status".to_string(), Value::String(status.to_string()));
+    out.insert("inputs".to_string(), serde_json::to_value(&inputs).unwrap());
+    out.insert("findings".to_string(), Value::Array(findings));
+
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&Value::Object(out)).unwrap()
+    );
+    code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    fn sample_dxf(end_x: f64, dim_text: &str, guid: &str, units: i32, extra_xdata: &str) -> String {
+        format!(
+            "  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1027\n  9\n$INSUNITS\n 70\n{units}\n  9\n$FINGERPRINTGUID\n  2\n{guid}\n  0\nENDSEC\n\
+  0\nSECTION\n  2\nTABLES\n\
+  0\nTABLE\n  2\nBLOCK_RECORD\n\
+  0\nBLOCK_RECORD\n  5\n1F\n  2\n*Model_Space\n\
+  0\nBLOCK_RECORD\n  5\n20\n  2\n窗块\n\
+  0\nENDTAB\n\
+  0\nTABLE\n  2\nDIMSTYLE\n\
+  0\nDIMSTYLE\n  2\nSTANDARD\n144\n1.0\n170\n0\n277\n2\n\
+  0\nENDTAB\n\
+  0\nENDSEC\n\
+  0\nSECTION\n  2\nBLOCKS\n\
+  0\nBLOCK\n  5\n21\n  2\n*Model_Space\n  0\nENDBLK\n  5\n22\n\
+  0\nBLOCK\n  5\n23\n  2\n窗块\n\
+  0\nLINE\n  5\nA0\n  8\n0\n 10\n0.0\n 20\n0.0\n 30\n0.0\n 11\n20.0\n 21\n0.0\n 31\n0.0\n\
+  0\nENDBLK\n  5\n24\n\
+  0\nENDSEC\n\
+  0\nSECTION\n  2\nENTITIES\n\
+  0\nLINE\n  5\n30\n330\n1F\n  8\n墙线\n 10\n0.0\n 20\n0.0\n 30\n0.0\n 11\n{end_x}\n 21\n0.0\n 31\n0.0\n\
+  0\nLWPOLYLINE\n  5\n31\n330\n1F\n  8\n0\n 70\n1\n\
+  0\nCIRCLE\n  5\n32\n330\n1F\n  8\n0\n 10\n5.0\n 20\n5.0\n 40\n10.0\n\
+  0\nTEXT\n  5\n33\n330\n1F\n  8\n0\n  1\n%%p0.000\n\
+  0\nMTEXT\n  5\n34\n330\n1F\n  8\n0\n  1\n{{\\fSimSun;入口}}\\P\\H2.5;\\C1;一层\\~平面\n\
+  0\nDIMENSION\n  5\n35\n330\n1F\n  8\n0\n  3\nSTANDARD\n 70\n32\n  1\n{dim_text}\n 13\n0.0\n 23\n0.0\n 33\n0.0\n 14\n3000.0\n 24\n0.0\n 34\n0.0\n 50\n0.0\n{extra_xdata}\
+  0\nENDSEC\n  0\nEOF\n"
+        )
+    }
+
+    #[test]
+    fn plain_text_and_mtext_decoding() {
+        assert_eq!(plain_text("%%p0.000 %%d %%c"), "±0.000 ° Ø");
+        assert_eq!(
+            plain_mtext(r"{\fArial;入口}\P\H2.5;\C1;一层\~平面"),
+            "入口\n一层 平面"
+        );
+        assert_eq!(plain_mtext(r"A\S1/2;B"), "A1/2B");
+    }
+
+    #[test]
+    fn check_all_rule_kinds_and_xdata_override() {
+        let dir = TempDir::new().unwrap();
+        let p = dir.path().join("plan.dxf");
+        fs::write(
+            &p,
+            sample_dxf(
+                3000.0,
+                "3000",
+                "{11111111-1111-1111-1111-111111111111}",
+                4,
+                "",
+            ),
+        )
+        .unwrap();
+        let (doc, _) = read_dxf(&p).unwrap();
+
+        let contract = json!({
+            "units": 4,
+            "checks": [
+                {"kind": "count", "type": "LINE", "layer": "墙线", "expected": 1},
+                {"kind": "length", "handle": "30", "expected": 3000, "tolerance": 0.1},
+                {"kind": "endpoints", "handle": "30", "expected": [[0, 0], [3000, 0, 0]], "tolerance": 0.1},
+                {"kind": "closed", "handle": "31", "expected": true},
+                {"kind": "radius", "handle": "32", "expected": 10, "tolerance": 0.01},
+                {"kind": "text", "handle": "33", "expected": "±0.000"},
+                {"kind": "text", "handle": "34", "expected": "入口\n一层 平面"},
+                {"kind": "dimension", "handle": "35", "expected": 3000, "tolerance": 0.1}
+            ]
+        });
+        let mut findings = Vec::new();
+        run_rules(&doc, &contract, &mut findings).unwrap();
+        assert!(
+            findings.iter().all(|f| f["status"] == "passed"),
+            "{findings:?}"
+        );
+
+        // XDATA dimlfac override = 2.0 makes shown "6000" consistent for 3000 measured
+        let xdata = "1001\nACAD\n1000\nDSTYLE\n1002\n{\n1070\n144\n1040\n2.0\n1002\n}\n";
+        fs::write(
+            &p,
+            sample_dxf(
+                3000.0,
+                "6000",
+                "{11111111-1111-1111-1111-111111111111}",
+                4,
+                xdata,
+            ),
+        )
+        .unwrap();
+        let (doc2, _) = read_dxf(&p).unwrap();
+        let mut findings2 = Vec::new();
+        run_rules(
+            &doc2,
+            &json!({"units": 4, "checks": [{"kind": "dimension", "handle": "35", "expected": 3000, "tolerance": 0.1}]}),
+            &mut findings2,
+        )
+        .unwrap();
+        assert_eq!(findings2[0]["status"], "passed");
+        assert_eq!(findings2[0]["manual_text_consistent"], true);
+    }
+
+    #[test]
+    fn diff_detects_allowed_and_unexpected_changes_and_rejects_binary() {
+        let dir = TempDir::new().unwrap();
+        let b = dir.path().join("before.dxf");
+        let a = dir.path().join("after.dxf");
+        let guid = "{11111111-1111-1111-1111-111111111111}";
+        fs::write(&b, sample_dxf(3000.0, "3000", guid, 4, "")).unwrap();
+        fs::write(&a, sample_dxf(3050.0, "3000", guid, 4, "")).unwrap();
+
+        let (db, _) = read_dxf(&b).unwrap();
+        let (da, _) = read_dxf(&a).unwrap();
+
+        let mut f = Vec::new();
+        run_diff(
+            &db,
+            &da,
+            &json!({"allow": [{"handle": "30", "operation": "modified"}]}),
+            &mut f,
+        )
+        .unwrap();
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0]["status"], "passed");
+        assert_eq!(f[0]["handle"], "30");
+
+        let bin = dir.path().join("bin.dxf");
+        fs::write(&bin, b"AutoCAD Binary DXF\r\n\x1a\x00").unwrap();
+        assert!(read_dxf(&bin).is_err());
+    }
+}

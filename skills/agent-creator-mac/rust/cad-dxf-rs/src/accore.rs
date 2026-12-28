@@ -1,0 +1,1002 @@
+//! Pure native Rust Headless `AcCoreConsole` engine (macOS).
+//!
+//! Matches `accore.py` & `server.py` 100%:
+//! - Isolated pure-ASCII scratch dir (`cwd=wdir`, zero `.log` pollution)
+//! - Sibling symlink staging (up to 256 siblings for XREFs/CTBs/fonts)
+//! - POSIX session process-group timeout cleanup (`setsid` + `killpg`)
+//! - macOS `PRELUDE_MAC` (NEVER `vl-load-com`!), UTF-8 BOM on `job.lsp`, `CADMCP|` sentinel
+//! - `READBACK_LISP` verification (`verify=true`) and atomic file replacement
+
+use std::collections::HashSet;
+use std::env;
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
+
+use regex::Regex;
+use serde_json::{json, Map, Value};
+use tempfile::Builder;
+
+use crate::dxf::model::{blank_dxf_bytes, DXF_VERSIONS};
+use crate::live;
+use crate::worker;
+
+pub const ACCORE_ENV: &str = "CAD_ACCORECONSOLE";
+pub const ACCORE_ENV_ALT: &str = "ACCORECONSOLE_BIN";
+pub const WORKDIR_ENV: &str = "CAD_WORKDIR";
+pub const SENTINEL: &str = "CADMCP|";
+pub const DXF_PRECISION: &str = "16";
+pub const DWG_VERSIONS: &[&str] = &["R14", "2000", "2004", "2007", "2010", "2013", "2018"];
+
+const PRELUDE_MAC: &str = r#"(setvar "FILEDIA" 0)
+(setvar "CMDDIA" 0)
+(setq cad-dir "{gdir}/")
+(setq cad-in  "{gdir}/{inname}")
+(setq cad-out "{gdir}/{outname}")
+(setq cad-save {save})
+(defun cad-emit (s)
+  (setq s (if (= (type s) 'STR) s (vl-princ-to-string s)))
+  (setq s (vl-string-translate (strcat (chr 10) (chr 13)) "  " s))
+  (princ (strcat (chr 10) "CADMCP|" s (chr 10))))
+"#;
+
+const EPILOGUE: &str = r#"
+(if cad-save
+  (if (= (strcase "{ver}") "DXF")
+    (command "_.SAVEAS" "DXF" "{prec}" cad-out)
+    (command "_.SAVEAS" "{ver}" cad-out)))
+(princ (strcat (chr 10) "CADMCP|__DONE__" (chr 10)))
+"#;
+
+const READBACK_LISP: &str = r#"
+(princ (strcat "\n__CAD_INSUNITS=" (itoa (getvar "INSUNITS")) "\n"))
+(princ (strcat "\n__CAD_TOTAL=" (itoa (if (setq _ss (ssget "_X")) (sslength _ss) 0)) "\n"))
+(princ (strcat "\n__CAD_MODEL=" (itoa (if (setq _ss (ssget "_X" '((410 . "Model")))) (sslength _ss) 0)) "\n"))
+(setq _lcnt 0)
+(foreach _p (dictsearch (namedobjdict) "ACAD_LAYOUT")
+  (if (= (car _p) 3)
+    (progn
+      (setq _lcnt (1+ _lcnt))
+      (princ (strcat "\n__CAD_LAYOUT=" (cdr _p) "\n")))))
+(princ (strcat "\n__CAD_LAYOUT_COUNT=" (itoa _lcnt) "\n"))
+"#;
+
+pub fn default_encoding() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "utf-16-le"
+    } else {
+        "utf-8"
+    }
+}
+
+pub fn lisp_escape(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+pub fn expand_path(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Ok(home) = env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(raw)
+}
+
+fn is_executable_file(p: &Path) -> bool {
+    if let Ok(meta) = fs::metadata(p) {
+        meta.is_file() && (meta.permissions().mode() & 0o111) != 0
+    } else {
+        false
+    }
+}
+
+/// Locate AcCoreConsole on macOS (`CAD_ACCORECONSOLE` / `ACCORECONSOLE_BIN` -> `/Applications/Autodesk/AutoCAD *`).
+pub fn find_accoreconsole() -> Result<String, String> {
+    for env_name in [ACCORE_ENV, ACCORE_ENV_ALT] {
+        if let Ok(override_val) = env::var(env_name) {
+            if !override_val.is_empty() {
+                let p = PathBuf::from(&override_val);
+                if !is_executable_file(&p) {
+                    return Err(format!(
+                        "{env_name}={override_val} is not an executable file"
+                    ));
+                }
+                return Ok(p.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    let mut candidates: Vec<String> = Vec::new();
+    if let Ok(autodesk_dir) = fs::read_dir("/Applications/Autodesk") {
+        for ver_entry in autodesk_dir.flatten() {
+            let vname = ver_entry.file_name().to_string_lossy().into_owned();
+            if !vname.starts_with("AutoCAD ") {
+                continue;
+            }
+            if let Ok(inner) = fs::read_dir(ver_entry.path()) {
+                for app_entry in inner.flatten() {
+                    let aname = app_entry.file_name().to_string_lossy().into_owned();
+                    if aname.starts_with("AutoCAD ") && aname.ends_with(".app") {
+                        let bin = app_entry.path().join(
+                            "Contents/Helpers/AcCoreConsole.app/Contents/MacOS/AcCoreConsole",
+                        );
+                        if is_executable_file(&bin) {
+                            candidates.push(bin.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    candidates.sort();
+    candidates.reverse();
+    candidates.into_iter().next().ok_or_else(|| {
+        format!(
+            "AcCoreConsole not found under /Applications/Autodesk/AutoCAD *. \
+             Install AutoCAD for Mac, or set {ACCORE_ENV} to the binary path."
+        )
+    })
+}
+
+fn workroot() -> PathBuf {
+    let base = env::var(WORKDIR_ENV)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(env::temp_dir);
+    base.join("cadmcp")
+}
+
+pub fn mkwork() -> Result<(String, PathBuf), String> {
+    let job = format!("{:012x}", fastrand::u64(..) & 0xffff_ffff_ffff);
+    let wdir = workroot().join(&job);
+    fs::create_dir_all(&wdir)
+        .map_err(|e| format!("Failed to create workdir {}: {e}", wdir.display()))?;
+    Ok((job, wdir))
+}
+
+pub fn cleanup(wdir: &Path) {
+    let Ok(p) = fs::canonicalize(wdir) else {
+        return;
+    };
+    let Ok(root) = fs::canonicalize(workroot()) else {
+        return;
+    };
+    if p != root && !p.starts_with(&root) {
+        return;
+    }
+    let _ = fs::remove_dir_all(&p);
+}
+
+/// Atomically write bytes to `dest_path` using a temp staging directory on the same volume.
+/// Returns the resolved destination path string.
+pub fn atomic_write_bytes_raw(dest_path: &Path, data: &[u8]) -> Result<String, String> {
+    let expanded = expand_path(&dest_path.to_string_lossy());
+    let abs = if expanded.is_absolute() {
+        expanded
+    } else {
+        env::current_dir()
+            .map_err(|e| format!("Cannot resolve cwd: {e}"))?
+            .join(expanded)
+    };
+    let parent = abs
+        .parent()
+        .ok_or_else(|| format!("Invalid destination path: {}", abs.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed to create parent dir {}: {e}", parent.display()))?;
+    let canon_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    let fname = abs
+        .file_name()
+        .ok_or_else(|| format!("Destination path has no filename: {}", abs.display()))?;
+    let final_dst = canon_parent.join(fname);
+    if fs::metadata(&final_dst).is_ok_and(|m| m.is_dir())
+        || fs::symlink_metadata(&final_dst).is_ok_and(|m| m.is_dir())
+    {
+        return Err(format!(
+            "Destination path is an existing directory: {}",
+            final_dst.display()
+        ));
+    }
+
+    let staging = Builder::new()
+        .prefix(".cadmcp-")
+        .tempdir_in(&canon_parent)
+        .map_err(|e| format!("Failed to create atomic staging dir: {e}"))?;
+    let tmp = staging.path().join(fname);
+    fs::write(&tmp, data).map_err(|e| format!("Failed to write temp file: {e}"))?;
+    fs::rename(&tmp, &final_dst).map_err(|e| format!("Atomic rename failed: {e}"))?;
+    Ok(final_dst.to_string_lossy().into_owned())
+}
+
+pub fn atomic_write_bytes(dest_path: &Path, data: &[u8]) -> Result<Value, String> {
+    let dst = atomic_write_bytes_raw(dest_path, data)?;
+    Ok(json!({ "path": dst, "bytes": data.len() }))
+}
+
+/// Symlink up to 256 sibling entries from `src_file`'s parent directory into `wdir`.
+pub fn stage_siblings(
+    src_file: &Path,
+    wdir: &Path,
+    reserved_names: &HashSet<String>,
+) -> Vec<String> {
+    let mut staged = Vec::new();
+    let Ok(src_resolved) = fs::canonicalize(src_file) else {
+        return staged;
+    };
+    let Some(parent) = src_resolved.parent() else {
+        return staged;
+    };
+    let Ok(rd) = fs::read_dir(parent) else {
+        return staged;
+    };
+
+    for entry in rd.flatten().take(256) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || reserved_names.contains(&name.to_ascii_lowercase()) {
+            continue;
+        }
+        if let Ok(entry_canon) = fs::canonicalize(entry.path()) {
+            if entry_canon == src_resolved {
+                continue;
+            }
+        }
+        let dst = wdir.join(&name);
+        if fs::symlink_metadata(&dst).is_ok() {
+            continue;
+        }
+        if symlink(entry.path(), &dst).is_ok() {
+            staged.push(name);
+        }
+    }
+    staged
+}
+
+/// Run a child command with POSIX process-group isolation and clean timeout termination (`killpg`).
+/// Returns `(exit_code, stdout_text, stderr_text)`.
+pub fn run_command(
+    program: &str,
+    args: &[String],
+    timeout_secs: u64,
+    cwd: Option<&Path>,
+    merge_stderr: bool,
+    stdin_bytes: Option<&[u8]>,
+) -> Result<(i32, String, String), String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    if stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("cannot run {program}: {e}"))?;
+    let pid = child.id() as i32;
+
+    if let Some(bytes) = stdin_bytes {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(bytes);
+            let _ = stdin.flush();
+        }
+    }
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    let out_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let wait_timeout = Duration::from_secs(timeout_secs.max(1));
+
+    let start = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if start.elapsed() >= wait_timeout {
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => {
+                return Err(format!("wait failed for {program}: {e}"));
+            }
+        }
+    };
+
+    let Some(exit_status) = status else {
+        // Timeout: reap the entire child process group via killpg
+        unsafe {
+            libc::killpg(pid, libc::SIGTERM);
+        }
+        let grace_start = std::time::Instant::now();
+        while grace_start.elapsed() < Duration::from_secs(2) {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        unsafe {
+            libc::killpg(pid, libc::SIGKILL);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = out_handle.join();
+        let _ = err_handle.join();
+        return Err(format!("{program} did not finish within {timeout_secs}s"));
+    };
+
+    let raw_out = out_handle.join().unwrap_or_default();
+    let raw_err = err_handle.join().unwrap_or_default();
+
+    let rc = exit_status.code().unwrap_or(-1);
+    let out_str = String::from_utf8_lossy(&raw_out).into_owned();
+    let err_str = String::from_utf8_lossy(&raw_err).into_owned();
+
+    if merge_stderr {
+        let merged = if err_str.is_empty() {
+            out_str
+        } else if out_str.is_empty() {
+            err_str
+        } else {
+            format!("{out_str}\n{err_str}")
+        };
+        Ok((rc, merged, String::new()))
+    } else {
+        Ok((rc, out_str, err_str))
+    }
+}
+
+fn validate_output_extension(output_path: &str, dwg_version: &str) -> Result<(), String> {
+    if output_path.is_empty() {
+        return Ok(());
+    }
+    let ver = dwg_version.trim().to_ascii_uppercase();
+    let suffix = Path::new(output_path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| format!(".{}", s.to_ascii_lowercase()))
+        .unwrap_or_default();
+
+    if ver == "DXF" {
+        if suffix != ".dxf" {
+            return Err(format!(
+                "dwg_version='DXF' requires a .dxf output path, got '{output_path}'"
+            ));
+        }
+    } else {
+        if !DWG_VERSIONS.contains(&ver.as_str()) {
+            let mut sorted: Vec<&str> = DWG_VERSIONS.to_vec();
+            sorted.sort();
+            return Err(format!(
+                "Unsupported dwg_version '{dwg_version}'; use 'DXF' or one of {sorted:?}"
+            ));
+        }
+        if suffix != ".dwg" {
+            return Err(format!(
+                "dwg_version='{ver}' writes binary DWG and requires a .dwg output path, got '{output_path}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn tail_chars(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_string()
+    } else {
+        s.chars().skip(count - max_chars).collect()
+    }
+}
+
+fn parse_readback(output: &str) -> Result<Value, String> {
+    let mut insunits = 0i64;
+    let mut total_entities = 0i64;
+    let mut model_entities = 0i64;
+
+    for (marker, slot) in [
+        ("INSUNITS", &mut insunits),
+        ("TOTAL", &mut total_entities),
+        ("MODEL", &mut model_entities),
+    ] {
+        let re = Regex::new(&format!(r"(?m)^__CAD_{marker}=([0-9]+)$")).unwrap();
+        let cap = re
+            .captures(output)
+            .ok_or_else(|| format!("Missing {marker} in AutoCAD readback"))?;
+        *slot = cap[1]
+            .parse::<i64>()
+            .map_err(|_| format!("Invalid {marker} value in AutoCAD readback"))?;
+    }
+    let layout_count = {
+        let re = Regex::new(r"(?m)^__CAD_LAYOUT_COUNT=([0-9]+)$").unwrap();
+        let cap = re
+            .captures(output)
+            .ok_or_else(|| "Missing LAYOUT_COUNT in AutoCAD readback".to_string())?;
+        cap[1]
+            .parse::<usize>()
+            .map_err(|_| "Invalid LAYOUT_COUNT in AutoCAD readback".to_string())?
+    };
+
+    let layout_re = Regex::new(r"(?m)^__CAD_LAYOUT=([^\r\n]+)$").unwrap();
+    let layouts: Vec<String> = layout_re
+        .captures_iter(output)
+        .map(|c| c[1].to_string())
+        .collect();
+
+    if layouts.len() != layout_count || !layouts.iter().any(|l| l.eq_ignore_ascii_case("model")) {
+        return Err(format!("Incomplete AutoCAD layout readback: {layouts:?}"));
+    }
+
+    Ok(json!({
+        "insunits": insunits,
+        "total_entities": total_entities,
+        "model_entities": model_entities,
+        "layouts": layouts,
+    }))
+}
+
+fn readback_drawing(
+    accore_bin: &str,
+    drawing_path: &Path,
+    wdir: &Path,
+    timeout: u64,
+) -> Result<Value, String> {
+    let scr = wdir.join("verify_readback.scr");
+    fs::write(&scr, format!("{READBACK_LISP}\n_.QUIT\n"))
+        .map_err(|e| format!("Failed to write readback script: {e}"))?;
+    let args = vec![
+        "/i".to_string(),
+        drawing_path.to_string_lossy().into_owned(),
+        "/s".to_string(),
+        scr.to_string_lossy().into_owned(),
+        "/readonly".to_string(),
+    ];
+    let (rc, out, _) = run_command(accore_bin, &args, timeout, Some(wdir), true, None)?;
+    if rc != 0 {
+        return Err(format!(
+            "Readback AcCoreConsole exited {rc}: {}",
+            tail_chars(&out, 600)
+        ));
+    }
+    parse_readback(&out)
+}
+
+/// `autocad_status` MCP tool implementation.
+pub fn autocad_status() -> Value {
+    let platform = if cfg!(target_os = "macos") {
+        "darwin"
+    } else if cfg!(target_os = "windows") {
+        "win32"
+    } else {
+        "linux"
+    };
+
+    let mut headless = Map::new();
+    headless.insert(
+        "runs_on".into(),
+        json!("this machine, as an isolated child process"),
+    );
+
+    let accore_top = match find_accoreconsole() {
+        Ok(bin_path) => {
+            headless.insert("available".into(), json!(true));
+            headless.insert("accoreconsole".into(), json!(bin_path));
+            headless.insert("encoding".into(), json!(default_encoding()));
+            json!(bin_path)
+        }
+        Err(e) => {
+            headless.insert("available".into(), json!(false));
+            headless.insert("error".into(), json!(e));
+            Value::Null
+        }
+    };
+
+    let live_desktop = live::status(false);
+
+    json!({
+        "platform": platform,
+        "engine": format!("cad-dxf-rs/{}+{}", env!("CARGO_PKG_VERSION"), env!("CAD_DXF_GIT_SHA")),
+        "accoreconsole": accore_top,
+        "headless": Value::Object(headless),
+        "live_desktop": live_desktop,
+    })
+}
+
+/// `autocad_accoreconsole_switches` MCP tool implementation.
+pub fn autocad_accoreconsole_switches() -> Value {
+    let accore_bin = match find_accoreconsole() {
+        Ok(b) => b,
+        Err(e) => return json!({ "ok": false, "error": e }),
+    };
+    let (_, wdir) = match mkwork() {
+        Ok(w) => w,
+        Err(e) => return json!({ "ok": false, "error": e }),
+    };
+    let res = match run_command(
+        &accore_bin,
+        &["/?".to_string()],
+        30,
+        Some(&wdir),
+        true,
+        Some(b"_.QUIT\n"),
+    ) {
+        Ok((rc, out, err)) => {
+            let combined = format!("{out}{err}");
+            json!({
+                "ok": true,
+                "exit_code": rc,
+                "help": tail_chars(&combined, 6000),
+            })
+        }
+        Err(e) => json!({ "ok": false, "error": e }),
+    };
+    cleanup(&wdir);
+    res
+}
+
+#[derive(Debug, Clone)]
+pub struct RunLispOptions {
+    pub input_dwg: String,
+    pub output_dwg: String,
+    pub dwg_version: String,
+    pub timeout: u64,
+    pub keep_workdir: bool,
+    pub readonly: bool,
+    pub verify: bool,
+    pub stage_siblings: bool,
+}
+
+impl Default for RunLispOptions {
+    fn default() -> Self {
+        Self {
+            input_dwg: String::new(),
+            output_dwg: String::new(),
+            dwg_version: "2018".to_string(),
+            timeout: 180,
+            keep_workdir: false,
+            readonly: false,
+            verify: false,
+            stage_siblings: true,
+        }
+    }
+}
+
+/// `autocad_run_lisp` MCP tool implementation.
+pub fn autocad_run_lisp(code: &str, opts: &RunLispOptions) -> Value {
+    if let Err(e) = validate_output_extension(&opts.output_dwg, &opts.dwg_version) {
+        return json!({ "ok": false, "error": e });
+    }
+    if opts.readonly && !opts.output_dwg.is_empty() {
+        return json!({ "ok": false, "error": "Cannot combine readonly=True with output_dwg" });
+    }
+    let accore_bin = match find_accoreconsole() {
+        Ok(b) => b,
+        Err(e) => return json!({ "ok": false, "error": e }),
+    };
+    let (_, wdir) = match mkwork() {
+        Ok(w) => w,
+        Err(e) => return json!({ "ok": false, "error": e }),
+    };
+
+    let result = run_lisp_in_workdir(&accore_bin, code, opts, &wdir);
+    if !opts.keep_workdir {
+        cleanup(&wdir);
+    }
+    result
+}
+
+fn run_lisp_in_workdir(accore_bin: &str, code: &str, opts: &RunLispOptions, wdir: &Path) -> Value {
+    let wdir_posix = wdir.to_string_lossy().replace('\\', "/");
+    let gdir = lisp_escape(&wdir_posix);
+    let ver_upper = opts.dwg_version.trim().to_ascii_uppercase();
+
+    let in_ext = if opts.input_dwg.is_empty() {
+        ".dxf".to_string()
+    } else {
+        Path::new(&opts.input_dwg)
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| format!(".{}", s.to_ascii_lowercase()))
+            .unwrap_or_else(|| ".dxf".to_string())
+    };
+    let in_name = format!("in{in_ext}");
+    let out_name = if ver_upper == "DXF" {
+        "out.dxf"
+    } else {
+        "out.dwg"
+    };
+    let in_local = wdir.join(&in_name);
+
+    let mut staged_siblings: Vec<String> = Vec::new();
+    if !opts.input_dwg.is_empty() {
+        let src_expanded = expand_path(&opts.input_dwg);
+        let Ok(src_path) = fs::canonicalize(&src_expanded) else {
+            return json!({
+                "ok": false,
+                "error": format!("Input drawing not found: {}", src_expanded.display())
+            });
+        };
+        if !src_path.is_file() {
+            return json!({
+                "ok": false,
+                "error": format!("Input drawing not found: {}", src_path.display())
+            });
+        }
+        match fs::read(&src_path) {
+            Ok(bytes) => {
+                if let Err(e) = fs::write(&in_local, &bytes) {
+                    return json!({ "ok": false, "error": format!("Failed to stage input: {e}") });
+                }
+            }
+            Err(e) => {
+                return json!({ "ok": false, "error": format!("Cannot read input drawing: {e}") });
+            }
+        }
+        if opts.stage_siblings {
+            let mut reserved = HashSet::new();
+            reserved.insert(in_name.to_ascii_lowercase());
+            reserved.insert(out_name.to_ascii_lowercase());
+            reserved.insert("job.lsp".to_string());
+            reserved.insert("job.scr".to_string());
+            reserved.insert("verify_readback.scr".to_string());
+            staged_siblings = stage_siblings(&src_path, wdir, &reserved);
+        }
+    } else if let Err(e) = fs::write(&in_local, blank_dxf_bytes()) {
+        return json!({ "ok": false, "error": format!("Failed to write blank input DXF: {e}") });
+    }
+
+    let save_flag = if opts.output_dwg.is_empty() {
+        "nil"
+    } else {
+        "T"
+    };
+    let prelude = PRELUDE_MAC
+        .replace("{gdir}", &gdir)
+        .replace("{inname}", &in_name)
+        .replace("{outname}", out_name)
+        .replace("{save}", save_flag);
+    let epilogue = EPILOGUE
+        .replace("{ver}", &ver_upper)
+        .replace("{prec}", DXF_PRECISION);
+
+    let mut lisp_body = String::new();
+    lisp_body.push_str(&prelude);
+    lisp_body.push_str(code);
+    lisp_body.push('\n');
+    if !opts.output_dwg.is_empty() && opts.verify {
+        lisp_body.push_str(READBACK_LISP);
+    }
+    lisp_body.push_str(&epilogue);
+
+    // UTF-8 BOM ensures AutoCAD's (load ...) reads CJK strings as UTF-8 on all locales
+    let mut lsp_bytes = Vec::with_capacity(3 + lisp_body.len());
+    lsp_bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    lsp_bytes.extend_from_slice(lisp_body.as_bytes());
+    if let Err(e) = fs::write(wdir.join("job.lsp"), &lsp_bytes) {
+        return json!({ "ok": false, "error": format!("Failed to write job.lsp: {e}") });
+    }
+
+    let scr_text = format!("(setvar \"SECURELOAD\" 0)\n(load \"{gdir}/job.lsp\")\n_.QUIT\n");
+    if let Err(e) = fs::write(wdir.join("job.scr"), scr_text.as_bytes()) {
+        return json!({ "ok": false, "error": format!("Failed to write job.scr: {e}") });
+    }
+
+    let mut argv = vec![
+        "/i".to_string(),
+        in_local.to_string_lossy().into_owned(),
+        "/s".to_string(),
+        wdir.join("job.scr").to_string_lossy().into_owned(),
+    ];
+    if opts.readonly {
+        argv.push("/readonly".to_string());
+    }
+
+    let (rc, out, err) = match run_command(accore_bin, &argv, opts.timeout, Some(wdir), true, None)
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return json!({
+                "ok": false,
+                "exit_code": Value::Null,
+                "emitted": [],
+                "stdout": "",
+                "stderr": "",
+                "work_dir": wdir.to_string_lossy(),
+                "error": format!(
+                    "{e} - almost always a script waiting for an unanswered command prompt. \
+                     Raise timeout or supply all command arguments."
+                ),
+            });
+        }
+    };
+
+    let sent_re = Regex::new(&format!(r"(?m)^{}(.*)$", regex::escape(SENTINEL))).unwrap();
+    let all_emitted: Vec<String> = sent_re
+        .captures_iter(&out)
+        .map(|c| c[1].trim().to_string())
+        .collect();
+
+    let has_done = all_emitted.iter().any(|e| e == "__DONE__");
+    let emitted: Vec<String> = all_emitted
+        .into_iter()
+        .filter(|e| e != "__DONE__")
+        .collect();
+    let mut ok = rc == 0 && has_done;
+
+    let mut res = Map::new();
+    res.insert("ok".into(), json!(ok));
+    res.insert("exit_code".into(), json!(rc));
+    res.insert("emitted".into(), json!(emitted));
+    res.insert("stdout".into(), json!(tail_chars(&out, 8000)));
+    res.insert("stderr".into(), json!(tail_chars(&err, 2000)));
+    res.insert("work_dir".into(), json!(wdir.to_string_lossy()));
+    if !staged_siblings.is_empty() {
+        res.insert("staged_siblings_count".into(), json!(staged_siblings.len()));
+    }
+
+    if !opts.output_dwg.is_empty() && ok {
+        let out_local = wdir.join(out_name);
+        let save_outcome: Result<Value, String> = (|| {
+            let meta = fs::metadata(&out_local)
+                .map_err(|_| format!("SAVEAS did not produce {out_name}"))?;
+            if !meta.is_file() || meta.len() == 0 {
+                return Err(format!("SAVEAS did not produce {out_name}"));
+            }
+            if opts.verify {
+                let src_rb = parse_readback(&out)?;
+                let dst_rb = readback_drawing(accore_bin, &out_local, wdir, opts.timeout.min(120))?;
+                let mut diffs: Vec<&str> = Vec::new();
+                for k in ["insunits", "total_entities", "model_entities"] {
+                    if src_rb.get(k) != dst_rb.get(k) {
+                        diffs.push(k);
+                    }
+                }
+                let src_lays: HashSet<String> = src_rb["layouts"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let dst_lays: HashSet<String> = dst_rb["layouts"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if src_lays != dst_lays {
+                    diffs.push("layouts");
+                }
+                res.insert(
+                    "verification".into(),
+                    json!({
+                        "source": src_rb,
+                        "output": dst_rb,
+                        "diffs": diffs,
+                    }),
+                );
+                if !diffs.is_empty() {
+                    return Err(format!(
+                        "Readback verification mismatch in {diffs:?}: source={src_rb}, output={dst_rb}"
+                    ));
+                }
+            }
+            let data = fs::read(&out_local)
+                .map_err(|e| format!("cannot read {}: {e}", out_local.display()))?;
+            if ver_upper != "DXF" {
+                let magic_slice = &data[..data.len().min(6)];
+                let magic_str = String::from_utf8_lossy(magic_slice).into_owned();
+                res.insert("version_magic".into(), json!(magic_str));
+                if !magic_slice.starts_with(b"AC10") {
+                    return Err(format!("Invalid DWG header magic: {magic_slice:?}"));
+                }
+            }
+            atomic_write_bytes(Path::new(&opts.output_dwg), &data)
+        })();
+
+        match save_outcome {
+            Ok(saved_info) => {
+                if let Some(p) = saved_info.get("path").and_then(|v| v.as_str()) {
+                    crate::dxf::summary::invalidate_cache(Path::new(p));
+                }
+                res.insert("saved".into(), saved_info);
+            }
+            Err(e) => {
+                ok = false;
+                res.insert("ok".into(), json!(ok));
+                res.insert("saved".into(), Value::Null);
+                res.insert("save_error".into(), json!(e));
+                res.insert("error".into(), json!(e));
+            }
+        }
+    }
+
+    Value::Object(res)
+}
+
+/// `autocad_convert` MCP tool implementation.
+pub fn autocad_convert(
+    input_path: &str,
+    output_path: &str,
+    version: &str,
+    verify: bool,
+    timeout: u64,
+) -> Value {
+    let src_exp = expand_path(input_path);
+    let Ok(src) = fs::canonicalize(&src_exp) else {
+        return json!({ "ok": false, "error": format!("Input file not found: {}", src_exp.display()) });
+    };
+    let src_meta = match fs::metadata(&src) {
+        Ok(m) if m.is_file() => m,
+        _ => {
+            return json!({ "ok": false, "error": format!("Input file not found: {}", src.display()) });
+        }
+    };
+
+    let dst_exp = expand_path(output_path);
+    let dst = if dst_exp.is_absolute() {
+        dst_exp
+    } else {
+        env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(dst_exp)
+    };
+    if fs::symlink_metadata(&dst).is_ok_and(|m| m.is_dir()) {
+        return json!({
+            "ok": false,
+            "error": format!("Output path is an existing directory: {}", dst.display())
+        });
+    }
+    if let Ok(dst_meta) = fs::metadata(&dst) {
+        if dst_meta.is_dir() {
+            return json!({
+                "ok": false,
+                "error": format!("Output path is an existing directory: {}", dst.display())
+            });
+        }
+        if src_meta.dev() == dst_meta.dev() && src_meta.ino() == dst_meta.ino() {
+            return json!({ "ok": false, "error": "Input and output paths must be different files" });
+        }
+    }
+    if let Ok(dst_canon) = fs::canonicalize(&dst) {
+        if dst_canon == src {
+            return json!({ "ok": false, "error": "Input and output paths must be different files" });
+        }
+    }
+
+    let dst_ext = dst
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| format!(".{}", s.to_ascii_lowercase()))
+        .unwrap_or_default();
+
+    if dst_ext == ".dwg" {
+        let mut ver = version.trim().to_ascii_uppercase();
+        if let Some(rest) = ver.strip_prefix('R') {
+            if DWG_VERSIONS.contains(&rest) {
+                ver = rest.to_string();
+            }
+        }
+        return autocad_run_lisp(
+            "(cad-emit \"converted\")",
+            &RunLispOptions {
+                input_dwg: src.to_string_lossy().into_owned(),
+                output_dwg: dst.to_string_lossy().into_owned(),
+                dwg_version: ver,
+                timeout,
+                keep_workdir: false,
+                readonly: false,
+                verify,
+                stage_siblings: true,
+            },
+        );
+    }
+
+    if dst_ext == ".dxf" {
+        let target_dxf_ver = version.trim().to_ascii_uppercase();
+        let need_retarget =
+            DXF_VERSIONS.contains(&target_dxf_ver.as_str()) && target_dxf_ver != "R2018";
+        if need_retarget {
+            let Ok(td) = Builder::new().prefix("cadmcp_conv_").tempdir() else {
+                return json!({ "ok": false, "error": "Failed to create conversion temp dir" });
+            };
+            let tmp_dxf = td.path().join("r2018.dxf");
+            let mut res = autocad_run_lisp(
+                "(cad-emit \"converted\")",
+                &RunLispOptions {
+                    input_dwg: src.to_string_lossy().into_owned(),
+                    output_dwg: tmp_dxf.to_string_lossy().into_owned(),
+                    dwg_version: "DXF".to_string(),
+                    timeout,
+                    keep_workdir: false,
+                    readonly: false,
+                    verify,
+                    stage_siblings: true,
+                },
+            );
+            if res.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                return res;
+            }
+            let rt_code = format!("doc.dxfversion = '{target_dxf_ver}'\nemit(doc.dxfversion)");
+            let rt = worker::drawing_run(
+                &rt_code,
+                &tmp_dxf.to_string_lossy(),
+                &dst.to_string_lossy(),
+                "R2010",
+                timeout.min(90),
+            );
+            if rt.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                let err = rt
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown error");
+                return json!({ "ok": false, "error": format!("DXF re-target failed: {err}") });
+            }
+            let bytes = fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
+            if let Some(obj) = res.as_object_mut() {
+                obj.insert(
+                    "saved".into(),
+                    json!({
+                        "path": dst.to_string_lossy(),
+                        "bytes": bytes,
+                        "dxfversion": target_dxf_ver,
+                    }),
+                );
+            }
+            return res;
+        }
+        return autocad_run_lisp(
+            "(cad-emit \"converted\")",
+            &RunLispOptions {
+                input_dwg: src.to_string_lossy().into_owned(),
+                output_dwg: dst.to_string_lossy().into_owned(),
+                dwg_version: "DXF".to_string(),
+                timeout,
+                keep_workdir: false,
+                readonly: false,
+                verify,
+                stage_siblings: true,
+            },
+        );
+    }
+
+    json!({
+        "ok": false,
+        "error": format!("Unsupported output extension '{dst_ext}'; use .dwg or .dxf")
+    })
+}

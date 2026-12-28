@@ -709,6 +709,7 @@ pub fn build_capture_views(params: &Value) -> String {
     wrap_ruby(
         params,
         r#"
+require 'securerandom'
 views = Array(__p['views'])
 raise ArgumentError, 'views must be a non-empty list' if views.empty?
 out_dir = __p['output_dir'].to_s
@@ -914,13 +915,15 @@ begin
     h = [(vh * k).round, 16].max
     safe = label.gsub(/[\\\/:*?"<>|\s]+/, '_')[0, 48]
     safe = "view_#{idx + 1}" if safe.empty?
-    fp = File.join(out_dir, format('%02d_%s.%s', idx + 1, safe, ext))
+    final_name = format('%02d_%s.%s', idx + 1, safe, ext)
+    fp = File.join(out_dir, format('cap_%02d_%s_%s.%s', idx + 1, safe, SecureRandom.hex(6), ext))
     opts = { :filename => fp, :width => w, :height => h, :antialias => true }
     opts[:compression] = quality if ext == 'jpg'
     opts[:transparent] = true if transparent
     ok = view.write_image(opts)
-    raise IOError, "SketchUp failed to write #{fp}" unless ok || (File.exist?(fp) && File.size(fp) > 0)
-    captures << { 'label' => label, 'path' => fp, 'width' => w, 'height' => h, 'size_bytes' => File.size(fp), 'format' => ext }
+    raise IOError, "SketchUp view.write_image failed (returned #{ok.inspect}) for #{fp}" unless ok == true
+    raise IOError, "SketchUp view.write_image did not produce a non-empty file at #{fp}" unless File.exist?(fp) && File.size(fp) > 0
+    captures << { 'label' => label, 'path' => fp, 'filename' => final_name, 'write_ok' => true, 'width' => w, 'height' => h, 'size_bytes' => File.size(fp), 'format' => ext }
   end
 ensure
   __m.pages.selected_page = snap_page if page_dirty && snap_page && snap_page.valid?
@@ -1206,10 +1209,12 @@ pub fn build_save_model_versioned(params: &Value) -> String {
 fp = __p['path'].to_s.strip
 ver_s = __p['version'].to_s.strip
 FileUtils.mkdir_p(File.dirname(fp)) unless fp.empty?
-ok = if ver_s.empty? || ver_s.downcase == 'current'
+ver_low = ver_s.downcase
+ok = if ver_s.empty? || %w[current latest 2021+ versionless zip].include?(ver_low)
   fp.empty? ? __m.save : __m.save(fp)
 else
-  const_name = "VERSION_#{ver_s.sub(/^VERSION_/i, '')}"
+  norm = ver_s.sub(/\A(?:version_|su|v)(?=\d)/i, '')
+  const_name = "VERSION_#{norm}"
   unless Sketchup::Model.const_defined?(const_name)
     avail = Sketchup::Model.constants.grep(/^VERSION_/).map { |c| c.to_s.sub(/^VERSION_/, '') }.sort
     raise ArgumentError, "Unsupported SKP version '#{ver_s}'. Available: #{avail.join(', ')}"

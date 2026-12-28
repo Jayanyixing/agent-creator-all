@@ -1,0 +1,27 @@
+[package]
+name = "ac-tools"
+version = "1.0.0"
+edition = "2021"
+description = "High-performance native Rust CLI toolkit for agent-creator-mac (psd-audit, delivery-version, dxf-to-dwg, dxf-qa)"
+publish = false
+
+[[bin]]
+name = "ac-tools"
+path = "src/main.rs"
+
+[dependencies]
+encoding_rs = "0.8"
+hex = "0.4"
+indexmap = { version = "2", features = ["serde"] }
+libc = "0.2"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = { version = "0.10", features = ["asm"] }
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

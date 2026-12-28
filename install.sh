@@ -61,20 +61,23 @@ excludes=(
   --exclude 'mcp/autocad/bridge/dist'
   --exclude 'mcp/sketchup/target'
   --exclude 'mcp/sketchup/dist'
+  --exclude 'rust/*/target'
+  --exclude 'rust/*/dist'
   --exclude "$pending"
   --exclude '__pycache__/'
   --exclude '.DS_Store'
 )
 lock=mcp/photoshop/package-lock.json
 autocad_req=mcp/autocad/requirements.txt
-sketchup_cargo=mcp/sketchup/Cargo.toml
 
-sketchup_build_fingerprint() {
-  local base="$1/mcp/sketchup"
+rust_crate_fingerprint() {
+  local base="$1/$2"
   [ -f "$base/Cargo.toml" ] || { echo ""; return; }
   (
     cd "$base"
-    find Cargo.toml Cargo.lock build_and_install.sh src -type f 2>/dev/null | LC_ALL=C sort | while IFS= read -r f; do
+    for p in Cargo.toml Cargo.lock build.rs build_and_install.sh src; do
+      [ -e "$p" ] && find "$p" -type f
+    done | LC_ALL=C sort | while IFS= read -r f; do
       printf '%s\n' "$f"
       cksum < "$f"
     done
@@ -137,14 +140,20 @@ for client in ${requested:-$all_clients}; do
 
   old_lock=""
   old_ac_req=""
-  old_su_fp=""
+  old_fp_sketchup=""
+  old_fp_ac_tools=""
+  old_fp_cad_dxf=""
+  old_fp_photoshop=""
   if [ -d "$previous" ]; then
     backup="$backup_root/$client/$(basename "$previous")"
     mkdir -p "$backup"
     rsync -a "${excludes[@]}" "$previous/" "$backup/"
     if [ -f "$previous/$lock" ]; then old_lock="$(cksum < "$previous/$lock")"; fi
     if [ -f "$previous/$autocad_req" ]; then old_ac_req="$(cksum < "$previous/$autocad_req")"; fi
-    old_su_fp="$(sketchup_build_fingerprint "$previous")"
+    old_fp_sketchup="$(rust_crate_fingerprint "$previous" "mcp/sketchup")"
+    old_fp_ac_tools="$(rust_crate_fingerprint "$previous" "rust/ac-tools")"
+    old_fp_cad_dxf="$(rust_crate_fingerprint "$previous" "rust/cad-dxf-rs")"
+    old_fp_photoshop="$(rust_crate_fingerprint "$previous" "rust/photoshop-mcp-rs")"
   fi
   if [ "$previous" = "$legacy" ]; then
     mkdir -p "$legacy/$pending"
@@ -180,9 +189,24 @@ for client in ${requested:-$all_clients}; do
     echo "  AutoCAD MCP 依赖清单有变化，请在 $dst/mcp/autocad 运行:"
     echo "  uv pip install --python .venv/bin/python -r requirements.txt"
   fi
-  if [ -f "$dst/$sketchup_cargo" ] && { [ ! -x "$HOME/.local/bin/sketchup-mcp-rs" ] || [ "$old_su_fp" != "$(sketchup_build_fingerprint "$dst")" ]; }; then
-    echo "  SketchUp Rust 双引擎源码/清单有变化或未编译，请运行:"
-    echo "  bash \"$dst/mcp/sketchup/build_and_install.sh\""
+  needs_rust_rebuild=0
+  for spec in \
+    "mcp/sketchup|sketchup-mcp-rs|$old_fp_sketchup|SketchUp Rust 双引擎 (sketchup-mcp-rs)" \
+    "rust/ac-tools|ac-tools|$old_fp_ac_tools|Rust CLI 验收工具集 (ac-tools)" \
+    "rust/cad-dxf-rs|cad-dxf-rs|$old_fp_cad_dxf|AutoCAD/DXF Rust MCP (cad-dxf-rs)" \
+    "rust/photoshop-mcp-rs|photoshop-mcp-rs|$old_fp_photoshop|Photoshop Rust MCP (photoshop-mcp-rs)"
+  do
+    IFS='|' read -r crate_rel bin_name old_fp label <<EOF
+$spec
+EOF
+    if [ -f "$dst/$crate_rel/Cargo.toml" ] && { [ ! -x "$HOME/.local/bin/$bin_name" ] || [ "$old_fp" != "$(rust_crate_fingerprint "$dst" "$crate_rel")" ]; }; then
+      echo "  ${label} 源码/清单有变化或未编译，请运行:"
+      echo "  bash \"$dst/$crate_rel/build_and_install.sh\""
+      needs_rust_rebuild=1
+    fi
+  done
+  if [ "$needs_rust_rebuild" = 1 ] && [ -f "$dst/rust/build_all.sh" ]; then
+    echo "  或一次性重编全部 4 个 Rust 引擎: bash \"$dst/rust/build_all.sh\""
   fi
   synced=$((synced + 1))
 done

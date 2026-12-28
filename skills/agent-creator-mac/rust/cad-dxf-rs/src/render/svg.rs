@@ -1,0 +1,217 @@
+//! Clean scaled vector SVG white-paper DXF renderer with `stroke_px` scaling (port of `render.py`).
+
+use std::fmt::Write as _;
+use std::path::Path;
+
+use regex::Regex;
+
+use crate::dxf::colors::{rgb_to_hex, PAPER_HEX};
+use crate::dxf::geom::Point2;
+use crate::render::scene::{Scene, TextHAlign, TextVAlign};
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Exact port of `render.py`'s `_display_stroke(svg, stroke_px, display_px)`.
+pub fn apply_display_stroke(svg: &str, stroke_px: f64, display_px: f64) -> String {
+    if stroke_px <= 0.0 || display_px <= 0.0 {
+        return svg.to_string();
+    }
+    let vb_re = Regex::new(r#"viewBox="0 0 ([\d.]+)"#).unwrap();
+    let sw_re = Regex::new(r"stroke-width:\s*([\d.]+)").unwrap();
+
+    let Some(vb_cap) = vb_re.captures(svg) else {
+        return svg.to_string();
+    };
+    let Ok(vb_w) = vb_cap[1].parse::<f64>() else {
+        return svg.to_string();
+    };
+
+    let mut min_w = f64::INFINITY;
+    for cap in sw_re.captures_iter(svg) {
+        if let Ok(w) = cap[1].parse::<f64>() {
+            if w > 0.0 && w < min_w {
+                min_w = w;
+            }
+        }
+    }
+    if !min_w.is_finite() || min_w <= 0.0 {
+        return svg.to_string();
+    }
+
+    let factor = (stroke_px * vb_w / display_px) / min_w;
+    sw_re
+        .replace_all(svg, |caps: &regex::Captures<'_>| {
+            let w = caps[1].parse::<f64>().unwrap_or(min_w);
+            format!("stroke-width: {:.1}", w * factor)
+        })
+        .into_owned()
+}
+
+/// Render a `Scene` into a clean standalone SVG document string.
+pub fn render_scene_svg_string(scene: &Scene, stroke_px: f64, display_px: f64) -> String {
+    let (vb_w, vb_h, min_x, max_y, pad) = if scene.bbox.has_data {
+        let sx = (scene.bbox.max_x - scene.bbox.min_x).max(1.0);
+        let sy = (scene.bbox.max_y - scene.bbox.min_y).max(1.0);
+        let pad = sx.max(sy) * 0.015 + 1.0;
+        (
+            sx + 2.0 * pad,
+            sy + 2.0 * pad,
+            scene.bbox.min_x,
+            scene.bbox.max_y,
+            pad,
+        )
+    } else {
+        (297.0, 210.0, 0.0, 210.0, 10.0)
+    };
+
+    let map_pt = |p: Point2| -> (f64, f64) { (pad + (p.x - min_x), pad + (max_y - p.y)) };
+
+    let mut svg = String::with_capacity(
+        1024 + scene.polylines.len() * 96 + scene.polygons.len() * 128 + scene.texts.len() * 128,
+    );
+    let _ = writeln!(svg, r#"<?xml version="1.0" encoding="UTF-8"?>"#);
+    let _ = writeln!(
+        svg,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {vb_w:.3} {vb_h:.3}" width="{vb_w:.3}" height="{vb_h:.3}">"#
+    );
+    let _ = writeln!(
+        svg,
+        r#"  <rect x="0" y="0" width="{vb_w:.3}" height="{vb_h:.3}" fill="{PAPER_HEX}" />"#
+    );
+
+    // 1. Filled polygons
+    for poly in &scene.polygons {
+        let mut d = String::new();
+        for lp in &poly.loops {
+            if lp.len() < 3 {
+                continue;
+            }
+            let (x0, y0) = map_pt(lp[0]);
+            let _ = write!(d, "M {x0:.3} {y0:.3} ");
+            for pt in &lp[1..] {
+                let (x, y) = map_pt(*pt);
+                let _ = write!(d, "L {x:.3} {y:.3} ");
+            }
+            d.push_str("Z ");
+        }
+        if !d.is_empty() {
+            let hex = rgb_to_hex(poly.color);
+            let opacity = (poly.alpha as f64) / 255.0;
+            let _ = writeln!(
+                svg,
+                r#"  <path d="{}" fill="{hex}" fill-opacity="{opacity:.2}" fill-rule="evenodd" stroke="none" />"#,
+                d.trim_end()
+            );
+        }
+    }
+
+    // 2. Polylines
+    for pl in &scene.polylines {
+        if pl.points.len() < 2 {
+            continue;
+        }
+        let mut d = String::new();
+        let (x0, y0) = map_pt(pl.points[0]);
+        let _ = write!(d, "M {x0:.3} {y0:.3}");
+        for pt in &pl.points[1..] {
+            let (x, y) = map_pt(*pt);
+            let _ = write!(d, " L {x:.3} {y:.3}");
+        }
+        if pl.closed {
+            d.push_str(" Z");
+        }
+        let hex = rgb_to_hex(pl.color);
+        let sw = (pl.lineweight_mm as f64).max(0.05);
+        let _ = writeln!(
+            svg,
+            r#"  <path d="{d}" fill="none" style="stroke: {hex}; stroke-width: {sw:.3}; stroke-linecap: round; stroke-linejoin: round;" />"#
+        );
+    }
+
+    // 3. Points
+    let pr = (vb_w.max(vb_h) * 0.002).max(0.5);
+    for pt in &scene.points {
+        let (x, y) = map_pt(pt.pos);
+        let hex = rgb_to_hex(pt.color);
+        let _ = writeln!(
+            svg,
+            r#"  <path d="M {:.3} {:.3} L {:.3} {:.3} M {:.3} {:.3} L {:.3} {:.3}" fill="none" style="stroke: {hex}; stroke-width: 0.180;" />"#,
+            x - pr,
+            y,
+            x + pr,
+            y,
+            x,
+            y - pr,
+            x,
+            y + pr
+        );
+    }
+
+    // 4. Texts
+    for txt in &scene.texts {
+        let (x, y) = map_pt(txt.pos);
+        let hex = rgb_to_hex(txt.color);
+        let anchor = match txt.halign {
+            TextHAlign::Left => "start",
+            TextHAlign::Center => "middle",
+            TextHAlign::Right => "end",
+        };
+        let baseline = match txt.valign {
+            TextVAlign::Top => "hanging",
+            TextVAlign::Middle => "central",
+            TextVAlign::Bottom | TextVAlign::Baseline => "alphabetic",
+        };
+        let rot_deg = -txt.rotation_rad.to_degrees();
+        let line_step = txt.height * 1.35;
+        let tf_attr = if rot_deg.abs() > 1e-3 {
+            format!(r#" transform="rotate({rot_deg:.2} {x:.3} {y:.3})""#)
+        } else {
+            String::new()
+        };
+
+        for (li, line) in txt.lines.iter().enumerate() {
+            if line.is_empty() {
+                continue;
+            }
+            let ly = y + (li as f64) * line_step;
+            let escaped = xml_escape(line);
+            let _ = writeln!(
+                svg,
+                r#"  <text x="{x:.3}" y="{ly:.3}" fill="{hex}" font-size="{:.3}" font-family="Arial Unicode MS, PingFang SC, Helvetica, sans-serif" text-anchor="{anchor}" dominant-baseline="{baseline}"{tf_attr}>{escaped}</text>"#,
+                txt.height
+            );
+        }
+    }
+
+    svg.push_str("</svg>\n");
+
+    if stroke_px > 0.0 {
+        apply_display_stroke(&svg, stroke_px, display_px)
+    } else {
+        svg
+    }
+}
+
+/// Render and atomically write an SVG file to `out_path`.
+pub fn render_scene_svg_file(
+    scene: &Scene,
+    out_path: &Path,
+    stroke_px: f64,
+    display_px: f64,
+) -> Result<String, String> {
+    let svg = render_scene_svg_string(scene, stroke_px, display_px);
+    crate::accore::atomic_write_bytes_raw(out_path, svg.as_bytes())
+}

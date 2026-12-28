@@ -1,12 +1,17 @@
 """Unit tests for skills/agent-creator-mac/scripts/skp_audit.py."""
+from __future__ import annotations
+
 import io
 import json
+import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 import zipfile
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "skills/agent-creator-mac/scripts/skp_audit.py"
@@ -14,12 +19,30 @@ sys.path.insert(0, str(SCRIPT.parent))
 import skp_audit  # noqa: E402
 
 
-def _make_header(version_str: str) -> bytes:
+def _png_chunk(ctype: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+
+def _make_valid_png(width: int = 1, height: int = 1) -> bytes:
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    raw_rows = b"".join(b"\x00" + b"\xff\x00\x00\xff" * width for _ in range(height))
+    idat = zlib.compress(raw_rows)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", idat)
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def _make_header(version_str: str | None) -> bytes:
+    ver_part = f"{{{version_str}}}" if version_str is not None else "{bad}"
     return (
         b"\xff\xfe\xff\x0e"
         + "SketchUp Model".encode("utf-16-le")
         + b"\xff\xfe\xff\x0a"
-        + f"{{{version_str}}}".encode("utf-16-le")
+        + ver_part.encode("utf-16-le")
         + b"VFF\x08\x00\x01\x00\x11\x00\x00\x00\x00\x00"
     )
 
@@ -30,6 +53,7 @@ def _make_v2021_skp(
     *,
     include_model_dat: bool = True,
     include_thumb: bool = True,
+    thumb_bytes: bytes | None = None,
     corrupt_zip: bool = False,
 ) -> None:
     buf = io.BytesIO()
@@ -37,7 +61,10 @@ def _make_v2021_skp(
         if include_model_dat:
             zf.writestr("model.dat", b"M" * 2048)
         if include_thumb:
-            zf.writestr("meta/preview_thumbnail.png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
+            zf.writestr(
+                "meta/preview_thumbnail.png",
+                thumb_bytes if thumb_bytes is not None else _make_valid_png(2, 2),
+            )
         zf.writestr("materials/Oak/material.xml", "<material/>")
         zf.writestr("materials/Oak/oak_grain.jpg", b"\xff\xd8\xff\xd9" * 10)
         zf.writestr("materials/Oak/thumbnail.jpg", b"\xff\xd8\xff\xd9")
@@ -62,29 +89,143 @@ class SkpAuditTest(unittest.TestCase):
                 extract_thumbnail=thumb_out,
             )
             self.assertTrue(report["ok"], report)
+            self.assertEqual(report["verification_scope"], "container_only")
             self.assertEqual(report["header"]["release_year"], 2026)
             self.assertEqual(report["container"]["format_family"], "versionless_zip")
             self.assertEqual(report["container"]["materials_embedded"], 1)
             self.assertEqual(report["container"]["textures_embedded"], 1)
             self.assertEqual(report["container"]["styles_embedded"], 1)
+            self.assertEqual(report["container"]["thumbnail_dimensions"], [2, 2])
             self.assertTrue(thumb_out.is_file())
-            self.assertTrue(thumb_out.read_bytes().startswith(b"\x89PNG"))
+            self.assertEqual(skp_audit.validate_png_bytes(thumb_out.read_bytes()), (2, 2))
 
-            # 2021 compatibility check passes on 26.0 versionless SKP
-            report21 = skp_audit.audit_skp(skp, expected_version="2021", min_bytes=128)
-            self.assertTrue(report21["ok"], report21)
+            # Versionless aliases all pass on 26.0 ZIP SKP
+            for alias in ("2021", "2021+", "versionless", "latest", "current", "2026"):
+                rep = skp_audit.audit_skp(skp, expected_version=alias, min_bytes=128)
+                self.assertTrue(rep["ok"], f"alias={alias}: {rep}")
 
     def test_legacy_binary_skp_and_version_mismatch(self):
         with tempfile.TemporaryDirectory() as td:
             skp = Path(td) / "legacy2020.skp"
-            skp.write_bytes(_make_header("20.2.172") + b"\x00" * 2048)
+            skp.write_bytes(_make_header("20.2.172") + b"\x55" * 2048)
             ok_rep = skp_audit.audit_skp(skp, expected_version="2020", min_bytes=512)
             self.assertTrue(ok_rep["ok"], ok_rep)
             self.assertEqual(ok_rep["container"]["format_family"], "legacy_binary")
+            self.assertEqual(ok_rep["verification_scope"], "container_only")
+            warn_codes = [c["code"] for c in ok_rep["checks"] if c["status"] == "WARN"]
+            self.assertIn("legacy_unverified_body", warn_codes)
+
+            # Aliases version_2020 / v2020 also match
+            for alias in ("version_2020", "v2020", "su2020"):
+                rep = skp_audit.audit_skp(skp, expected_version=alias, min_bytes=512)
+                self.assertTrue(rep["ok"], f"alias={alias}: {rep}")
 
             fail_rep = skp_audit.audit_skp(skp, expected_version="2018", min_bytes=512)
             self.assertFalse(fail_rep["ok"])
             self.assertIn("expected_version", [c["code"] for c in fail_rep["checks"] if c["status"] == "FAIL"])
+
+            # Zero-body legacy SKP fails
+            zero_leg = Path(td) / "zero_legacy2020.skp"
+            zero_leg.write_bytes(_make_header("20.2.172") + b"\x00" * 2048)
+            z_rep = skp_audit.audit_skp(zero_leg, min_bytes=512)
+            self.assertFalse(z_rep["ok"])
+            self.assertIn("corrupt_empty_body", [c["code"] for c in z_rep["checks"] if c["status"] == "FAIL"])
+
+    def test_p1a_corrupt_header_container_mismatch_and_png_validation(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1. Corrupt 2026 zero-body file MUST FAIL even without expected_version
+            corrupt_2026 = root / "corrupt_2026.skp"
+            corrupt_2026.write_bytes(_make_header("26.0.428") + b"\x00" * 4096)
+            rep_2026 = skp_audit.audit_skp(corrupt_2026, min_bytes=128)
+            self.assertFalse(rep_2026["ok"], rep_2026)
+            self.assertIn("missing_zip_container", [c["code"] for c in rep_2026["checks"] if c["status"] == "FAIL"])
+
+            # 2. Unparseable version field MUST FAIL even without expected_version
+            bad_ver = root / "bad_ver.skp"
+            bad_ver.write_bytes(_make_header(None) + b"\xaa" * 2048)
+            rep_bv = skp_audit.audit_skp(bad_ver, min_bytes=128)
+            self.assertFalse(rep_bv["ok"], rep_bv)
+            self.assertIn("invalid_version", [c["code"] for c in rep_bv["checks"] if c["status"] == "FAIL"])
+
+            # 3. 2020 header + ZIP body MUST FAIL even without expected_version
+            hybrid = root / "hybrid_2020_zip.skp"
+            _make_v2021_skp(hybrid, "20.2.172")
+            rep_hyb = skp_audit.audit_skp(hybrid, min_bytes=128)
+            self.assertFalse(rep_hyb["ok"], rep_hyb)
+            self.assertIn("container_version_mismatch", [c["code"] for c in rep_hyb["checks"] if c["status"] == "FAIL"])
+
+            # 4. Corrupt non-empty PNG thumbnail MUST FAIL even without require_thumbnail
+            fake_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+            bad_thumb = root / "bad_thumb.skp"
+            _make_v2021_skp(bad_thumb, "26.0.428", thumb_bytes=fake_png)
+            rep_bt = skp_audit.audit_skp(bad_thumb, min_bytes=128)
+            self.assertFalse(rep_bt["ok"], rep_bt)
+            self.assertIn("corrupt_thumbnail", [c["code"] for c in rep_bt["checks"] if c["status"] == "FAIL"])
+
+            # 5. PNG with corrupt CRC fails validate_png_bytes
+            good_png = bytearray(_make_valid_png(1, 1))
+            good_png[-1] ^= 0xFF
+            bad_crc = root / "bad_crc.skp"
+            _make_v2021_skp(bad_crc, "26.0.428", thumb_bytes=bytes(good_png))
+            rep_crc = skp_audit.audit_skp(bad_crc, min_bytes=128)
+            self.assertFalse(rep_crc["ok"], rep_crc)
+            self.assertIn("corrupt_thumbnail", [c["code"] for c in rep_crc["checks"] if c["status"] == "FAIL"])
+
+    def test_p1a_extract_thumbnail_samefile_symlink_hardlink_and_overwrite_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            skp = root / "source.skp"
+            _make_v2021_skp(skp, "26.0.428")
+            orig_bytes = skp.read_bytes()
+
+            sym = root / "sym_alias.png"
+            sym.symlink_to(skp)
+            hard = root / "hard_alias.png"
+            os.link(skp, hard)
+            existing = root / "existing.png"
+            existing.write_bytes(b"KEEP_EXISTING_THUMB")
+            dir_target = root / "dir_target.png"
+            dir_target.mkdir()
+
+            # Python API rejects same file, symlink, hardlink (even with overwrite=True), existing without overwrite, and dir
+            for target in (skp, sym, hard):
+                with self.assertRaises(ValueError, msg=f"API must reject alias {target}"):
+                    skp_audit.audit_skp(skp, min_bytes=128, extract_thumbnail=target, overwrite=True)
+            with self.assertRaises(FileExistsError):
+                skp_audit.audit_skp(skp, min_bytes=128, extract_thumbnail=existing, overwrite=False)
+            with self.assertRaises(IsADirectoryError):
+                skp_audit.audit_skp(skp, min_bytes=128, extract_thumbnail=dir_target, overwrite=True)
+            self.assertEqual(skp.read_bytes(), orig_bytes, "Source .skp must remain byte-identical!")
+            self.assertEqual(existing.read_bytes(), b"KEEP_EXISTING_THUMB")
+
+            # CLI tests in BOTH pure-Python mode and default (Rust-delegated when available) mode
+            env_py = dict(os.environ, SKP_AUDIT_FORCE_PYTHON="1")
+            env_rs = {k: v for k, v in os.environ.items() if k != "SKP_AUDIT_FORCE_PYTHON"}
+            for mode_env in (env_py, env_rs):
+                for target in (skp, sym, hard):
+                    p = subprocess.run(
+                        [sys.executable, str(SCRIPT), str(skp), "--min-bytes", "128", "--extract-thumbnail", str(target), "--overwrite"],
+                        env=mode_env, capture_output=True, text=True, timeout=15,
+                    )
+                    self.assertNotEqual(p.returncode, 0, f"CLI must reject alias {target}: {p.stdout}")
+                p_no_ov = subprocess.run(
+                    [sys.executable, str(SCRIPT), str(skp), "--min-bytes", "128", "--extract-thumbnail", str(existing)],
+                    env=mode_env, capture_output=True, text=True, timeout=15,
+                )
+                self.assertNotEqual(p_no_ov.returncode, 0, p_no_ov.stdout)
+                self.assertEqual(skp.read_bytes(), orig_bytes)
+                self.assertEqual(existing.read_bytes(), b"KEEP_EXISTING_THUMB")
+
+            # Explicit overwrite=True succeeds on existing regular file (NOT aliasing source)
+            p_ov = subprocess.run(
+                [sys.executable, str(SCRIPT), str(skp), "--min-bytes", "128", "--extract-thumbnail", str(existing), "--overwrite"],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(p_ov.returncode, 0, p_ov.stdout)
+            self.assertEqual(skp_audit.validate_png_bytes(existing.read_bytes()), (2, 2))
+            self.assertEqual(skp.read_bytes(), orig_bytes)
 
     def test_missing_model_dat_and_bad_magic_fail(self):
         with tempfile.TemporaryDirectory() as td:
@@ -117,6 +258,16 @@ class SkpAuditTest(unittest.TestCase):
             )
             self.assertEqual(p_fail.returncode, 1)
             self.assertFalse(json.loads(p_fail.stdout)["ok"])
+
+            # Corrupt 2026 zero-body file MUST exit 1 via CLI too
+            corrupt = Path(td) / "corrupt_2026_cli.skp"
+            corrupt.write_bytes(_make_header("26.0.428") + b"\x00" * 4096)
+            p_corrupt = subprocess.run(
+                [sys.executable, str(SCRIPT), str(corrupt), "--min-bytes", "64"],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(p_corrupt.returncode, 1, p_corrupt.stdout)
+            self.assertFalse(json.loads(p_corrupt.stdout)["ok"])
 
             p_missing = subprocess.run(
                 [sys.executable, str(SCRIPT), str(Path(td) / "missing.skp")],

@@ -1,11 +1,14 @@
 """Board PSD audit: flattened files and leftover generative layers fail; tidy layered files pass."""
+from __future__ import annotations
+
 import io
 import json
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from importlib.util import find_spec, module_from_spec, spec_from_file_location
 from pathlib import Path
 from unittest.mock import patch
@@ -92,14 +95,15 @@ class PsdAuditTest(unittest.TestCase):
         if checklist is not None:
             args.extend(["--expected-text", str(checklist)])
         stdout, stderr = io.StringIO(), io.StringIO()
-        with (
-            patch.object(module.PSDImage, "open", return_value=psd),
-            patch.object(PixelLayer, "kind", property(kind)),
-            patch.object(PixelLayer, "text", property(lambda layer: text_by_layer[layer.name]), create=True),
-            patch.object(sys, "argv", args),
-            redirect_stdout(stdout),
-            redirect_stderr(stderr),
-        ):
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(module.PSDImage, "open", return_value=psd))
+            stack.enter_context(patch.object(PixelLayer, "kind", property(kind)))
+            stack.enter_context(
+                patch.object(PixelLayer, "text", property(lambda layer: text_by_layer[layer.name]), create=True)
+            )
+            stack.enter_context(patch.object(sys, "argv", args))
+            stack.enter_context(redirect_stdout(stdout))
+            stack.enter_context(redirect_stderr(stderr))
             code = module.main()
         output = stdout.getvalue()
         return code, json.loads(output) if output else None, stderr.getvalue()
@@ -182,6 +186,230 @@ class PsdAuditTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIsNone(report)
         self.assertIn("无法读取应编辑文字清单", stderr)
+
+
+def _encode_utf16be_str(text: str) -> bytes:
+    raw = text.encode("utf-16-be")
+    return struct.pack(">I", len(raw) // 2) + raw
+
+
+def _build_tysh(text: str) -> bytes:
+    parts = [
+        struct.pack(">H", 1),
+        b"\x00" * 48,
+        struct.pack(">H", 50),
+        struct.pack(">I", 16),
+        _encode_utf16be_str(""),
+        struct.pack(">I", 0),
+        b"TxLr",
+        struct.pack(">I", 1),
+        struct.pack(">I", 0),
+        b"Txt ",
+        b"TEXT",
+        _encode_utf16be_str(text + "\x00"),
+    ]
+    return b"".join(parts)
+
+
+def _tagged_block(version: int, key: bytes, payload: bytes) -> bytes:
+    big_keys = {
+        b"Alph", b"FELS", b"FEid", b"FMsk", b"FXid", b"LMsk", b"Layr", b"Lr16",
+        b"Lr32", b"Mt16", b"Mt32", b"Mtrn", b"PxSD", b"artd", b"cinf", b"extd",
+        b"extn", b"lnk2", b"lnk3", b"lnkE", b"pths",
+    }
+    length = struct.pack(">Q" if (version == 2 and key in big_keys) else ">I", len(payload))
+    pad = b"\x00" if (len(payload) % 2) else b""
+    return b"8BIM" + key + length + payload + pad
+
+
+def _build_binary_psd(version: int, width: int, height: int, layers: list[dict]) -> bytes:
+    """Build a valid PSD (v1) or PSB (v2) binary with zero external dependencies."""
+    header = struct.pack(">4sH6sHIIHH", b"8BPS", version, b"\x00" * 6, 3, height, width, 8, 3)
+    color_data = struct.pack(">I", 0)
+    img_res = struct.pack(">I", 0)
+
+    if not layers:
+        layer_section = struct.pack(">Q" if version == 2 else ">I", 0)
+    else:
+        layer_info = bytearray(struct.pack(">h", len(layers)))
+        total_pixels = 0
+        for layer in layers:
+            top, left, bottom, right = layer.get("bounds", (0, 0, 20, 20))
+            pix_len = layer.get("pixel_bytes", 16)
+            total_pixels += pix_len
+            layer_info += struct.pack(">iiiiH", top, left, bottom, right, 1)
+            layer_info += struct.pack(">hQ" if version == 2 else ">hI", 0, pix_len)
+            flags = 0
+            if not layer.get("visible", True):
+                flags |= 0x02
+            if layer.get("pixel_data_irrelevant", False):
+                flags |= 0x10
+            layer_info += struct.pack(">4s4sBBBB", b"8BIM", b"norm", layer.get("opacity", 255), 0, flags, 0)
+
+            extra = bytearray()
+            if layer.get("has_mask", False):
+                extra += struct.pack(">I", 20) + b"\x00" * 20
+            else:
+                extra += struct.pack(">I", 0)
+            extra += struct.pack(">I", 0)  # blending ranges
+            name = layer["name"]
+            ascii_name = bytes(b if b < 128 else ord("?") for b in name.encode("utf-8"))[:255]
+            pad = (4 - ((1 + len(ascii_name)) % 4)) % 4
+            extra += bytes([len(ascii_name)]) + ascii_name + b"\x00" * pad
+
+            extra += _tagged_block(version, b"luni", _encode_utf16be_str(name))
+            if "divider" in layer:
+                extra += _tagged_block(version, b"lsct", struct.pack(">I", layer["divider"]))
+            if "text" in layer:
+                extra += _tagged_block(version, b"TySh", _build_tysh(layer["text"]))
+            for tag_key, tag_payload in layer.get("extra_tags", []):
+                extra += _tagged_block(version, tag_key, tag_payload)
+
+            layer_info += struct.pack(">I", len(extra)) + extra
+
+        layer_info += b"\x00" * total_pixels
+        if len(layer_info) % 2:
+            layer_info += b"\x00"
+
+        section_body = (
+            struct.pack(">Q" if version == 2 else ">I", len(layer_info))
+            + bytes(layer_info)
+            + struct.pack(">I", 0)
+        )
+        layer_section = struct.pack(">Q" if version == 2 else ">I", len(section_body)) + section_body
+
+    return header + color_data + img_res + layer_section + struct.pack(">H", 0)
+
+
+class NativePsdAuditTest(unittest.TestCase):
+    """Run real binary PSD (v1) and PSB (v2) audits via ac-tools with zero psd-tools dependency."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def audit(self, path: Path, checklist: Path | None = None):
+        cmd = [sys.executable, str(CLI), "--json", str(path)]
+        if checklist is not None:
+            cmd.extend(["--expected-text", str(checklist)])
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        payload = json.loads(result.stdout) if result.stdout.strip() else None
+        return result.returncode, payload, result.stderr
+
+    def checklist(self, text: str) -> Path:
+        path = self.root / "文字清单.txt"
+        path.write_text(text, encoding="utf-8-sig")
+        return path
+
+    def board_layers(self, *, title_visible=True, title_opacity=255, group_visible=True, group_opacity=255, title_text="入口大厅\r\n一层   平面"):
+        return [
+            {"name": "</Layer group>", "divider": 3, "bounds": (0, 0, 0, 0)},
+            {"name": "栏网格"},
+            {"name": "基线"},
+            {"name": "参考线与网格", "divider": 1, "bounds": (0, 0, 0, 0)},
+            {"name": "</Layer group>", "divider": 3, "bounds": (0, 0, 0, 0)},
+            {"name": "主标题", "text": title_text, "visible": title_visible, "opacity": title_opacity},
+            {"name": "副标题", "text": "入口大厅"},
+            {"name": "标题底色", "extra_tags": [(b"SoCo", b"\x00" * 8), (b"vmsk", b"\x00" * 8)], "pixel_data_irrelevant": True},
+            {"name": "标题区", "divider": 1, "visible": group_visible, "opacity": group_opacity, "bounds": (0, 0, 0, 0)},
+            {"name": "</Layer group>", "divider": 3, "bounds": (0, 0, 0, 0)},
+            {"name": "主效果图-置入", "extra_tags": [(b"SoLd", b"\x00" * 8)], "has_mask": True},
+            {"name": "曲线调色", "extra_tags": [(b"curv", b"\x00" * 8)]},
+            {"name": "平面线稿"},
+            {"name": "技术图纸", "divider": 1, "bounds": (0, 0, 0, 0)},
+        ]
+
+    def test_flattened_psd_fails_without_psd_tools(self):
+        path = self.root / "展板_拼合.psd"
+        path.write_bytes(_build_binary_psd(1, 200, 300, []))
+        code, report, _ = self.audit(path)
+        self.assertEqual(code, 1)
+        self.assertTrue(any("拼合" in m for m in report["fail"]))
+
+    def test_valid_psd_and_psb_pass_with_cjk_text_and_repeats(self):
+        checklist = self.checklist("入口大厅\n 一层 平面 \n入口大厅\n")
+        for ver, filename in ((1, "展板.psd"), (2, "展板.psb")):
+            with self.subTest(version=ver):
+                path = self.root / filename
+                path.write_bytes(_build_binary_psd(ver, 4961, 7016, self.board_layers()))
+                code, report, _ = self.audit(path, checklist)
+                self.assertEqual(code, 0)
+                self.assertEqual(report["fail"], [])
+                self.assertEqual(report["warn"], [])
+                self.assertEqual(report["counts"]["groups"], 3)
+                self.assertEqual(report["counts"]["layers"], 8)
+                self.assertEqual(report["counts"]["text"], 2)
+                self.assertEqual(report["counts"]["smart_objects"], 1)
+                self.assertEqual(report["counts"]["adjustments"], 1)
+                self.assertEqual(report["counts"]["masked"], 1)
+
+    def test_hidden_or_zero_opacity_text_cannot_cover_checklist(self):
+        checklist = self.checklist("入口大厅\n入口大厅\n一层 平面\n")
+        cases = (
+            ("layer_hidden", {"title_visible": False}),
+            ("group_hidden", {"group_visible": False}),
+            ("layer_zero_opacity", {"title_opacity": 0}),
+            ("group_zero_opacity", {"group_opacity": 0}),
+        )
+        for label, kwargs in cases:
+            with self.subTest(case=label):
+                path = self.root / f"{label}.psd"
+                path.write_bytes(_build_binary_psd(1, 200, 300, self.board_layers(**kwargs)))
+                code, report, _ = self.audit(path, checklist)
+                self.assertEqual(code, 1)
+                self.assertTrue(any("'一层 平面' 缺 1 处" in m for m in report["fail"]))
+                self.assertTrue(any("标题区/主标题" in m and "已隐藏或透明度为零" in m for m in report["warn"]))
+
+    def test_generative_placeholder_default_empty_and_errors(self):
+        layers = self.board_layers(title_text="Lorem Ipsum")
+        layers[1] = {"name": "图层 2", "bounds": (0, 0, 0, 0)}
+        layers[12] = {"name": "Generative Fill"}
+        path = self.root / "bad_board.psd"
+        path.write_bytes(_build_binary_psd(1, 200, 300, layers))
+        code, report, _ = self.audit(path, self.checklist("入口大厅\n"))
+        self.assertEqual(code, 1)
+        self.assertTrue(any("占位文字" in m for m in report["fail"]))
+        self.assertTrue(any("Generative Fill" in m for m in report["fail"]))
+        self.assertTrue(any("默认命名图层" in m and "图层 2" in m for m in report["warn"]))
+        self.assertTrue(any("空图层" in m and "图层 2" in m for m in report["warn"]))
+
+        code, report, stderr = self.audit(path, self.root / "missing.txt")
+        self.assertEqual(code, 2)
+        self.assertIsNone(report)
+        self.assertIn("无法读取应编辑文字清单", stderr)
+
+        corrupt = self.root / "corrupt.psd"
+        corrupt.write_bytes(b"NOT_A_PSD_HEADER")
+        code, report, stderr = self.audit(corrupt)
+        self.assertEqual(code, 2)
+        self.assertIsNone(report)
+        self.assertIn("无法读取 PSD", stderr)
+
+    def test_clbl_blend_clipping_tag_on_pixel_layer_is_not_adjustment(self):
+        layers = [
+            {"name": "</Layer group>", "divider": 3, "bounds": (0, 0, 0, 0)},
+            {"name": "栏网格"},
+            {"name": "基线"},
+            {"name": "参考线与网格", "divider": 1, "bounds": (0, 0, 0, 0)},
+            {"name": "</Layer group>", "divider": 3, "bounds": (0, 0, 0, 0)},
+            {"name": "主标题", "text": "入口大厅"},
+            {"name": "普通像素层", "extra_tags": [(b"clbl", b"\x01\x00\x00\x00")]},
+            {"name": "空像素层", "bounds": (0, 0, 0, 0), "extra_tags": [(b"clbl", b"\x01\x00\x00\x00")]},
+            {"name": "标题区", "divider": 1, "bounds": (0, 0, 0, 0)},
+            {"name": "</Layer group>", "divider": 3, "bounds": (0, 0, 0, 0)},
+            {"name": "平面A"},
+            {"name": "平面B"},
+            {"name": "平面C"},
+            {"name": "技术图纸", "divider": 1, "bounds": (0, 0, 0, 0)},
+        ]
+        path = self.root / "clbl_pixel.psd"
+        path.write_bytes(_build_binary_psd(1, 200, 300, layers))
+        code, report, _ = self.audit(path, self.checklist("入口大厅\n"))
+        self.assertEqual(code, 0)
+        self.assertEqual(report["counts"]["adjustments"], 0)
+        self.assertTrue(any("没有调整图层或蒙版" in m for m in report["warn"]))
+        self.assertTrue(any("空图层" in m and "标题区/空像素层" in m for m in report["warn"]))
 
 
 if __name__ == "__main__":

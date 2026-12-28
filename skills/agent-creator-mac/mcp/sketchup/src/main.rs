@@ -5,6 +5,7 @@ mod headless;
 mod mcp;
 mod ruby_ops;
 mod tools;
+mod version;
 
 use std::env;
 use std::path::PathBuf;
@@ -12,7 +13,7 @@ use std::process::ExitCode;
 
 use crate::ffi::SketchUpApi;
 use crate::headless::{
-    audit_skp_container, headless_export_obj, headless_extract_thumbnail, headless_find,
+    audit_skp_with_options, headless_export_obj, headless_extract_thumbnail, headless_find,
     headless_hierarchy, headless_info, headless_save_version, headless_scenes,
     headless_tags_materials,
 };
@@ -24,8 +25,8 @@ fn print_help() {
 \n\
 USAGE:\n\
   sketchup-mcp-rs [--mcp] [--upstream <index.mjs>]     Run unified MCP stdio server (default)\n\
-  sketchup-mcp-rs audit <file.skp> [--expected-version V] [--min-bytes N] [--require-thumbnail] [--extract-thumbnail PATH [--overwrite]]\n\
-  sketchup-mcp-rs info <file.skp> [--expected-version V] [--require-thumbnail]\n\
+  sketchup-mcp-rs audit <file.skp> [--expected-version V] [--min-bytes N] [--require-thumbnail] [--verify-sdk] [--extract-thumbnail PATH [--overwrite]]\n\
+  sketchup-mcp-rs info <file.skp> [--expected-version V] [--require-thumbnail] [--no-verify-sdk]\n\
   sketchup-mcp-rs extract-thumbnail <file.skp> <out.png> [--overwrite]\n\
   sketchup-mcp-rs scenes <file.skp> [--filter REGEX] [--include-hidden-tags]\n\
   sketchup-mcp-rs tags <file.skp> [--filter REGEX] [--include-definitions]\n\
@@ -52,6 +53,7 @@ fn run_cli(args: &[String]) -> i32 {
             let mut expected: Option<String> = None;
             let mut min_bytes: usize = 1024;
             let mut req_thumb = false;
+            let mut verify_sdk = false;
             let mut ext_thumb: Option<PathBuf> = None;
             let mut overwrite = false;
             let mut i = 2;
@@ -66,6 +68,7 @@ fn run_cli(args: &[String]) -> i32 {
                             .map_err(|_| "Invalid --min-bytes")?;
                     }
                     "--require-thumbnail" => req_thumb = true,
+                    "--verify-sdk" => verify_sdk = true,
                     "--extract-thumbnail" => {
                         ext_thumb = Some(PathBuf::from(next_arg(
                             args,
@@ -78,7 +81,13 @@ fn run_cli(args: &[String]) -> i32 {
                 }
                 i += 1;
             }
-            let mut r = audit_skp_container(&skp, expected.as_deref(), min_bytes, req_thumb)?;
+            let mut r = audit_skp_with_options(
+                &skp,
+                expected.as_deref(),
+                min_bytes,
+                req_thumb,
+                verify_sdk,
+            )?;
             if let Some(ref out_thumb) = ext_thumb {
                 let ex = headless_extract_thumbnail(&skp, out_thumb, overwrite)?;
                 if let Some(c) = r.get_mut("container").and_then(|v| v.as_object_mut()) {
@@ -96,6 +105,7 @@ fn run_cli(args: &[String]) -> i32 {
             let skp = PathBuf::from(args.get(1).ok_or("Missing <file.skp>")?);
             let mut expected: Option<String> = None;
             let mut req_thumb = false;
+            let mut verify_sdk = true;
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
@@ -103,11 +113,13 @@ fn run_cli(args: &[String]) -> i32 {
                         expected = Some(next_arg(args, &mut i, "--expected-version")?)
                     }
                     "--require-thumbnail" => req_thumb = true,
+                    "--verify-sdk" => verify_sdk = true,
+                    "--no-verify-sdk" => verify_sdk = false,
                     other => return Err(format!("Unknown flag: {other}")),
                 }
                 i += 1;
             }
-            let r = headless_info(&skp, expected.as_deref(), req_thumb)?;
+            let r = headless_info(&skp, expected.as_deref(), req_thumb, verify_sdk)?;
             let code = if r.get("ok").and_then(|v| v.as_bool()) == Some(true) {
                 0
             } else {
@@ -408,22 +420,245 @@ mod tests {
     use crate::ffi::{parse_model_version, SUPlane3D, SUPoint3D, SUTransformation};
     use crate::headless::{
         audit_skp_container, parse_skp_header, paths_refer_to_same_file, plane_intersects_box_mm,
-        validate_export_stem,
+        publish_staged_files_with_hook, validate_export_stem, validate_jpeg_bytes,
+        validate_png_bytes,
     };
+    use crate::mcp::SERVER_VERSION;
     use crate::tools::{decorate_stock_tools, HEADLESS_TOOL_NAMES};
+    use crate::version::check_expected_version;
     use serde_json::json;
     use std::fs;
+    use std::io::{Cursor, Write};
     use std::os::unix::fs::symlink;
     use tempfile::TempDir;
 
+    fn make_valid_1x1_png() -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, 1, 1);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&[255, 0, 0, 255]).unwrap();
+        }
+        out
+    }
+
+    fn make_zip_skp(version: &str, thumb: Option<&[u8]>) -> Vec<u8> {
+        let text = format!("\u{feff}SketchUp Model\u{feff}{{{version}}}");
+        let mut bytes: Vec<u8> = text.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        let mut zip_buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut zip_buf);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("model.dat", opts).unwrap();
+            zw.write_all(&vec![b'M'; 2048]).unwrap();
+            if let Some(tb) = thumb {
+                zw.start_file("meta/preview_thumbnail.png", opts).unwrap();
+                zw.write_all(tb).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        bytes.extend_from_slice(&zip_buf.into_inner());
+        bytes
+    }
+
     #[test]
-    fn test_version_enum_mapping() {
-        assert_eq!(parse_model_version("8").unwrap(), 5);
-        assert_eq!(parse_model_version("2018").unwrap(), 11);
-        assert_eq!(parse_model_version("2020").unwrap(), 13);
-        assert_eq!(parse_model_version("2021").unwrap(), 14);
-        assert_eq!(parse_model_version("current").unwrap(), 14);
+    fn test_server_version_has_git_sha_stamp() {
+        let parts: Vec<&str> = SERVER_VERSION.split('+').collect();
+        assert_eq!(parts.len(), 2, "SERVER_VERSION={SERVER_VERSION}");
+        assert_eq!(parts[0], env!("CARGO_PKG_VERSION"));
+        assert!(!parts[1].is_empty());
+    }
+
+    #[test]
+    fn test_unified_version_alias_resolution() {
+        for (alias, expected_enum) in [
+            ("8", 5),
+            ("v8", 5),
+            ("version_8", 5),
+            ("2018", 11),
+            ("v2018", 11),
+            ("2020", 13),
+            ("version_2020", 13),
+            ("v2020", 13),
+            ("su2020", 13),
+            ("2021", 14),
+            ("2021+", 14),
+            ("versionless", 14),
+            ("current", 14),
+            ("latest", 14),
+            ("2026", 14),
+        ] {
+            assert_eq!(
+                parse_model_version(alias).unwrap(),
+                expected_enum,
+                "alias={alias}"
+            );
+        }
         assert!(parse_model_version("9999").is_err());
+        assert!(parse_model_version("foo").is_err());
+
+        let hdr_2026 = json!({ "version_raw": "26.0.428", "major": 26, "release_year": 2026 });
+        for alias in ["latest", "current", "2021+", "versionless", "2021", "2026"] {
+            let (ok, msg) = check_expected_version(alias, &hdr_2026, "versionless_zip");
+            assert!(ok, "expected alias={alias} to match 2026 ZIP: {msg}");
+        }
+        let (ok_2020_on_2026, _) = check_expected_version("2020", &hdr_2026, "versionless_zip");
+        assert!(!ok_2020_on_2026);
+
+        let hdr_2020 = json!({ "version_raw": "20.2.172", "major": 20, "release_year": 2020 });
+        for alias in ["2020", "version_2020", "v2020", "su2020"] {
+            let (ok, msg) = check_expected_version(alias, &hdr_2020, "legacy_binary");
+            assert!(ok, "expected alias={alias} to match 2020 legacy: {msg}");
+            let (ok_zip, _) = check_expected_version(alias, &hdr_2020, "versionless_zip");
+            assert!(!ok_zip, "alias={alias} must reject ZIP container");
+        }
+    }
+
+    #[test]
+    fn test_png_and_jpeg_decode_validation() {
+        let valid_png = make_valid_1x1_png();
+        assert_eq!(validate_png_bytes(&valid_png).unwrap(), (1, 1));
+        assert!(validate_png_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x00").is_err());
+        let mut bad_crc = valid_png.clone();
+        let last = bad_crc.len() - 1;
+        bad_crc[last] ^= 0xFF;
+        assert!(validate_png_bytes(&bad_crc).is_err());
+        assert!(validate_png_bytes(&valid_png[..valid_png.len() - 12]).is_err());
+        assert!(validate_jpeg_bytes(b"\xFF\xD8\xFF\xE0corrupt").is_err());
+    }
+
+    #[test]
+    fn test_audit_hardening_without_expected_version() {
+        let td = TempDir::new().unwrap();
+
+        // 1. Unparseable/missing version field fails even without expected_version
+        let bad_ver = td.path().join("no_version.skp");
+        let text = "\u{feff}SketchUp Model\u{feff}{not_a_version}";
+        let mut bytes: Vec<u8> = text.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        bytes.extend_from_slice(&vec![0xAB; 2048]);
+        fs::write(&bad_ver, &bytes).unwrap();
+        let rep1 = audit_skp_container(&bad_ver, None, 1024, false).unwrap();
+        assert_eq!(rep1["ok"], json!(false));
+        assert_eq!(rep1["verification_scope"], json!("container_only"));
+        let codes1: Vec<&str> = rep1["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["status"] == "FAIL")
+            .filter_map(|c| c["code"].as_str())
+            .collect();
+        assert!(codes1.contains(&"invalid_version"), "{codes1:?}");
+
+        // 2. 2020 header + ZIP body fails even without expected_version
+        let hybrid = td.path().join("hybrid_2020_zip.skp");
+        fs::write(
+            &hybrid,
+            make_zip_skp("20.2.172", Some(&make_valid_1x1_png())),
+        )
+        .unwrap();
+        let rep2 = audit_skp_container(&hybrid, None, 1024, false).unwrap();
+        assert_eq!(rep2["ok"], json!(false));
+        let codes2: Vec<&str> = rep2["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["status"] == "FAIL")
+            .filter_map(|c| c["code"].as_str())
+            .collect();
+        assert!(codes2.contains(&"container_version_mismatch"), "{codes2:?}");
+
+        // 3. Corrupt non-empty PNG thumbnail fails even without expected_version or require_thumbnail
+        let bad_thumb = td.path().join("bad_thumb.skp");
+        let fake_png = [b"\x89PNG\r\n\x1a\n".as_slice(), &[0u8; 64]].concat();
+        fs::write(&bad_thumb, make_zip_skp("26.0.428", Some(&fake_png))).unwrap();
+        let rep3 = audit_skp_container(&bad_thumb, None, 1024, false).unwrap();
+        assert_eq!(rep3["ok"], json!(false));
+        let codes3: Vec<&str> = rep3["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["status"] == "FAIL")
+            .filter_map(|c| c["code"].as_str())
+            .collect();
+        assert!(codes3.contains(&"corrupt_thumbnail"), "{codes3:?}");
+
+        // 4. Valid 2026 ZIP with real PNG passes container_only audit
+        let good = td.path().join("good_2026.skp");
+        fs::write(&good, make_zip_skp("26.0.428", Some(&make_valid_1x1_png()))).unwrap();
+        let rep4 = audit_skp_container(&good, None, 1024, true).unwrap();
+        assert_eq!(rep4["ok"], json!(true), "{rep4}");
+        assert_eq!(rep4["verification_scope"], json!("container_only"));
+
+        // 5. Legacy 2020 binary without --verify-sdk emits explicit WARN
+        let leg = td.path().join("legacy_2020.skp");
+        let ltxt = "\u{feff}SketchUp Model\u{feff}{20.2.172}";
+        let mut lbytes: Vec<u8> = ltxt.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        lbytes.extend_from_slice(&vec![0x55; 2048]);
+        fs::write(&leg, &lbytes).unwrap();
+        let rep5 = audit_skp_container(&leg, None, 1024, false).unwrap();
+        assert_eq!(rep5["ok"], json!(true), "{rep5}");
+        let warns5: Vec<&str> = rep5["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["status"] == "WARN")
+            .filter_map(|c| c["code"].as_str())
+            .collect();
+        assert!(warns5.contains(&"legacy_unverified_body"), "{warns5:?}");
+    }
+
+    #[test]
+    fn test_transactional_publish_rollback_on_mid_publish_failure() {
+        let td = TempDir::new().unwrap();
+        let stage = td.path().join("stage");
+        let dest = td.path().join("dest");
+        fs::create_dir_all(&stage).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+
+        let s1 = stage.join("a.obj");
+        let s2 = stage.join("b.mtl");
+        let s3 = stage.join("c_sun.json");
+        fs::write(&s1, b"NEW_OBJ").unwrap();
+        fs::write(&s2, b"NEW_MTL").unwrap();
+        fs::write(&s3, b"NEW_SUN").unwrap();
+
+        let d1 = dest.join("a.obj");
+        let d2 = dest.join("b.mtl");
+        let d3 = dest.join("c_sun.json");
+        fs::write(&d1, b"OLD_OBJ").unwrap();
+        // d2 does NOT exist initially (newly placed file should be cleaned up on rollback)
+        fs::write(&d3, b"OLD_SUN").unwrap();
+
+        let pairs = vec![(s1, d1.clone()), (s2, d2.clone()), (s3, d3.clone())];
+        let err = publish_staged_files_with_hook(&pairs, &dest, None, true, |idx| {
+            if idx == 2 {
+                Err("injected failure on 3rd file".to_string())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert!(err.contains("rolled back"), "{err}");
+        assert_eq!(fs::read(&d1).unwrap(), b"OLD_OBJ");
+        assert!(
+            !d2.exists(),
+            "newly placed file must be removed on rollback"
+        );
+        assert_eq!(fs::read(&d3).unwrap(), b"OLD_SUN");
+    }
+
+    #[test]
+    fn test_capture_views_tool_not_read_only() {
+        let stock = vec![
+            json!({ "name": "run_ruby", "description": "ruby", "inputSchema": { "type": "object", "properties": {} } }),
+        ];
+        let out = decorate_stock_tools(stock);
+        let cv = out.iter().find(|t| t["name"] == "capture_views").unwrap();
+        assert_eq!(cv["annotations"]["readOnlyHint"], json!(false));
+        assert!(cv["inputSchema"]["properties"]["overwrite"].is_object());
     }
 
     #[test]

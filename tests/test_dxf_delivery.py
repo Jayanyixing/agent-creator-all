@@ -1,4 +1,6 @@
 """Conversion failure paths, without an AutoCAD installation."""
+from __future__ import annotations
+
 import json
 import os
 import subprocess
@@ -131,6 +133,25 @@ class CommandLineTest(unittest.TestCase):
         code, report = self.cli(self.src, self.dst, ACCORECONSOLE_BIN=str(self.folder / "none"))
         self.assertEqual((code, report["status"]), (2, "error"))
         self.assertEqual(self.dst.read_bytes(), b"previous delivery")
+
+    def test_cli_rejects_samefile_symlink_hardlink_and_supports_no_verify(self):
+        hardlink = self.folder / "alias.dwg"
+        os.link(self.src, hardlink)
+        symlink = self.folder / "link.dwg"
+        symlink.symlink_to(self.src)
+        dangling_pdf = self.folder / "dangling.dwg"
+        dangling_pdf.symlink_to(self.folder / "missing.pdf")
+        directory = self.folder / "dir.dwg"
+        directory.mkdir()
+        for dst in (self.src, hardlink, symlink, dangling_pdf, directory, self.folder / "bad.pdf"):
+            with self.subTest(dst=dst):
+                code, report = self.cli(self.src, dst)
+                self.assertEqual((code, report["status"]), (2, "error"))
+        self.assertEqual(self.src.read_bytes(), b"DXF source")
+
+        code, report = self.cli(self.src, self.dst, "--no-verify")
+        self.assertEqual((code, report["status"], report["verified"]), (0, "ok", False))
+        self.assertEqual(self.dst.read_bytes(), b"AC1032fake dwg")
 
 
 if __name__ == "__main__":

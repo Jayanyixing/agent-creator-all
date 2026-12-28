@@ -1,0 +1,694 @@
+use crate::delivery_version::resolve_best_effort;
+use regex::Regex;
+use serde::Serialize;
+use serde_json::{Map, Value};
+use std::collections::HashSet;
+use std::ffi::CString;
+use std::fs::{self, File};
+use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+const DWG_VERSIONS: &[&str] = &["R14", "2000", "2004", "2007", "2010", "2013", "2018"];
+
+// Leading/trailing newlines separate values from the command echoed by AutoCAD.
+const READBACK_LISP: &str = r#"(princ (strcat "\n__CAD_INSUNITS=" (itoa (getvar "INSUNITS")) "\n"))
+(princ (strcat "\n__CAD_TOTAL=" (itoa (if (setq _ss (ssget "_X")) (sslength _ss) 0)) "\n"))
+(princ (strcat "\n__CAD_MODEL=" (itoa (if (setq _ss (ssget "_X" '((410 . "Model")))) (sslength _ss) 0)) "\n"))
+(setq _count 0)
+(foreach _p (dictsearch (namedobjdict) "ACAD_LAYOUT") (if (= (car _p) 3) (progn (setq _count (1+ _count)) (princ (strcat "\n__CAD_LAYOUT=" (cdr _p) "\n")))))
+(princ (strcat "\n__CAD_LAYOUT_COUNT=" (itoa _count) "\n"))
+"#;
+
+#[derive(Debug)]
+enum ConvertError {
+    InputOrEnv(&'static str, String), // exit 2 -> status "error"
+    Failed(&'static str, String),     // exit 1 -> status "failed"
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ReadbackInfo {
+    insunits: i64,
+    total_entities: i64,
+    model_entities: i64,
+    layouts: Vec<String>,
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe { libc::access(cpath.as_ptr(), libc::X_OK) == 0 }
+}
+
+fn find_accoreconsole() -> Result<String, ConvertError> {
+    if let Ok(env_bin) = std::env::var("ACCORECONSOLE_BIN") {
+        if !env_bin.is_empty() {
+            let p = Path::new(&env_bin);
+            if !is_executable_file(p) {
+                return Err(ConvertError::InputOrEnv(
+                    "FileNotFoundError",
+                    format!("ACCORECONSOLE_BIN is not an executable file: {env_bin}"),
+                ));
+            }
+            return Ok(env_bin);
+        }
+    }
+
+    let mut matches: Vec<String> = Vec::new();
+    let base = Path::new("/Applications/Autodesk");
+    if let Ok(entries) = fs::read_dir(base) {
+        for entry in entries.flatten() {
+            let dir_name = entry.file_name();
+            let dir_str = dir_name.to_string_lossy();
+            if !dir_str.starts_with("AutoCAD ") {
+                continue;
+            }
+            if let Ok(sub_entries) = fs::read_dir(entry.path()) {
+                for sub in sub_entries.flatten() {
+                    let sub_name = sub.file_name();
+                    let sub_str = sub_name.to_string_lossy();
+                    if !(sub_str.starts_with("AutoCAD ") && sub_str.ends_with(".app")) {
+                        continue;
+                    }
+                    let candidate = sub
+                        .path()
+                        .join("Contents/Helpers/AcCoreConsole.app/Contents/MacOS/AcCoreConsole");
+                    if is_executable_file(&candidate) {
+                        matches.push(candidate.to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    matches.sort_by(|a, b| b.cmp(a));
+    matches.into_iter().next().ok_or_else(|| {
+        ConvertError::InputOrEnv(
+            "FileNotFoundError",
+            "AcCoreConsole not found under /Applications/Autodesk/AutoCAD */; set ACCORECONSOLE_BIN"
+                .to_string(),
+        )
+    })
+}
+
+fn has_dwg_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("dwg"))
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+        _ => false,
+    }
+}
+
+fn tail_chars(s: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars {
+        s.to_string()
+    } else {
+        chars[chars.len() - max_chars..].iter().collect()
+    }
+}
+
+fn run_console(
+    console: &str,
+    drawing: &Path,
+    script: &Path,
+    workdir: &Path,
+    readonly: bool,
+    timeout_secs: u64,
+) -> Result<String, ConvertError> {
+    let mut cmd = Command::new(console);
+    cmd.arg("/i")
+        .arg(drawing)
+        .arg("/s")
+        .arg(script)
+        .current_dir(workdir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if readonly {
+        cmd.arg("/readonly");
+    }
+
+    // Isolate child and any spawned Autodesk helpers in their own process group for clean timeout kill.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| ConvertError::Failed("OSError", e.to_string()))?;
+    let pid = child.id() as libc::pid_t;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stdout_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stderr_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    unsafe {
+                        libc::killpg(pid, libc::SIGKILL);
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                unsafe {
+                    libc::killpg(pid, libc::SIGKILL);
+                }
+                let _ = child.wait();
+                return Err(ConvertError::Failed("OSError", e.to_string()));
+            }
+        }
+    };
+
+    let out_bytes = out_thread.join().unwrap_or_default();
+    let err_bytes = err_thread.join().unwrap_or_default();
+    let mut combined = String::from_utf8_lossy(&out_bytes).into_owned();
+    if !err_bytes.is_empty() {
+        combined.push_str(&String::from_utf8_lossy(&err_bytes));
+    }
+
+    let Some(status) = status else {
+        return Err(ConvertError::Failed(
+            "TimeoutExpired",
+            format!("AcCoreConsole timed out after {timeout_secs}s"),
+        ));
+    };
+
+    if !status.success() {
+        let rc = status.code().unwrap_or(-1);
+        let tail = if combined.is_empty() {
+            "(no output)".to_string()
+        } else {
+            tail_chars(&combined, 800)
+        };
+        return Err(ConvertError::Failed(
+            "RuntimeError",
+            format!("AcCoreConsole failed (rc={rc}):\n{tail}"),
+        ));
+    }
+
+    Ok(combined)
+}
+
+fn marker_regex(marker: &str) -> Regex {
+    Regex::new(&format!(r"(?m)^__CAD_{marker}=([0-9]+)\r?$")).unwrap()
+}
+
+fn layout_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?m)^__CAD_LAYOUT=([^\r\n]+)$").unwrap())
+}
+
+fn parse_readback(output: &str) -> Result<ReadbackInfo, ConvertError> {
+    let parse_num = |marker: &str| -> Result<i64, ConvertError> {
+        let re = marker_regex(marker);
+        let caps = re.captures(output).ok_or_else(|| {
+            ConvertError::Failed(
+                "RuntimeError",
+                format!("Missing {marker} in AutoCAD readback"),
+            )
+        })?;
+        caps[1].parse::<i64>().map_err(|_| {
+            ConvertError::Failed(
+                "RuntimeError",
+                format!("Invalid {marker} in AutoCAD readback"),
+            )
+        })
+    };
+
+    let insunits = parse_num("INSUNITS")?;
+    let total_entities = parse_num("TOTAL")?;
+    let model_entities = parse_num("MODEL")?;
+    let layout_count = parse_num("LAYOUT_COUNT")?;
+
+    let layouts: Vec<String> = layout_regex()
+        .captures_iter(output)
+        .map(|c| c[1].to_string())
+        .collect();
+    let names: HashSet<String> = layouts.iter().map(|n| n.to_lowercase()).collect();
+    if !names.contains("model") || names.len() as i64 != layout_count {
+        return Err(ConvertError::Failed(
+            "RuntimeError",
+            format!("Incomplete AutoCAD layout readback: {layouts:?}"),
+        ));
+    }
+
+    Ok(ReadbackInfo {
+        insunits,
+        total_entities,
+        model_entities,
+        layouts,
+    })
+}
+
+fn ascii_temp_root() -> PathBuf {
+    let td = std::env::temp_dir();
+    if td.to_str().is_some_and(|s| s.is_ascii()) {
+        td
+    } else {
+        PathBuf::from("/tmp")
+    }
+}
+
+fn move_file_cross_fs(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            fs::copy(src, dst)?;
+            let _ = fs::remove_file(src);
+            Ok(())
+        }
+    }
+}
+
+fn dxf_to_dwg(
+    src_dxf: &Path,
+    dst_dwg: &Path,
+    version: &str,
+    verify: bool,
+    timeout: u64,
+) -> Result<Map<String, Value>, ConvertError> {
+    if !has_dwg_ext(dst_dwg) {
+        return Err(ConvertError::InputOrEnv(
+            "ValueError",
+            format!("Expected a .dwg output path: {}", dst_dwg.display()),
+        ));
+    }
+
+    let src_resolved = fs::canonicalize(src_dxf).map_err(|_| {
+        ConvertError::InputOrEnv(
+            "FileNotFoundError",
+            format!("Input DXF not found: {}", src_dxf.display()),
+        )
+    })?;
+    if !src_resolved.is_file() {
+        return Err(ConvertError::InputOrEnv(
+            "FileNotFoundError",
+            format!("Input DXF not found: {}", src_resolved.display()),
+        ));
+    }
+
+    let dst_resolved = resolve_best_effort(dst_dwg);
+    if dst_resolved.exists() && same_file(&src_resolved, &dst_resolved) {
+        return Err(ConvertError::InputOrEnv(
+            "ValueError",
+            "DXF input and DWG output must be different files".to_string(),
+        ));
+    }
+    if !has_dwg_ext(&dst_resolved) {
+        return Err(ConvertError::InputOrEnv(
+            "ValueError",
+            format!(
+                "Resolved output must be a .dwg file: {}",
+                dst_resolved.display()
+            ),
+        ));
+    }
+    if dst_resolved.is_dir() {
+        return Err(ConvertError::InputOrEnv(
+            "IsADirectoryError",
+            dst_resolved.display().to_string(),
+        ));
+    }
+    if !DWG_VERSIONS.contains(&version) {
+        return Err(ConvertError::InputOrEnv(
+            "ValueError",
+            format!(
+                "Unsupported DWG version '{version}'; expected one of {:?}",
+                DWG_VERSIONS
+            ),
+        ));
+    }
+
+    let console = find_accoreconsole()?;
+
+    // Stage pure-ASCII paths inside TemporaryDirectory so CJK/spaces, existing targets,
+    // and AcCoreConsole's working-dir *.log files never touch the project directory.
+    let tmp = tempfile::Builder::new()
+        .prefix("cadmac_d2d_")
+        .tempdir_in(ascii_temp_root())
+        .map_err(|e| ConvertError::Failed("OSError", e.to_string()))?;
+    let tmp_dir = tmp.path();
+    let tmp_in = tmp_dir.join("in.dxf");
+    let tmp_out = tmp_dir.join("out.dwg");
+    let save_scr = tmp_dir.join("save.scr");
+
+    fs::copy(&src_resolved, &tmp_in).map_err(|e| ConvertError::Failed("OSError", e.to_string()))?;
+    let save_body = format!(
+        "{}(command \"_.SAVEAS\" \"{version}\" \"{}\")\n_.QUIT\n",
+        if verify { READBACK_LISP } else { "" },
+        tmp_out.to_string_lossy()
+    );
+    fs::write(&save_scr, save_body).map_err(|e| ConvertError::Failed("OSError", e.to_string()))?;
+
+    let conv_out = run_console(&console, &tmp_in, &save_scr, tmp_dir, false, timeout)?;
+    let out_meta = fs::metadata(&tmp_out).ok();
+    if !tmp_out.is_file() || out_meta.as_ref().is_none_or(|m| m.len() == 0) {
+        return Err(ConvertError::Failed(
+            "RuntimeError",
+            format!(
+                "SAVEAS did not produce DWG:\n{}",
+                tail_chars(&conv_out, 800)
+            ),
+        ));
+    }
+    let out_bytes = out_meta.unwrap().len();
+    let mut magic = [0u8; 6];
+    let mut f = File::open(&tmp_out).map_err(|e| ConvertError::Failed("OSError", e.to_string()))?;
+    let nread = f
+        .read(&mut magic)
+        .map_err(|e| ConvertError::Failed("OSError", e.to_string()))?;
+    let magic_slice = &magic[..nread];
+    if !magic_slice.starts_with(b"AC10") {
+        return Err(ConvertError::Failed(
+            "RuntimeError",
+            format!("Invalid DWG header {magic_slice:?}"),
+        ));
+    }
+
+    let magic_str: String = magic_slice
+        .iter()
+        .map(|&b| if b.is_ascii() { b as char } else { '\u{FFFD}' })
+        .collect();
+
+    let mut summary = Map::new();
+    summary.insert("version_magic".to_string(), Value::String(magic_str));
+    summary.insert("bytes".to_string(), Value::Number(out_bytes.into()));
+
+    if verify {
+        let source = parse_readback(&conv_out)?;
+        let v_scr = tmp_dir.join("verify.scr");
+        fs::write(&v_scr, format!("{READBACK_LISP}_.QUIT\n"))
+            .map_err(|e| ConvertError::Failed("OSError", e.to_string()))?;
+        let verify_out = run_console(&console, &tmp_out, &v_scr, tmp_dir, true, timeout)?;
+        let result = parse_readback(&verify_out)?;
+
+        let mut changed: Vec<&str> = Vec::new();
+        if source.insunits != result.insunits {
+            changed.push("insunits");
+        }
+        if source.total_entities != result.total_entities {
+            changed.push("total_entities");
+        }
+        if source.model_entities != result.model_entities {
+            changed.push("model_entities");
+        }
+        let src_layouts: HashSet<&str> = source.layouts.iter().map(String::as_str).collect();
+        let dst_layouts: HashSet<&str> = result.layouts.iter().map(String::as_str).collect();
+        if src_layouts != dst_layouts {
+            changed.push("layouts");
+        }
+        if !changed.is_empty() {
+            return Err(ConvertError::Failed(
+                "RuntimeError",
+                format!("DWG readback differs in {changed:?}: DXF={source:?}, DWG={result:?}"),
+            ));
+        }
+
+        summary.insert("source".to_string(), serde_json::to_value(&source).unwrap());
+        summary.insert(
+            "insunits".to_string(),
+            Value::Number(result.insunits.into()),
+        );
+        summary.insert(
+            "total_entities".to_string(),
+            Value::Number(result.total_entities.into()),
+        );
+        summary.insert(
+            "model_entities".to_string(),
+            Value::Number(result.model_entities.into()),
+        );
+        summary.insert(
+            "layouts".to_string(),
+            serde_json::to_value(&result.layouts).unwrap(),
+        );
+    }
+
+    let parent = dst_resolved.parent().ok_or_else(|| {
+        ConvertError::Failed(
+            "OSError",
+            "Destination path has no parent directory".to_string(),
+        )
+    })?;
+    fs::create_dir_all(parent).map_err(|e| ConvertError::Failed("OSError", e.to_string()))?;
+
+    // Stage on destination volume; a failed cross-volume copy leaves any existing DWG intact.
+    let staging = tempfile::Builder::new()
+        .prefix(".cadmac-")
+        .tempdir_in(parent)
+        .map_err(|e| ConvertError::Failed("OSError", e.to_string()))?;
+    let staged = staging.path().join("delivery.dwg");
+    move_file_cross_fs(&tmp_out, &staged)
+        .map_err(|e| ConvertError::Failed("OSError", e.to_string()))?;
+    fs::rename(&staged, &dst_resolved)
+        .map_err(|e| ConvertError::Failed("OSError", e.to_string()))?;
+
+    summary.insert(
+        "output".to_string(),
+        Value::String(dst_resolved.to_string_lossy().to_string()),
+    );
+    Ok(summary)
+}
+
+pub fn run(args: &[String]) -> u8 {
+    let mut input_dxf: Option<String> = None;
+    let mut output_dwg: Option<String> = None;
+    let mut version = "2018".to_string();
+    let mut no_verify = false;
+    let mut timeout: u64 = 120;
+    let mut i = 0;
+    let mut positional_only = false;
+
+    while i < args.len() {
+        let a = &args[i];
+        if !positional_only {
+            if a == "--" {
+                positional_only = true;
+                i += 1;
+                continue;
+            }
+            if a == "-h" || a == "--help" {
+                println!(
+                    "usage: ac-tools dxf-to-dwg [-h] [--version {{2000,2004,2007,2010,2013,2018,R14}}] [--no-verify] [--timeout TIMEOUT] input_dxf [output_dwg]"
+                );
+                return 0;
+            }
+            if a == "--no-verify" {
+                no_verify = true;
+                i += 1;
+                continue;
+            }
+            if a == "--version" {
+                if i + 1 >= args.len() {
+                    eprintln!("dxf-to-dwg: error: argument --version: expected one argument");
+                    return 2;
+                }
+                version = args[i + 1].clone();
+                if !DWG_VERSIONS.contains(&version.as_str()) {
+                    eprintln!(
+                        "dxf-to-dwg: error: argument --version: invalid choice: '{version}' (choose from {:?})",
+                        DWG_VERSIONS
+                    );
+                    return 2;
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(val) = a.strip_prefix("--version=") {
+                version = val.to_string();
+                if !DWG_VERSIONS.contains(&version.as_str()) {
+                    eprintln!(
+                        "dxf-to-dwg: error: argument --version: invalid choice: '{version}' (choose from {:?})",
+                        DWG_VERSIONS
+                    );
+                    return 2;
+                }
+                i += 1;
+                continue;
+            }
+            if a == "--timeout" {
+                if i + 1 >= args.len() {
+                    eprintln!("dxf-to-dwg: error: argument --timeout: expected one argument");
+                    return 2;
+                }
+                match args[i + 1].parse::<u64>() {
+                    Ok(v) if v > 0 => timeout = v,
+                    _ => {
+                        eprintln!(
+                            "dxf-to-dwg: error: argument --timeout: invalid positive int value: '{}'",
+                            args[i + 1]
+                        );
+                        return 2;
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(val) = a.strip_prefix("--timeout=") {
+                match val.parse::<u64>() {
+                    Ok(v) if v > 0 => timeout = v,
+                    _ => {
+                        eprintln!(
+                            "dxf-to-dwg: error: argument --timeout: invalid positive int value: '{val}'"
+                        );
+                        return 2;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            if a.starts_with('-') {
+                eprintln!("dxf-to-dwg: error: unrecognized arguments: {a}");
+                return 2;
+            }
+        }
+        if input_dxf.is_none() {
+            input_dxf = Some(a.clone());
+        } else if output_dwg.is_none() {
+            output_dwg = Some(a.clone());
+        } else {
+            eprintln!("dxf-to-dwg: error: unrecognized arguments: {a}");
+            return 2;
+        }
+        i += 1;
+    }
+
+    let Some(input_dxf) = input_dxf else {
+        eprintln!("dxf-to-dwg: error: the following arguments are required: input_dxf");
+        return 2;
+    };
+
+    let src_path = PathBuf::from(&input_dxf);
+    let dst_path = match output_dwg {
+        Some(p) => PathBuf::from(p),
+        None => src_path.with_extension("dwg"),
+    };
+
+    let (result, code) = match dxf_to_dwg(&src_path, &dst_path, &version, !no_verify, timeout) {
+        Ok(mut info) => {
+            info.insert("status".to_string(), Value::String("ok".to_string()));
+            info.insert("verified".to_string(), Value::Bool(!no_verify));
+            (Value::Object(info), 0)
+        }
+        Err(ConvertError::InputOrEnv(kind, msg)) => {
+            let mut m = Map::new();
+            m.insert("status".to_string(), Value::String("error".to_string()));
+            m.insert(
+                "reason".to_string(),
+                Value::String(format!("{kind}: {msg}")),
+            );
+            (Value::Object(m), 2)
+        }
+        Err(ConvertError::Failed(kind, msg)) => {
+            let mut m = Map::new();
+            m.insert("status".to_string(), Value::String("failed".to_string()));
+            m.insert(
+                "reason".to_string(),
+                Value::String(format!("{kind}: {msg}")),
+            );
+            (Value::Object(m), 1)
+        }
+    };
+
+    println!("{}", serde_json::to_string_pretty(&result).unwrap());
+    code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use tempfile::TempDir;
+
+    #[test]
+    fn parse_readback_valid_and_invalid() {
+        let ok = "__CAD_INSUNITS=4\n__CAD_TOTAL=3\n__CAD_MODEL=2\n__CAD_LAYOUT=Model\n__CAD_LAYOUT=图纸一\n__CAD_LAYOUT_COUNT=2\n";
+        let info = parse_readback(ok).unwrap();
+        assert_eq!(info.insunits, 4);
+        assert_eq!(info.total_entities, 3);
+        assert_eq!(info.model_entities, 2);
+        assert_eq!(info.layouts, vec!["Model", "图纸一"]);
+
+        assert!(parse_readback("").is_err());
+        assert!(parse_readback(&ok.replace("__CAD_LAYOUT=图纸一\n", "")).is_err());
+    }
+
+    #[test]
+    fn timeout_kills_process_group() {
+        let dir = TempDir::new().unwrap();
+        let script = dir.path().join("hang.sh");
+        fs::write(&script, "#!/bin/sh\nsleep 30 &\nsleep 30\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let start = Instant::now();
+        let res = run_console(
+            script.to_str().unwrap(),
+            dir.path(),
+            dir.path(),
+            dir.path(),
+            true,
+            1,
+        );
+        assert!(res.is_err());
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn rejects_invalid_destinations_before_console_lookup() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("project.dxf");
+        fs::write(&src, b"DXF").unwrap();
+        let hardlink = dir.path().join("alias.dwg");
+        fs::hard_link(&src, &hardlink).unwrap();
+        let symlink = dir.path().join("link.dwg");
+        std::os::unix::fs::symlink(&src, &symlink).unwrap();
+        let subdir = dir.path().join("dir.dwg");
+        fs::create_dir(&subdir).unwrap();
+        let bad_ext = dir.path().join("bad.pdf");
+
+        for dst in [&src, &hardlink, &symlink, &subdir, &bad_ext] {
+            let err = dxf_to_dwg(&src, dst, "2018", true, 10).unwrap_err();
+            assert!(matches!(err, ConvertError::InputOrEnv(_, _)));
+        }
+    }
+}

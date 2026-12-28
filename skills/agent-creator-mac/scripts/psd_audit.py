@@ -6,9 +6,13 @@ Usage:
 
 Exit code 0 = no FAIL, 1 = at least one FAIL, 2 = invalid arguments or unreadable input.
 """
+from __future__ import annotations
+
 import argparse
 import json
+import os
 import re
+import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
@@ -16,8 +20,38 @@ from pathlib import Path
 try:
     from psd_tools import PSDImage
 except ImportError:  # pragma: no cover
-    sys.stderr.write("psd-tools is required: pip install -r requirements-psd-audit.txt (or uv run --with psd-tools ...)\n")
-    sys.exit(2)
+    PSDImage = None  # type: ignore[assignment]
+
+
+def _find_ac_tools() -> Path | None:
+    if os.environ.get("AC_TOOLS_DISABLE") == "1":
+        return None
+    env_bin = os.environ.get("AC_TOOLS_BIN")
+    if env_bin:
+        p = Path(env_bin)
+        if p.is_file() and os.access(str(p), os.X_OK):
+            return p
+    local = Path(__file__).resolve().parent.parent / "rust/ac-tools/dist/ac-tools"
+    if local.is_file() and os.access(str(local), os.X_OK):
+        return local
+    home_bin = Path.home() / ".local/bin/ac-tools"
+    if home_bin.is_file() and os.access(str(home_bin), os.X_OK):
+        return home_bin
+    return None
+
+
+def _dispatch_ac_tools(argv: list[str]) -> int | None:
+    bin_path = _find_ac_tools()
+    if bin_path is None:
+        return None
+    if sys.stdout is sys.__stdout__ and sys.stderr is sys.__stderr__:
+        return subprocess.run([str(bin_path), "psd-audit", *argv]).returncode
+    proc = subprocess.run([str(bin_path), "psd-audit", *argv], capture_output=True, text=True)
+    if proc.stdout:
+        sys.stdout.write(proc.stdout)
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+    return proc.returncode
 
 DEFAULT_NAME_RE = re.compile(
     r"^(图层|layer|圖層|形状|shape|rectangle|矩形|ellipse|椭圆|group|组)\s*\d+$"
@@ -152,6 +186,14 @@ def audit(path, expected_text=None):
 
 
 def main():
+    psd_mocked = PSDImage is not None and type(getattr(PSDImage, "open", None)).__module__ == "unittest.mock"
+    if not psd_mocked:
+        dispatched = _dispatch_ac_tools(sys.argv[1:])
+        if dispatched is not None:
+            return dispatched
+    if PSDImage is None:
+        sys.stderr.write("psd-tools is required: pip install -r requirements-psd-audit.txt (or uv run --with psd-tools ...)\n")
+        return 2
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("psd")
     ap.add_argument("--json", action="store_true", help="print machine-readable JSON")

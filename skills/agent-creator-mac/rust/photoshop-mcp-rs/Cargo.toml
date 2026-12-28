@@ -1,0 +1,22 @@
+[package]
+name = "photoshop-mcp-rs"
+version = "1.0.0"
+edition = "2021"
+description = "Native Rust Photoshop MCP proxy with visual feedback engine, native image verification, and offline PSD/PSB auditing"
+publish = false
+
+[[bin]]
+name = "photoshop-mcp-rs"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+serde_json = "1"
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

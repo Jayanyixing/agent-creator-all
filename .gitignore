@@ -4,5 +4,7 @@
 /skills/agent-creator-mac/mcp/autocad/bridge/dist/
 /skills/agent-creator-mac/mcp/sketchup/target/
 /skills/agent-creator-mac/mcp/sketchup/dist/
+/skills/agent-creator-mac/rust/*/target/
+/skills/agent-creator-mac/rust/*/dist/
 __pycache__/
 *.pyc

@@ -1,0 +1,129 @@
+//! Pure native Rust white-paper DXF preview renderer (`.png` via tiny-skia and `.svg` vector).
+
+pub mod font;
+pub mod raster;
+pub mod scene;
+pub mod svg;
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+
+use crate::dxf::summary::load_cached;
+use crate::render::raster::render_scene_png_file;
+use crate::render::scene::build_scene;
+use crate::render::svg::render_scene_svg_file;
+
+fn random_hex8() -> String {
+    format!("{:08x}", fastrand::u32(..))
+}
+
+#[derive(Debug, Clone)]
+pub struct PreviewOptions {
+    pub layout: String,
+    pub mono: bool,
+    pub dpi: u32,
+    pub width_in: f64,
+    pub height_in: f64,
+    pub stroke_px: f64,
+    pub display_px: f64,
+}
+
+impl Default for PreviewOptions {
+    fn default() -> Self {
+        Self {
+            layout: "Model".to_string(),
+            mono: false,
+            dpi: 150,
+            width_in: 16.0,
+            height_in: 12.0,
+            stroke_px: 1.4,
+            display_px: 800.0,
+        }
+    }
+}
+
+/// Render `dxf_path` (ModelSpace or any named PaperSpace layout) to `.png` or `.svg`.
+/// Matches `render.py`'s JSON response contract 100%.
+pub fn preview(dxf_path: &str, output_path: &str, opts: &PreviewOptions) -> Value {
+    match preview_inner(dxf_path, output_path, opts) {
+        Ok(v) => v,
+        Err(e) => json!({ "ok": false, "error": e }),
+    }
+}
+
+fn preview_inner(
+    dxf_path: &str,
+    output_path: &str,
+    opts: &PreviewOptions,
+) -> Result<Value, String> {
+    let src = Path::new(dxf_path);
+    if !src.is_file() {
+        return Err(format!("DXF file not found: {dxf_path}"));
+    }
+    if src
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("dwg"))
+    {
+        return Err(
+            "drawing_preview expects a .dxf file; convert DWG first with autocad_convert."
+                .to_string(),
+        );
+    }
+
+    let out_path: PathBuf = if output_path.trim().is_empty() {
+        let preview_dir = env::temp_dir().join("cadmcp_previews");
+        fs::create_dir_all(&preview_dir)
+            .map_err(|e| format!("Failed to create preview dir: {e}"))?;
+        let stem = src
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("preview");
+        preview_dir.join(format!("{stem}_{}.png", random_hex8()))
+    } else {
+        PathBuf::from(output_path)
+    };
+
+    let ext = out_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if ext != "png" && ext != "svg" {
+        let suffix = if ext.is_empty() {
+            String::new()
+        } else {
+            format!(".{ext}")
+        };
+        return Err(format!(
+            "unknown preview format: '{suffix}' (use .png or .svg)"
+        ));
+    }
+
+    let doc = load_cached(src)?;
+    let scene = build_scene(&doc, &opts.layout, opts.mono)?;
+
+    let written = if ext == "svg" {
+        render_scene_svg_file(&scene, &out_path, opts.stroke_px, opts.display_px)?
+    } else {
+        render_scene_png_file(&scene, &out_path, opts.width_in, opts.height_in, opts.dpi)?
+    };
+
+    let bytes = fs::metadata(&written)
+        .map(|m| m.len())
+        .map_err(|e| format!("Failed to stat written preview '{written}': {e}"))?;
+
+    Ok(json!({
+        "ok": true,
+        "path": written,
+        "format": ext,
+        "layout": scene.layout_name,
+        "mono": opts.mono,
+        "bytes": bytes,
+    }))
+}

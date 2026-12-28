@@ -30,6 +30,7 @@ use crate::ffi::{
     SUTransformation, SUTypedValueRef, SUVector3D, SketchUpApi, SuMeshHelperGuard,
     SuTextureWriterGuard, SuTypedValueGuard, SU_ERROR_NONE,
 };
+use crate::version::check_expected_version;
 
 const INCH_TO_MM: f64 = 25.4;
 const INCH_TO_M: f64 = 0.0254;
@@ -61,7 +62,7 @@ fn vec_round(v: SUVector3D, decimals: i32) -> Value {
 }
 
 /// Resolve a possibly non-existent path by canonicalizing its existing ancestor.
-fn normalize_path_best_effort(p: &Path) -> PathBuf {
+pub fn normalize_path_best_effort(p: &Path) -> PathBuf {
     if let Ok(c) = fs::canonicalize(p) {
         return c;
     }
@@ -208,6 +209,404 @@ fn write_bytes_safe(
             .map_err(|e| format!("Failed to publish '{}': {e}", dst.display()))?;
     }
     Ok(normalize_path_best_effort(dst))
+}
+
+/// Validate PNG bytes strictly by checking the 8-byte signature, decoding header & full image
+/// frame with CRC verification, and finishing through `IEND`.
+pub fn validate_png_bytes(bytes: &[u8]) -> Result<(u32, u32), String> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < PNG_SIG.len() || &bytes[..8] != PNG_SIG {
+        return Err("Missing PNG signature".to_string());
+    }
+    let decoder = png::Decoder::new(Cursor::new(bytes));
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| format!("Invalid PNG header/chunks: {e}"))?;
+    let info = reader.info();
+    if info.width == 0 || info.height == 0 {
+        return Err("PNG has zero width or height".to_string());
+    }
+    let buf_size = reader.output_buffer_size();
+    if buf_size == 0 || buf_size > 128 * 1024 * 1024 {
+        return Err(format!("Unsupported PNG decoded buffer size: {buf_size}"));
+    }
+    let mut buf = vec![0u8; buf_size];
+    let frame = reader
+        .next_frame(&mut buf)
+        .map_err(|e| format!("Corrupt PNG image data: {e}"))?;
+    if frame.width == 0 || frame.height == 0 {
+        return Err("Decoded PNG frame has zero dimensions".to_string());
+    }
+    reader
+        .finish()
+        .map_err(|e| format!("Corrupt or truncated PNG trailing chunks/IEND: {e}"))?;
+    Ok((frame.width, frame.height))
+}
+
+/// Validate JPEG bytes strictly by checking SOI magic and performing a full entropy/frame decode.
+pub fn validate_jpeg_bytes(bytes: &[u8]) -> Result<(u16, u16), String> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return Err("Missing JPEG SOI signature".to_string());
+    }
+    let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(bytes));
+    let pixels = decoder
+        .decode()
+        .map_err(|e| format!("Corrupt JPEG image data: {e}"))?;
+    let info = decoder
+        .info()
+        .ok_or_else(|| "JPEG missing frame metadata".to_string())?;
+    if info.width == 0 || info.height == 0 || pixels.is_empty() {
+        return Err("Decoded JPEG frame is empty".to_string());
+    }
+    Ok((info.width, info.height))
+}
+
+fn ensure_dir_tracking(dir: &Path, created: &mut Vec<PathBuf>) -> Result<(), String> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    if let Ok(meta) = fs::metadata(dir) {
+        if meta.is_dir() {
+            return Ok(());
+        }
+        return Err(format!(
+            "Target directory '{}' exists and is not a directory",
+            dir.display()
+        ));
+    }
+    if fs::symlink_metadata(dir).is_ok() {
+        return Err(format!(
+            "Target directory '{}' exists as a broken symlink or non-directory",
+            dir.display()
+        ));
+    }
+    let mut missing = Vec::new();
+    let mut cur = dir;
+    while !cur.as_os_str().is_empty() && fs::symlink_metadata(cur).is_err() {
+        missing.push(cur.to_path_buf());
+        match cur.parent() {
+            Some(p) if !p.as_os_str().is_empty() => cur = p,
+            _ => break,
+        }
+    }
+    for d in missing.into_iter().rev() {
+        fs::create_dir(&d)
+            .map_err(|e| format!("Failed to create directory '{}': {e}", d.display()))?;
+        created.push(d);
+    }
+    Ok(())
+}
+
+/// Pre-validate and transactionally publish a batch of `(staged_src, final_dst)` files into
+/// `dest_root`.
+///
+/// Guarantees:
+/// - Pre-checks EVERY destination path and ancestor BEFORE modifying a single byte in `dest_root`.
+/// - Always rejects existing directories (or symlinks to directories) even when `overwrite=true`.
+/// - When `overwrite=false`, fails cleanly if ANY target already exists, modifying zero files.
+/// - When `overwrite=true`, backs up existing targets into a same-volume rollback directory before
+///   replacing; if ANY publish step fails, restores every backed-up file and removes newly placed
+///   files/directories.
+pub fn publish_staged_files_transactionally(
+    staged_pairs: &[(PathBuf, PathBuf)],
+    dest_root: &Path,
+    src_guard: Option<&Path>,
+    overwrite: bool,
+) -> Result<(), String> {
+    publish_staged_files_with_hook(staged_pairs, dest_root, src_guard, overwrite, |_| Ok(()))
+}
+
+pub(crate) fn publish_staged_files_with_hook<F>(
+    staged_pairs: &[(PathBuf, PathBuf)],
+    dest_root: &Path,
+    src_guard: Option<&Path>,
+    overwrite: bool,
+    mut before_commit_idx: F,
+) -> Result<(), String>
+where
+    F: FnMut(usize) -> Result<(), String>,
+{
+    if staged_pairs.is_empty() {
+        return Err("No staged files to publish".to_string());
+    }
+
+    // Phase 1: Comprehensive pre-flight validation with ZERO writes to dest_root.
+    if fs::symlink_metadata(dest_root).is_ok() {
+        let is_dir = fs::metadata(dest_root).map(|m| m.is_dir()).unwrap_or(false);
+        if !is_dir {
+            return Err(format!(
+                "Output folder '{}' exists and is not a directory",
+                dest_root.display()
+            ));
+        }
+    }
+
+    let norm_root = normalize_path_best_effort(dest_root);
+    let mut seen_dsts: HashSet<PathBuf> = HashSet::new();
+    let mut conflicts: Vec<String> = Vec::new();
+
+    for (src, dst) in staged_pairs {
+        let src_meta = fs::metadata(src)
+            .map_err(|e| format!("Staged file '{}' is missing: {e}", src.display()))?;
+        if !src_meta.is_file() {
+            return Err(format!(
+                "Staged path '{}' is not a regular file",
+                src.display()
+            ));
+        }
+        let norm_dst = normalize_path_best_effort(dst);
+        if !seen_dsts.insert(norm_dst) {
+            return Err(format!(
+                "Duplicate publish target detected: '{}'",
+                dst.display()
+            ));
+        }
+        if let Some(guard) = src_guard {
+            if paths_refer_to_same_file(guard, dst) {
+                return Err(format!(
+                    "Refusing to overwrite input file '{}' via target '{}'",
+                    guard.display(),
+                    dst.display()
+                ));
+            }
+        }
+
+        // Verify no existing ancestor between dest_root and dst.parent() is a non-directory.
+        let mut cur = dst.parent();
+        while let Some(anc) = cur {
+            if anc.as_os_str().is_empty() || normalize_path_best_effort(anc) == norm_root {
+                break;
+            }
+            if fs::symlink_metadata(anc).is_ok() {
+                let is_dir = fs::metadata(anc).map(|m| m.is_dir()).unwrap_or(false);
+                if !is_dir {
+                    return Err(format!(
+                        "Destination parent '{}' exists and is not a directory",
+                        anc.display()
+                    ));
+                }
+            }
+            cur = anc.parent();
+        }
+
+        if let Ok(smeta) = fs::symlink_metadata(dst) {
+            if smeta.is_dir() {
+                return Err(format!(
+                    "Target path '{}' is an existing directory; refusing to overwrite",
+                    dst.display()
+                ));
+            }
+            if smeta.file_type().is_symlink()
+                && fs::metadata(dst).map(|m| m.is_dir()).unwrap_or(false)
+            {
+                return Err(format!(
+                    "Target path '{}' is a symlink to a directory; refusing to overwrite",
+                    dst.display()
+                ));
+            }
+            if !overwrite {
+                conflicts.push(dst.display().to_string());
+            }
+        }
+    }
+
+    if !overwrite && !conflicts.is_empty() {
+        return Err(format!(
+            "Export aborted (overwrite=false): target file(s) already exist: {}",
+            conflicts.join(", ")
+        ));
+    }
+
+    // Phase 2: Stage copies onto the destination volume + prepare rollback directory.
+    let mut created_dirs: Vec<PathBuf> = Vec::new();
+    let cleanup_dirs = |dirs: &[PathBuf]| {
+        for d in dirs.iter().rev() {
+            let _ = fs::remove_dir(d);
+        }
+    };
+
+    if let Err(e) = ensure_dir_tracking(dest_root, &mut created_dirs) {
+        cleanup_dirs(&created_dirs);
+        return Err(e);
+    }
+
+    let tx_dir = match TempDir::new_in(dest_root) {
+        Ok(d) => d,
+        Err(e) => {
+            cleanup_dirs(&created_dirs);
+            return Err(format!(
+                "Failed to create transaction dir in '{}': {e}",
+                dest_root.display()
+            ));
+        }
+    };
+    let stage_dir = tx_dir.path().join("stage");
+    let backup_dir = tx_dir.path().join("backup");
+    if let Err(e) = fs::create_dir_all(&stage_dir).and_then(|()| fs::create_dir_all(&backup_dir)) {
+        drop(tx_dir);
+        cleanup_dirs(&created_dirs);
+        return Err(format!("Failed to initialize transaction subdirs: {e}"));
+    }
+
+    // Copy all staged payloads onto the destination volume BEFORE touching any real target.
+    for (idx, (src, _)) in staged_pairs.iter().enumerate() {
+        let same_vol = stage_dir.join(format!("item_{idx}"));
+        if let Err(e) = fs::copy(src, &same_vol) {
+            drop(tx_dir);
+            cleanup_dirs(&created_dirs);
+            return Err(format!(
+                "Failed to stage '{}' onto destination volume: {e}",
+                src.display()
+            ));
+        }
+    }
+
+    // Ensure all intermediate target subdirectories exist.
+    for (_, dst) in staged_pairs {
+        if let Some(parent) = dst.parent() {
+            if let Err(e) = ensure_dir_tracking(parent, &mut created_dirs) {
+                drop(tx_dir);
+                cleanup_dirs(&created_dirs);
+                return Err(e);
+            }
+        }
+    }
+
+    // Phase 3: Commit with full backup + rollback on any failure.
+    let mut moved_backups: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut placed_new: Vec<PathBuf> = Vec::new();
+    let mut replaced_existing: Vec<PathBuf> = Vec::new();
+
+    let rollback = |placed_new: &[PathBuf],
+                    replaced_existing: &[PathBuf],
+                    moved_backups: &[(PathBuf, PathBuf)],
+                    created_dirs: &[PathBuf]| {
+        for p in placed_new.iter().rev() {
+            let _ = fs::remove_file(p);
+        }
+        for p in replaced_existing.iter().rev() {
+            let _ = fs::remove_file(p);
+        }
+        for (bak, orig_dst) in moved_backups.iter().rev() {
+            if fs::rename(bak, orig_dst).is_err() {
+                let _ = fs::copy(bak, orig_dst);
+                let _ = fs::remove_file(bak);
+            }
+        }
+        cleanup_dirs(created_dirs);
+    };
+
+    for (idx, (_, dst)) in staged_pairs.iter().enumerate() {
+        if let Err(e) = before_commit_idx(idx) {
+            rollback(
+                &placed_new,
+                &replaced_existing,
+                &moved_backups,
+                &created_dirs,
+            );
+            return Err(format!("{e} (destination rolled back cleanly)"));
+        }
+
+        let same_vol = stage_dir.join(format!("item_{idx}"));
+        if !overwrite {
+            let link_res = fs::hard_link(&same_vol, dst);
+            if let Err(link_err) = link_res {
+                if fs::symlink_metadata(dst).is_ok() {
+                    rollback(
+                        &placed_new,
+                        &replaced_existing,
+                        &moved_backups,
+                        &created_dirs,
+                    );
+                    return Err(format!(
+                        "{} already exists (overwrite=false; destination rolled back cleanly).",
+                        dst.display()
+                    ));
+                }
+                // Fallback for filesystems without hard links (e.g. exFAT): O_CREAT|O_EXCL copy.
+                let fallback_res = (|| -> std::io::Result<()> {
+                    let mut src_f = File::open(&same_vol)?;
+                    let mut dst_f = OpenOptions::new().write(true).create_new(true).open(dst)?;
+                    std::io::copy(&mut src_f, &mut dst_f)?;
+                    dst_f.sync_all()
+                })();
+                if let Err(fb_err) = fallback_res {
+                    rollback(
+                        &placed_new,
+                        &replaced_existing,
+                        &moved_backups,
+                        &created_dirs,
+                    );
+                    return Err(format!(
+                        "Failed to create '{}': {link_err}; fallback failed: {fb_err} (destination rolled back cleanly)",
+                        dst.display()
+                    ));
+                }
+            }
+            placed_new.push(dst.clone());
+        } else {
+            match fs::symlink_metadata(dst) {
+                Ok(m) => {
+                    if m.is_dir() {
+                        rollback(
+                            &placed_new,
+                            &replaced_existing,
+                            &moved_backups,
+                            &created_dirs,
+                        );
+                        return Err(format!(
+                            "Target path '{}' became a directory during publish (destination rolled back cleanly)",
+                            dst.display()
+                        ));
+                    }
+                    let bak = backup_dir.join(format!("bak_{idx}"));
+                    if let Err(e) = fs::rename(dst, &bak) {
+                        rollback(
+                            &placed_new,
+                            &replaced_existing,
+                            &moved_backups,
+                            &created_dirs,
+                        );
+                        return Err(format!(
+                            "Failed to back up existing '{}': {e} (destination rolled back cleanly)",
+                            dst.display()
+                        ));
+                    }
+                    moved_backups.push((bak, dst.clone()));
+                    if let Err(e) = fs::rename(&same_vol, dst) {
+                        rollback(
+                            &placed_new,
+                            &replaced_existing,
+                            &moved_backups,
+                            &created_dirs,
+                        );
+                        return Err(format!(
+                            "Failed to publish '{}': {e} (destination rolled back cleanly)",
+                            dst.display()
+                        ));
+                    }
+                    replaced_existing.push(dst.clone());
+                }
+                Err(_) => {
+                    if let Err(e) = fs::rename(&same_vol, dst) {
+                        rollback(
+                            &placed_new,
+                            &replaced_existing,
+                            &moved_backups,
+                            &created_dirs,
+                        );
+                        return Err(format!(
+                            "Failed to publish '{}': {e} (destination rolled back cleanly)",
+                            dst.display()
+                        ));
+                    }
+                    placed_new.push(dst.clone());
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn publish_file(src: &Path, dst: &Path, overwrite: bool) -> Result<(), String> {
@@ -440,66 +839,26 @@ pub fn read_skp_header_version(path: &Path) -> Option<String> {
         .map(String::from)
 }
 
-fn check_expected_version(expected: &str, header: &Value, format_family: &str) -> (bool, String) {
-    let want = expected
-        .trim()
-        .to_ascii_lowercase()
-        .trim_start_matches("version_")
-        .trim_start_matches("su")
-        .trim_start_matches('v')
-        .to_string();
-    let major = header.get("major").and_then(|v| v.as_i64());
-    let year = header.get("release_year").and_then(|v| v.as_i64());
-    let vraw = header
-        .get("version_raw")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
-
-    if matches!(want.as_str(), "2021+" | "versionless" | "zip" | "current") {
-        let ok = format_family == "versionless_zip" && major.is_some_and(|m| m >= 21);
-        return (
-            ok,
-            format!("expected versionless 2021+ SKP, got {vraw} ({format_family})"),
-        );
-    }
-    let Ok(n) = want.parse::<i64>() else {
-        return (
-            false,
-            format!("unrecognized expected_version value '{expected}'"),
-        );
-    };
-    let want_year = if (13..=99).contains(&n) { 2000 + n } else { n };
-    if want_year >= 2021 {
-        let ok = format_family == "versionless_zip"
-            && ((want_year == 2021 && major.is_some_and(|m| m >= 21)) || year == Some(want_year));
-        return (
-            ok,
-            format!(
-                "expected SketchUp {want_year} (versionless_zip), got {} ({vraw}, {format_family})",
-                year.map(|y| y.to_string())
-                    .unwrap_or_else(|| "unknown".into())
-            ),
-        );
-    }
-    let ok = format_family == "legacy_binary" && year == Some(want_year);
-    (
-        ok,
-        format!(
-            "expected SketchUp {want_year} (legacy_binary), got {} ({vraw}, {format_family})",
-            year.map(|y| y.to_string())
-                .unwrap_or_else(|| "unknown".into())
-        ),
-    )
-}
-
-/// Pure read-only container & header audit for `.skp` files.
-/// Cross-validates header major version against ZIP container presence and enforces
-/// `require_thumbnail` strictly as FAIL when absent.
+/// Pure read-only container & header audit for `.skp` files (container-only scope).
+/// Cross-validates header major version against ZIP container presence, validates embedded
+/// thumbnail PNG decoding, and enforces `require_thumbnail` strictly as FAIL when absent.
 pub fn audit_skp_container(
     path: &Path,
     expected_version: Option<&str>,
     min_bytes: usize,
     require_thumbnail: bool,
+) -> Result<Value, String> {
+    audit_skp_with_options(path, expected_version, min_bytes, require_thumbnail, false)
+}
+
+/// Container & header audit for `.skp` files with optional `SketchUpAPI.framework` SDK
+/// readability verification (`verify_sdk=true`).
+pub fn audit_skp_with_options(
+    path: &Path,
+    expected_version: Option<&str>,
+    min_bytes: usize,
+    require_thumbnail: bool,
+    verify_sdk: bool,
 ) -> Result<Value, String> {
     let raw = fs::read(path).map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
     let size = raw.len();
@@ -508,6 +867,7 @@ pub fn audit_skp_container(
     let sha256 = hex::encode(hasher.finalize());
     let header = parse_skp_header(&raw[..size.min(512)]);
     let header_major = header.get("major").and_then(|v| v.as_i64());
+    let header_release_year = header.get("release_year").and_then(|v| v.as_i64());
 
     let mut checks: Vec<Value> = Vec::new();
     let mut add = |status: &str, code: &str, msg: String| {
@@ -546,15 +906,39 @@ pub fn audit_skp_container(
         );
     }
 
+    if header_major.is_none() || header_release_year.is_none() {
+        add(
+            "FAIL",
+            "invalid_version",
+            "Missing or unparseable SketchUp build version field in header".into(),
+        );
+    } else {
+        add(
+            "PASS",
+            "version",
+            format!(
+                "Parsed SketchUp header version {} (release {})",
+                header
+                    .get("version_raw")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown"),
+                header_release_year.unwrap_or(0)
+            ),
+        );
+    }
+
     let search_len = size.min(4096);
     let pk_offset = raw[..search_len]
         .windows(4)
         .position(|w| w == b"PK\x03\x04");
     let header_expects_zip = header_major.is_some_and(|m| m >= 21);
-    let format_family = match (pk_offset.is_some(), header_expects_zip) {
-        (true, _) => "versionless_zip",
-        (false, true) => "corrupt_missing_zip",
-        (false, false) => "legacy_binary",
+    let header_expects_legacy = header_major.is_some_and(|m| m < 21);
+    let format_family = match (pk_offset.is_some(), header_major) {
+        (true, Some(m)) if m >= 21 => "versionless_zip",
+        (true, Some(_)) => "corrupt_unexpected_zip",
+        (true, None) => "versionless_zip",
+        (false, Some(m)) if m >= 21 => "corrupt_missing_zip",
+        (false, _) => "legacy_binary",
     };
 
     let mut container = Map::new();
@@ -562,6 +946,16 @@ pub fn audit_skp_container(
 
     if let Some(off) = pk_offset {
         container.insert("zip_offset".into(), json!(off));
+        if header_expects_legacy {
+            add(
+                "FAIL",
+                "container_version_mismatch",
+                format!(
+                    "SketchUp <=2020 header (major {}) must use legacy_binary container, but a ZIP archive was found at offset {off}",
+                    header_major.unwrap_or(0)
+                ),
+            );
+        }
         match ZipArchive::new(Cursor::new(&raw[off..])) {
             Ok(mut zf) => {
                 let entry_count = zf.len();
@@ -656,19 +1050,34 @@ pub fn audit_skp_container(
                     container.insert("thumbnail_bytes".into(), json!(thumb_bytes.len()));
                     if thumb_bytes.is_empty() {
                         add(
-                            if require_thumbnail { "FAIL" } else { "WARN" },
-                            "empty_thumbnail",
+                            "FAIL",
+                            "corrupt_thumbnail",
                             format!("Embedded thumbnail entry {tn} is empty"),
                         );
                     } else {
-                        add(
-                            "PASS",
-                            "thumbnail",
-                            format!(
-                                "Embedded thumbnail found ({tn}, {} bytes)",
-                                thumb_bytes.len()
-                            ),
-                        );
+                        match validate_png_bytes(&thumb_bytes) {
+                            Ok((w, h)) => {
+                                container.insert("thumbnail_dimensions".into(), json!([w, h]));
+                                add(
+                                    "PASS",
+                                    "thumbnail",
+                                    format!(
+                                        "Embedded thumbnail valid PNG ({tn}, {w}x{h}, {} bytes)",
+                                        thumb_bytes.len()
+                                    ),
+                                );
+                            }
+                            Err(e) => {
+                                add(
+                                    "FAIL",
+                                    "corrupt_thumbnail",
+                                    format!(
+                                        "Embedded thumbnail {tn} ({} bytes) failed PNG decode: {e}",
+                                        thumb_bytes.len()
+                                    ),
+                                );
+                            }
+                        }
                     }
                 } else if require_thumbnail {
                     add(
@@ -718,6 +1127,13 @@ pub fn audit_skp_container(
                 "Legacy binary SKP body after header is empty or all-zero bytes".into(),
             );
         }
+        if !verify_sdk {
+            add(
+                "WARN",
+                "legacy_unverified_body",
+                "Legacy <=2020 binary SKP body integrity cannot be verified by container inspection alone; pass --verify-sdk to open via SketchUpAPI.framework".into(),
+            );
+        }
         if require_thumbnail {
             add(
                 "FAIL",
@@ -732,6 +1148,44 @@ pub fn audit_skp_container(
         add(if ok { "PASS" } else { "FAIL" }, "expected_version", detail);
     }
 
+    if verify_sdk {
+        match SketchUpApi::global().and_then(|api| {
+            let guard = api.open_model(path)?;
+            unsafe {
+                let mut v_maj: c_int = 0;
+                let mut v_min: c_int = 0;
+                let mut v_build: c_int = 0;
+                let _ = (api.SUModelGetVersion)(guard.model, &mut v_maj, &mut v_min, &mut v_build);
+                let mut stats = SUModelStatistics::default();
+                let _ = (api.SUModelGetStatistics)(guard.model, &mut stats);
+                Ok((
+                    format!("{v_maj}.{v_min}.{v_build}"),
+                    stats.entity_counts[1],
+                    stats.entity_counts[0],
+                ))
+            }
+        }) {
+            Ok((model_ver, faces, edges)) => {
+                container.insert("sdk_verified".into(), json!(true));
+                add(
+                    "PASS",
+                    "sdk_readability",
+                    format!(
+                        "SketchUpAPI.framework opened model successfully (model {model_ver}, {faces} faces, {edges} edges)"
+                    ),
+                );
+            }
+            Err(e) => {
+                container.insert("sdk_verified".into(), json!(false));
+                add(
+                    "FAIL",
+                    "sdk_readability",
+                    format!("SketchUpAPI.framework failed to open model: {e}"),
+                );
+            }
+        }
+    }
+
     let fail_count = checks
         .iter()
         .filter(|c| c.get("status").and_then(|s| s.as_str()) == Some("FAIL"))
@@ -742,9 +1196,15 @@ pub fn audit_skp_container(
         .count();
     let pass_count = checks.len() - fail_count - warn_count;
     let abs_path = normalize_path_best_effort(path);
+    let verification_scope = if verify_sdk {
+        "container_and_sdk"
+    } else {
+        "container_only"
+    };
 
     Ok(json!({
         "ok": fail_count == 0,
+        "verification_scope": verification_scope,
         "path": abs_path.to_string_lossy(),
         "size_bytes": size,
         "sha256": sha256,
@@ -808,6 +1268,8 @@ pub fn headless_extract_thumbnail(
     if thumb_bytes.is_empty() {
         return Err(format!("Embedded thumbnail '{thumb_entry}' is empty"));
     }
+    let (w, h) = validate_png_bytes(&thumb_bytes)
+        .map_err(|e| format!("Embedded thumbnail '{thumb_entry}' is corrupt PNG: {e}"))?;
 
     let written = write_bytes_safe(Some(path), output_path, &thumb_bytes, overwrite)?;
     Ok(json!({
@@ -816,7 +1278,8 @@ pub fn headless_extract_thumbnail(
         "source": normalize_path_best_effort(path).to_string_lossy(),
         "thumbnail_entry": thumb_entry,
         "output_path": written.to_string_lossy(),
-        "size_bytes": thumb_bytes.len()
+        "size_bytes": thumb_bytes.len(),
+        "dimensions": [w, h]
     }))
 }
 
@@ -1358,10 +1821,22 @@ pub fn headless_info(
     path: &Path,
     expected_version: Option<&str>,
     require_thumbnail: bool,
+    verify_sdk: bool,
 ) -> Result<Value, String> {
     let t0 = Instant::now();
-    let audit = audit_skp_container(path, expected_version, 1024, require_thumbnail)?;
-    let audit_ok = audit.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    let mut audit = audit_skp_with_options(path, expected_version, 1024, require_thumbnail, false)?;
+
+    if !verify_sdk {
+        let audit_ok = audit.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        let elapsed_ms = round_n(t0.elapsed().as_secs_f64() * 1000.0, 1);
+        return Ok(json!({
+            "ok": audit_ok,
+            "verification_scope": "container_only",
+            "engine": "sketchup-mcp-rs/headless",
+            "elapsed_ms": elapsed_ms,
+            "audit": audit
+        }));
+    }
 
     let api = SketchUpApi::global()?;
     api.with_cached_model(path, |model, load_status, cache_hit| unsafe {
@@ -1384,6 +1859,36 @@ pub fn headless_info(
 
         let mut stats = SUModelStatistics::default();
         let _ = (api.SUModelGetStatistics)(model, &mut stats);
+
+        // Reflect successful SDK readability in the embedded audit section.
+        audit["verification_scope"] = json!("container_and_sdk");
+        if let Some(c) = audit.get_mut("container").and_then(|v| v.as_object_mut()) {
+            c.insert("sdk_verified".into(), json!(true));
+        }
+        if let Some(arr) = audit.get_mut("checks").and_then(|v| v.as_array_mut()) {
+            arr.retain(|c| c.get("code").and_then(|v| v.as_str()) != Some("legacy_unverified_body"));
+            arr.push(json!({
+                "status": "PASS",
+                "code": "sdk_readability",
+                "message": format!(
+                    "SketchUpAPI.framework opened model successfully (model {v_maj}.{v_min}.{v_build}, {} faces, {} edges)",
+                    stats.entity_counts[1],
+                    stats.entity_counts[0]
+                )
+            }));
+            let fail_count = arr
+                .iter()
+                .filter(|c| c.get("status").and_then(|s| s.as_str()) == Some("FAIL"))
+                .count();
+            let warn_count = arr
+                .iter()
+                .filter(|c| c.get("status").and_then(|s| s.as_str()) == Some("WARN"))
+                .count();
+            let pass_count = arr.len() - fail_count - warn_count;
+            audit["summary"] = json!({ "pass": pass_count, "warn": warn_count, "fail": fail_count });
+            audit["ok"] = json!(fail_count == 0);
+        }
+        let audit_ok = audit.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
 
         let mut ents = SUEntitiesRef::null();
         let _ = (api.SUModelGetEntities)(model, &mut ents);
@@ -1439,6 +1944,7 @@ pub fn headless_info(
 
         Ok(json!({
             "ok": audit_ok,
+            "verification_scope": "container_and_sdk",
             "engine": "sketchup-mcp-rs/headless",
             "api_version": format!("{}.{}", api.api_major, api.api_minor),
             "framework": api.framework_path.to_string_lossy(),
@@ -3199,6 +3705,17 @@ pub fn headless_export_obj(
                 target.display()
             ));
         }
+        if let Ok(meta) = fs::symlink_metadata(target) {
+            if meta.is_dir()
+                || (meta.file_type().is_symlink()
+                    && fs::metadata(target).map(|m| m.is_dir()).unwrap_or(false))
+            {
+                return Err(format!(
+                    "Export target '{}' is an existing directory; refusing to overwrite",
+                    target.display()
+                ));
+            }
+        }
     }
     if !overwrite {
         let existing: Vec<String> = precheck
@@ -3522,47 +4039,8 @@ pub fn headless_export_obj(
             });
         }
 
-        // Complete conflict validation across ALL final targets (including every texture file!)
-        for (_, dst) in &staged_pairs {
-            if paths_refer_to_same_file(path, dst) {
-                return Err(format!(
-                    "Refusing to overwrite input .skp '{}' via export target '{}'",
-                    path.display(),
-                    dst.display()
-                ));
-            }
-        }
-        if !staged_textures.is_empty() {
-            if let Ok(m) = fs::symlink_metadata(&final_tex_dir) {
-                if !m.is_dir() {
-                    return Err(format!(
-                        "Texture directory target '{}' exists and is not a directory",
-                        final_tex_dir.display()
-                    ));
-                }
-            }
-        }
-        if !overwrite {
-            let mut conflicts = Vec::new();
-            for (_, dst) in &staged_pairs {
-                if fs::symlink_metadata(dst).is_ok() {
-                    conflicts.push(dst.display().to_string());
-                }
-            }
-            if !conflicts.is_empty() {
-                return Err(format!(
-                    "Export aborted (overwrite=false): target file(s) already exist: {}",
-                    conflicts.join(", ")
-                ));
-            }
-        }
-
-        // Publish all staged files into destination folder
-        fs::create_dir_all(folder)
-            .map_err(|e| format!("Failed to create output folder '{}': {e}", folder.display()))?;
-        for (src, dst) in &staged_pairs {
-            publish_file(src, dst, overwrite)?;
-        }
+        // Complete pre-validation + transactional publish (with backup & rollback on overwrite=true)
+        publish_staged_files_transactionally(&staged_pairs, folder, Some(path), overwrite)?;
 
         let obj_bytes = fs::metadata(&final_obj).map(|m| m.len()).unwrap_or(0);
         let mut files = Map::new();

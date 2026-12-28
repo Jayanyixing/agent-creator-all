@@ -1,4 +1,6 @@
 """Exercise the installer in an isolated HOME, including old MCP paths."""
+from __future__ import annotations
+
 import os
 from pathlib import Path
 import shutil
@@ -129,3 +131,61 @@ class InstallTest(unittest.TestCase):
         venv_marker.write_text('preserved venv', encoding='utf-8')
         self.install('--client', 'antigravity')
         self.assertEqual(venv_marker.read_text(encoding='utf-8'), 'preserved venv')
+
+    def test_preserves_all_rust_target_and_dist_and_detects_source_changes(self):
+        crates = (
+            ('mcp/sketchup', 'sketchup-mcp-rs', 'src/main.rs'),
+            ('rust/ac-tools', 'ac-tools', 'src/main.rs'),
+            ('rust/cad-dxf-rs', 'cad-dxf-rs', 'src/main.rs'),
+            ('rust/photoshop-mcp-rs', 'photoshop-mcp-rs', 'build.rs'),
+        )
+        local_bin = self.home / '.local/bin'
+        local_bin.mkdir(parents=True)
+        for _, bin_name, _ in crates:
+            fb = local_bin / bin_name
+            fb.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+            fb.chmod(0o755)
+
+        self.install('--client', 'codex')
+        dst = self.codex / NEW
+
+        # Seed local target/ and dist/ artifacts under all 4 crates
+        markers = []
+        for crate_rel, bin_name, _ in crates:
+            self.assertTrue((dst / crate_rel / 'Cargo.toml').is_file())
+            self.assertFalse((dst / crate_rel / 'target').exists())
+            t_marker = dst / crate_rel / 'target/debug/keep.bin'
+            d_marker = dst / crate_rel / f'dist/{bin_name}'
+            t_marker.parent.mkdir(parents=True)
+            d_marker.parent.mkdir(parents=True)
+            t_marker.write_text('keep-target', encoding='utf-8')
+            d_marker.write_text('keep-dist', encoding='utf-8')
+            markers.extend([t_marker, d_marker])
+
+        # Dry-run should not report target/dist as deletions, and clean reinstall should preserve them & not prompt rebuild
+        dry = self.install('--dry-run', '--client', 'codex')
+        self.assertNotIn('keep.bin', dry)
+        self.assertNotIn('keep-dist', dry)
+
+        out_same = self.install('--client', 'codex')
+        self.assertNotIn('build_and_install.sh', out_same)
+        self.assertNotIn('rust/build_all.sh', out_same)
+        for m in markers:
+            self.assertTrue(m.is_file(), f'Artifact was deleted: {m}')
+
+        # Mutate a source/build file in EACH crate -> reinstall MUST prompt that crate's rebuild + build_all.sh
+        for crate_rel, _, rel_src in crates:
+            target_file = dst / crate_rel / rel_src
+            target_file.write_text('// stale source\n', encoding='utf-8')
+            out_changed = self.install('--client', 'codex')
+            self.assertIn(f'{crate_rel}/build_and_install.sh', out_changed)
+            self.assertIn('rust/build_all.sh', out_changed)
+            # Re-sync restored clean repo file; next install should be quiet again
+            out_clean = self.install('--client', 'codex')
+            self.assertNotIn('build_and_install.sh', out_clean)
+
+        # Upgrading from an older install that lacks build.rs must succeed under pipefail and prompt rebuild
+        (dst / 'mcp/sketchup/build.rs').unlink()
+        out_missing_build_rs = self.install('--client', 'codex')
+        self.assertIn('mcp/sketchup/build_and_install.sh', out_missing_build_rs)
+        self.assertTrue((dst / 'mcp/sketchup/build.rs').is_file())

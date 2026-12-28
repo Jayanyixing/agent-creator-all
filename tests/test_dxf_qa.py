@@ -1,4 +1,6 @@
 """CLI regression tests using synthetic drawings; no AutoCAD required."""
+from __future__ import annotations
+
 import hashlib
 import json
 import subprocess
@@ -150,6 +152,141 @@ class DxfQaTest(unittest.TestCase):
     def test_unrelated_export_is_pending(self):
         ezdxf.new("R2013").saveas(self.after)
         self.assertEqual(self.diff("pending")["findings"][0]["check"], "lineage")
+
+
+def _synthetic_dxf(
+    *,
+    units: int = 4,
+    guid: str = "{11111111-2222-3333-4444-555555555555}",
+    wall_end_x: float = 3000.0,
+    wall_start_x: float = 0.0,
+    dim_text: str = "3000",
+    arc_radius: float = 3500.0,
+    label_text: str = "%%p0.000",
+    block_end_x: float = 20.0,
+    include_other: bool = True,
+    extra_entity: str = "",
+    dim_xdata: str = "",
+) -> str:
+    other = (
+        "  0\nLINE\n  5\n31\n330\n1F\n  8\n0\n 10\n0.0\n 20\n200.0\n 30\n0.0\n 11\n500.0\n 21\n200.0\n 31\n0.0\n"
+        if include_other
+        else ""
+    )
+    return (
+        f"  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1027\n  9\n$INSUNITS\n 70\n{units}\n"
+        f"  9\n$FINGERPRINTGUID\n  2\n{guid}\n  0\nENDSEC\n"
+        "  0\nSECTION\n  2\nTABLES\n"
+        "  0\nTABLE\n  2\nBLOCK_RECORD\n"
+        "  0\nBLOCK_RECORD\n  5\n1F\n  2\n*Model_Space\n"
+        "  0\nBLOCK_RECORD\n  5\n20\n  2\n窗块\n"
+        "  0\nENDTAB\n"
+        "  0\nTABLE\n  2\nDIMSTYLE\n"
+        "  0\nDIMSTYLE\n  2\nSTANDARD\n144\n1.0\n170\n0\n277\n2\n"
+        "  0\nENDTAB\n"
+        "  0\nENDSEC\n"
+        "  0\nSECTION\n  2\nBLOCKS\n"
+        "  0\nBLOCK\n  5\n21\n  2\n*Model_Space\n  0\nENDBLK\n  5\n22\n"
+        "  0\nBLOCK\n  5\n23\n  2\n窗块\n"
+        f"  0\nLINE\n  5\nA0\n  8\n0\n 10\n0.0\n 20\n0.0\n 30\n0.0\n 11\n{block_end_x}\n 21\n0.0\n 31\n0.0\n"
+        "  0\nENDBLK\n  5\n24\n"
+        "  0\nENDSEC\n"
+        "  0\nSECTION\n  2\nENTITIES\n"
+        f"  0\nLINE\n  5\n30\n330\n1F\n  8\n墙线\n 10\n{wall_start_x}\n 20\n0.0\n 30\n0.0\n 11\n{wall_end_x}\n 21\n0.0\n 31\n0.0\n"
+        f"{other}"
+        f"  0\nDIMENSION\n  5\n32\n330\n1F\n  8\n0\n  3\nSTANDARD\n 70\n32\n  1\n{dim_text}\n"
+        f" 13\n0.0\n 23\n0.0\n 33\n0.0\n 14\n3000.0\n 24\n0.0\n 34\n0.0\n 50\n0.0\n{dim_xdata}"
+        "  0\nLWPOLYLINE\n  5\n33\n330\n1F\n  8\n0\n 70\n1\n"
+        f"  0\nARC\n  5\n34\n330\n1F\n  8\n0\n 10\n10.0\n 20\n20.0\n 40\n{arc_radius}\n 50\n15.0\n 51\n60.0\n"
+        "  0\nCIRCLE\n  5\n35\n330\n1F\n  8\n0\n 10\n5.0\n 20\n5.0\n 40\n10.0\n"
+        f"  0\nTEXT\n  5\n36\n330\n1F\n  8\n0\n  1\n{label_text}\n"
+        "  0\nMTEXT\n  5\n37\n330\n1F\n  8\n0\n  1\n{\\fSimSun;入口}\\P\\H2.5;\\C1;一层\n"
+        f"{extra_entity}"
+        "  0\nENDSEC\n  0\nEOF\n"
+    )
+
+
+class NativeDxfQaTest(unittest.TestCase):
+    """Run DXF QA check and diff via ac-tools with zero ezdxf dependency."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.before = self.root / "样图.dxf"
+        self.after = self.root / "改后.dxf"
+        self.before.write_text(_synthetic_dxf(), encoding="utf-8")
+
+    def cli(self, status: str, *args):
+        p = subprocess.run([sys.executable, str(CLI), *map(str, args)], capture_output=True, text=True)
+        self.assertEqual(p.returncode, {"passed": 0, "failed": 1, "pending": 2}[status], p.stdout + p.stderr)
+        result = json.loads(p.stdout)
+        self.assertEqual(result["status"], status)
+        return result
+
+    def write_json(self, name: str, obj: dict) -> Path:
+        p = self.root / name
+        p.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+        return p
+
+    def test_native_check_rules_and_dimension_overrides(self):
+        rules = {
+            "units": 4,
+            "checks": [
+                {"kind": "count", "type": "LINE", "layer": "墙线", "expected": 1},
+                {"kind": "length", "handle": "30", "expected": 3000, "tolerance": 0.1},
+                {"kind": "endpoints", "handle": "30", "expected": [[0, 0], [3000, 0, 0]], "tolerance": 0.1},
+                {"kind": "closed", "handle": "33", "expected": True},
+                {"kind": "radius", "handle": "34", "expected": 3500, "tolerance": 0.1},
+                {"kind": "radius", "handle": "35", "expected": 10, "tolerance": 0.1},
+                {"kind": "text", "handle": "36", "expected": "±0.000"},
+                {"kind": "text", "handle": "37", "expected": "入口\n一层"},
+                {"kind": "dimension", "handle": "32", "expected": 3000, "tolerance": 0.1},
+            ],
+        }
+        rules_path = self.write_json("rules.json", rules)
+        content = self.before.read_bytes()
+        report = self.cli("passed", "check", self.before, "--rules", rules_path)
+        self.assertEqual(report["inputs"]["drawing_sha256"], hashlib.sha256(content).hexdigest())
+
+        # Wrong manual dimension text fails
+        self.after.write_text(_synthetic_dxf(dim_text="2980"), encoding="utf-8")
+        res = self.cli("failed", "check", self.after, "--rules", rules_path)
+        self.assertFalse(res["findings"][-1]["manual_text_consistent"])
+
+        # Unsupported dimension text is pending
+        self.after.write_text(_synthetic_dxf(dim_text="约 <> mm"), encoding="utf-8")
+        self.cli("pending", "check", self.after, "--rules", rules_path)
+
+        # Binary DXF is rejected as pending
+        bin_dxf = self.root / "bin.dxf"
+        bin_dxf.write_bytes(b"AutoCAD Binary DXF\r\n\x1a\x00")
+        self.cli("pending", "check", bin_dxf, "--rules", rules_path)
+
+    def test_native_diff_scope_block_and_lineage(self):
+        self.after.write_text(_synthetic_dxf(wall_end_x=3050.0), encoding="utf-8")
+        pol = self.write_json("p1.json", {"allow": [{"handle": "30", "operation": "modified"}]})
+        res = self.cli("passed", "diff", self.before, self.after, "--policy", pol)
+        self.assertEqual([x["handle"] for x in res["findings"]], ["30"])
+
+        # Add + remove + block modification
+        added_line = "  0\nLINE\n  5\n99\n330\n1F\n  8\n0\n 10\n0.0\n 20\n100.0\n 30\n0.0\n 11\n100.0\n 21\n100.0\n 31\n0.0\n"
+        self.after.write_text(
+            _synthetic_dxf(include_other=False, block_end_x=35.0, extra_entity=added_line),
+            encoding="utf-8",
+        )
+        pol2 = self.write_json("p2.json", {"allow": [{"handle": "99", "operation": "added"}]})
+        res2 = self.cli("failed", "diff", self.before, self.after, "--policy", pol2)
+        unexpected = {(x["handle"], x["operation"]) for x in res2["findings"] if x["status"] == "failed"}
+        self.assertEqual(unexpected, {("31", "removed"), ("A0", "modified")})
+
+        # Unrelated GUID is pending
+        self.after.write_text(
+            _synthetic_dxf(guid="{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}"),
+            encoding="utf-8",
+        )
+        res3 = self.cli("pending", "diff", self.before, self.after, "--policy", pol2)
+        self.assertEqual(res3["findings"][0]["check"], "lineage")
 
 
 if __name__ == "__main__":

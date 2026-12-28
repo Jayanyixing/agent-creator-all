@@ -1,0 +1,475 @@
+//! Native Rust JSON-RPC 2.0 MCP stdio server exposing all 13 `autocad` / `cad-dxf` tools.
+
+use std::io::{self, BufRead, Write};
+
+use serde_json::{json, Value};
+
+use crate::accore::{
+    autocad_accoreconsole_switches, autocad_convert, autocad_run_lisp, autocad_status,
+    RunLispOptions,
+};
+use crate::dxf::summary::summary;
+use crate::live;
+use crate::render::{preview, PreviewOptions};
+use crate::worker;
+use crate::FULL_VERSION;
+
+/// Build the full list of all 13 MCP tool definitions matching `server.py`.
+pub fn tool_definitions() -> Vec<Value> {
+    vec![
+        // Engine 1: DXF File Engine
+        json!({
+            "name": "drawing_run",
+            "description": "Create, query, or edit a DXF drawing using Python + ezdxf in an isolated warm worker subprocess with timeout enforcement and atomic file saves. Pre-bound names: doc, msp, ezdxf, emit(*args).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "code": { "type": "string", "description": "Python source, e.g. msp.add_line((0,0),(100,0))" },
+                    "path": { "type": "string", "default": "", "description": "Existing .dxf to open. Empty creates a new drawing." },
+                    "save_as": { "type": "string", "default": "", "description": ".dxf to write atomically. Empty means do not save." },
+                    "dxfversion": { "type": "string", "default": "R2010", "description": "Format for a NEW drawing (R12..R2018; default R2010)." },
+                    "timeout": { "type": "integer", "default": 60, "description": "Max execution seconds before terminating worker (default 60)." }
+                },
+                "required": ["code"]
+            }
+        }),
+        json!({
+            "name": "drawing_summary",
+            "description": "Rich structural overview of a DXF drawing: units, ModelSpace entities, PaperSpace layouts & viewports, detailed layer states (color/lineweight/on/frozen/locked), blocks, XREFs, proxy entity count, extents, and optional audit. Powered by native Rust parser with in-memory LRU read cache.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Source .dxf file path." },
+                    "include_layouts": { "type": "boolean", "default": true },
+                    "include_layers_detail": { "type": "boolean", "default": true },
+                    "include_audit": { "type": "boolean", "default": false },
+                    "compute_extents": { "type": "boolean", "default": true },
+                    "timeout": { "type": "integer", "default": 60 }
+                },
+                "required": ["path"]
+            }
+        }),
+        json!({
+            "name": "drawing_preview",
+            "description": "Render a DXF drawing (ModelSpace or any named PaperSpace layout) to a high-contrast white-paper PNG or SVG preview in native Rust without modifying the source DXF.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Source .dxf file path." },
+                    "output_path": { "type": "string", "default": "", "description": "Target .png or .svg path (defaults to a temp .png path)." },
+                    "layout": { "type": "string", "default": "Model", "description": "\"Model\" (default) or any PaperSpace layout name." },
+                    "mono": { "type": "boolean", "default": false, "description": "True for black-and-white monochrome." },
+                    "dpi": { "type": "integer", "default": 150, "description": "Raster resolution for .png output (default 150)." },
+                    "width_in": { "type": "number", "default": 16.0, "description": "Figure width in inches for .png output." },
+                    "height_in": { "type": "number", "default": 12.0, "description": "Figure height in inches for .png output." },
+                    "stroke_px": { "type": "number", "default": 1.4, "description": "Minimum stroke width in pixels for .svg output." }
+                },
+                "required": ["path"]
+            }
+        }),
+        // Engine 2: Headless Native AutoCAD Engine (AcCoreConsole)
+        json!({
+            "name": "autocad_status",
+            "description": "Check availability of BOTH headless AcCoreConsole and live Desktop AutoCAD bridge.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "autocad_accoreconsole_switches",
+            "description": "Return AcCoreConsole's real /? usage output on this platform.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "autocad_run_lisp",
+            "description": "Run AutoLISP headlessly in AutoCAD's native AcCoreConsole engine inside an isolated ASCII scratch directory with sibling XREF/CTB staging, process-group timeout cleanup, optional /readonly readback verification, and atomic save.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "code": { "type": "string", "description": "AutoLISP source (avoid Windows-only COM calls on macOS)." },
+                    "input_dwg": { "type": "string", "default": "", "description": "Local .dwg or .dxf to open. Empty starts from a blank R2010 DXF." },
+                    "output_dwg": { "type": "string", "default": "", "description": "Local path to write atomically (.dwg for year, .dxf for \"DXF\")." },
+                    "dwg_version": { "type": "string", "default": "2018", "description": "SAVEAS keyword (\"2018\", \"2013\", \"2010\", ..., or \"DXF\")." },
+                    "timeout": { "type": "integer", "default": 180, "description": "Seconds to allow AcCoreConsole to run." },
+                    "keep_workdir": { "type": "boolean", "default": false },
+                    "readonly": { "type": "boolean", "default": false },
+                    "verify": { "type": "boolean", "default": false },
+                    "stage_siblings": { "type": "boolean", "default": true }
+                },
+                "required": ["code"]
+            }
+        }),
+        json!({
+            "name": "autocad_convert",
+            "description": "Verified headless conversion between DXF and native DWG via AcCoreConsole with sibling staging, /readonly readback verification, and atomic replace.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input_path": { "type": "string" },
+                    "output_path": { "type": "string" },
+                    "version": { "type": "string", "default": "2018" },
+                    "verify": { "type": "boolean", "default": true },
+                    "timeout": { "type": "integer", "default": 120 }
+                },
+                "required": ["input_path", "output_path"]
+            }
+        }),
+        // Engine 3: Live AutoCAD Desktop Bridge
+        json!({
+            "name": "autocad_live_status",
+            "description": "Check connection to the live AutoCAD for Mac Desktop bridge (AcMcpBridge.bundle) over Unix domain socket.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "auto_launch": { "type": "boolean", "default": false }
+                }
+            }
+        }),
+        json!({
+            "name": "autocad_live_documents",
+            "description": "Manage open drawing tabs in live AutoCAD Desktop without GUI automation (list, open, new, activate, close).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "default": "list" },
+                    "path": { "type": "string", "default": "" },
+                    "title": { "type": "string", "default": "" },
+                    "index": { "type": "integer", "default": -1 },
+                    "template": { "type": "string", "default": "acadiso.dwt" }
+                }
+            }
+        }),
+        json!({
+            "name": "autocad_live_doc_info",
+            "description": "Inspect the currently open active drawing in AutoCAD Desktop (~30ms, zero undo impact).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "timeout": { "type": "integer", "default": 20 }
+                }
+            }
+        }),
+        json!({
+            "name": "autocad_live_get_selection",
+            "description": "Read entities currently selected on screen by the user in AutoCAD Desktop (pickfirst ssget '_I').",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "max_entities": { "type": "integer", "default": 200 },
+                    "timeout": { "type": "integer", "default": 20 }
+                }
+            }
+        }),
+        json!({
+            "name": "autocad_live_run_lisp",
+            "description": "Execute AutoLISP directly in the currently open AutoCAD Desktop drawing with optional undo group and fast eval mode.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "code": { "type": "string" },
+                    "undo_group": { "type": "boolean", "default": true },
+                    "fast": { "type": "boolean", "default": false },
+                    "timeout": { "type": "integer", "default": 60 }
+                },
+                "required": ["code"]
+            }
+        }),
+        json!({
+            "name": "autocad_live_snapshot",
+            "description": "Capture a visual snapshot of the currently open AutoCAD Desktop drawing via headless DXFOUT + native Rust white-paper preview (or macOS window screencapture).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "output_path": { "type": "string", "default": "" },
+                    "mode": { "type": "string", "default": "dxf_preview" },
+                    "mono": { "type": "boolean", "default": false },
+                    "layout": { "type": "string", "default": "" },
+                    "dpi": { "type": "integer", "default": 150 },
+                    "timeout": { "type": "integer", "default": 40 }
+                }
+            }
+        }),
+    ]
+}
+
+fn arg_str<'a>(args: &'a Value, key: &str, default: &'a str) -> &'a str {
+    args.get(key).and_then(|v| v.as_str()).unwrap_or(default)
+}
+
+fn arg_bool(args: &Value, key: &str, default: bool) -> bool {
+    args.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
+}
+
+fn arg_i64(args: &Value, key: &str, default: i64) -> i64 {
+    args.get(key)
+        .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+        .unwrap_or(default)
+}
+
+fn arg_u64(args: &Value, key: &str, default: u64) -> u64 {
+    args.get(key)
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_i64().map(|i| i.max(0) as u64))
+                .or_else(|| v.as_f64().map(|f| f.max(0.0) as u64))
+        })
+        .unwrap_or(default)
+}
+
+fn arg_f64(args: &Value, key: &str, default: f64) -> f64 {
+    args.get(key).and_then(|v| v.as_f64()).unwrap_or(default)
+}
+
+fn wrap_tool_json(val: Value) -> Value {
+    let text = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string());
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": false
+    })
+}
+
+/// Dispatch a single MCP tool call and return the MCP `tools/call` result object.
+pub fn dispatch_tool(name: &str, raw_args: Option<&Value>) -> Value {
+    let empty = json!({});
+    let args = raw_args.unwrap_or(&empty);
+
+    let payload = match name {
+        "drawing_run" => {
+            let Some(code) = args.get("code").and_then(|v| v.as_str()) else {
+                return wrap_tool_json(
+                    json!({ "ok": false, "error": "Missing required argument 'code'" }),
+                );
+            };
+            let path = arg_str(args, "path", "");
+            let save_as = arg_str(args, "save_as", "");
+            let dxfversion = arg_str(args, "dxfversion", "R2010");
+            let timeout = arg_u64(args, "timeout", 60);
+            worker::drawing_run(code, path, save_as, dxfversion, timeout)
+        }
+        "drawing_summary" => {
+            let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
+                return wrap_tool_json(
+                    json!({ "ok": false, "error": "Missing required argument 'path'" }),
+                );
+            };
+            let include_layouts = arg_bool(args, "include_layouts", true);
+            let include_layers_detail = arg_bool(args, "include_layers_detail", true);
+            let include_audit = arg_bool(args, "include_audit", false);
+            let compute_extents = arg_bool(args, "compute_extents", true);
+            summary(
+                path,
+                include_layouts,
+                include_layers_detail,
+                include_audit,
+                compute_extents,
+            )
+        }
+        "drawing_preview" => {
+            let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
+                return wrap_tool_json(
+                    json!({ "ok": false, "error": "Missing required argument 'path'" }),
+                );
+            };
+            let output_path = arg_str(args, "output_path", "");
+            let opts = PreviewOptions {
+                layout: arg_str(args, "layout", "Model").to_string(),
+                mono: arg_bool(args, "mono", false),
+                dpi: arg_u64(args, "dpi", 150).clamp(24, 1200) as u32,
+                width_in: arg_f64(args, "width_in", 16.0),
+                height_in: arg_f64(args, "height_in", 12.0),
+                stroke_px: arg_f64(args, "stroke_px", 1.4),
+                display_px: 800.0,
+            };
+            preview(path, output_path, &opts)
+        }
+        "autocad_status" => autocad_status(),
+        "autocad_accoreconsole_switches" => autocad_accoreconsole_switches(),
+        "autocad_run_lisp" => {
+            let Some(code) = args.get("code").and_then(|v| v.as_str()) else {
+                return wrap_tool_json(
+                    json!({ "ok": false, "error": "Missing required argument 'code'" }),
+                );
+            };
+            let opts = RunLispOptions {
+                input_dwg: arg_str(args, "input_dwg", "").to_string(),
+                output_dwg: arg_str(args, "output_dwg", "").to_string(),
+                dwg_version: arg_str(args, "dwg_version", "2018").to_string(),
+                timeout: arg_u64(args, "timeout", 180),
+                keep_workdir: arg_bool(args, "keep_workdir", false),
+                readonly: arg_bool(args, "readonly", false),
+                verify: arg_bool(args, "verify", false),
+                stage_siblings: arg_bool(args, "stage_siblings", true),
+            };
+            autocad_run_lisp(code, &opts)
+        }
+        "autocad_convert" => {
+            let Some(input_path) = args.get("input_path").and_then(|v| v.as_str()) else {
+                return wrap_tool_json(
+                    json!({ "ok": false, "error": "Missing required argument 'input_path'" }),
+                );
+            };
+            let Some(output_path) = args.get("output_path").and_then(|v| v.as_str()) else {
+                return wrap_tool_json(
+                    json!({ "ok": false, "error": "Missing required argument 'output_path'" }),
+                );
+            };
+            let version = arg_str(args, "version", "2018");
+            let verify = arg_bool(args, "verify", true);
+            let timeout = arg_u64(args, "timeout", 120);
+            autocad_convert(input_path, output_path, version, verify, timeout)
+        }
+        "autocad_live_status" => {
+            let auto_launch = arg_bool(args, "auto_launch", false);
+            live::status(auto_launch)
+        }
+        "autocad_live_documents" => {
+            let action = arg_str(args, "action", "list");
+            let path = arg_str(args, "path", "");
+            let title = arg_str(args, "title", "");
+            let index = arg_i64(args, "index", -1);
+            let template = arg_str(args, "template", "acadiso.dwt");
+            live::documents(action, path, title, index, template, 30.0)
+        }
+        "autocad_live_doc_info" => {
+            let timeout = arg_f64(args, "timeout", 20.0);
+            live::doc_info(timeout)
+        }
+        "autocad_live_get_selection" => {
+            let max_entities = arg_i64(args, "max_entities", 200);
+            let timeout = arg_f64(args, "timeout", 20.0);
+            live::get_selection(max_entities, timeout)
+        }
+        "autocad_live_run_lisp" => {
+            let Some(code) = args.get("code").and_then(|v| v.as_str()) else {
+                return wrap_tool_json(
+                    json!({ "ok": false, "error": "Missing required argument 'code'" }),
+                );
+            };
+            let undo_group = arg_bool(args, "undo_group", true);
+            let fast = arg_bool(args, "fast", false);
+            let timeout = arg_f64(args, "timeout", 60.0);
+            live::run_lisp(code, undo_group, fast, timeout)
+        }
+        "autocad_live_snapshot" => {
+            let output_path = arg_str(args, "output_path", "");
+            let mode = arg_str(args, "mode", "dxf_preview");
+            let mono = arg_bool(args, "mono", false);
+            let layout = arg_str(args, "layout", "");
+            let dpi = arg_u64(args, "dpi", 150).clamp(24, 1200) as u32;
+            let timeout = arg_f64(args, "timeout", 40.0);
+            live::snapshot(output_path, mode, mono, layout, dpi, timeout)
+        }
+        other => {
+            return json!({
+                "isError": true,
+                "content": [{ "type": "text", "text": format!("Unknown tool: {other}") }]
+            });
+        }
+    };
+
+    wrap_tool_json(payload)
+}
+
+/// Handle a single JSON-RPC 2.0 request object and return an optional JSON-RPC response.
+pub fn handle_jsonrpc_message(msg: &Value) -> Option<Value> {
+    let id = msg.get("id")?.clone();
+    let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    let params = msg.get("params");
+
+    let response = match method {
+        "initialize" => {
+            let proto = params
+                .and_then(|p| p.get("protocolVersion"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("2024-11-05");
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": proto,
+                    "capabilities": {
+                        "tools": { "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "autocad",
+                        "version": FULL_VERSION
+                    }
+                }
+            })
+        }
+        "ping" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {}
+        }),
+        "tools/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "tools": tool_definitions()
+            }
+        }),
+        "tools/call" => {
+            let name = params
+                .and_then(|p| p.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let arguments = params.and_then(|p| p.get("arguments"));
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": dispatch_tool(name, arguments)
+            })
+        }
+        "resources/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": { "resources": [] }
+        }),
+        "prompts/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": { "prompts": [] }
+        }),
+        other => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32601,
+                "message": format!("Method not found: {other}")
+            }
+        }),
+    };
+
+    Some(response)
+}
+
+/// Run the MCP server over stdin/stdout until EOF.
+pub fn run_mcp_stdio() -> Result<(), String> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+
+    for line_res in stdin.lock().lines() {
+        let line = line_res.map_err(|e| format!("stdin read error: {e}"))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if let Some(resp) = handle_jsonrpc_message(&msg) {
+            writeln!(out, "{resp}").map_err(|e| format!("stdout write error: {e}"))?;
+            out.flush()
+                .map_err(|e| format!("stdout flush error: {e}"))?;
+        }
+    }
+
+    worker::shutdown_worker();
+    Ok(())
+}
