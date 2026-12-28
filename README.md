@@ -50,7 +50,8 @@
 | 原生 DWG 保留布局/外参改图、读选区、打印 PDF | `cad-dxf` 桌面桥（`autocad_live_*` + `AcMcpBridge.bundle`） | [autocad-operations.md](skills/agent-creator-mac/references/autocad-operations.md) · L1–L4 门禁 |
 | 规则 DXF ↔ DWG 批量互转、无界面 AutoLISP | `autocad_convert` / [dxf_to_dwg.py](skills/agent-creator-mac/scripts/dxf_to_dwg.py) | 只读回读比对单位、布局与实体数 |
 | SketchUp 方案建模、建筑改版、分析图、算量与 SKP 交付 | `sketchup`（上游 v1.10+ + `mcp/sketchup/enhanced.mjs`） | `check_model` + [skp_audit.py](skills/agent-creator-mac/scripts/skp_audit.py) + `capture_views` |
-| SKP → Blender 导入、Metal Cycles 出图、资产与复刻 | [blender_render.py](skills/agent-creator-mac/scripts/blender_render.py) + `blender-core` / `blender-workbench` | [blender-asset-qa](skills/agent-creator-mac/blender-skills/blender-asset-qa/SKILL.md) · [interchange-qa](skills/agent-creator-mac/blender-skills/blender-interchange-qa/SKILL.md) |
+| 建筑/室内效果图与渲染图（**默认**，未指定 Blender 时） | 当前宿主 Agent 原生生图/图生图能力（如 Antigravity 自带 **Nano Banana**）+ SketchUp 定稿机位底图 | 与原 SKP 机位底图逐项比对体量/门窗/透视，严禁改形 · [pipeline-handoff.md](skills/agent-creator-mac/references/pipeline-handoff.md#sketchup--渲染图默认原生生图-vs-blender) |
+| SKP → Blender 导入、Metal Cycles 物理渲染、资产与复刻（指定 Blender 时） | [blender_render.py](skills/agent-creator-mac/scripts/blender_render.py) + `blender-core` / `blender-workbench` | [blender-asset-qa](skills/agent-creator-mac/blender-skills/blender-asset-qa/SKILL.md) · [interchange-qa](skills/agent-creator-mac/blender-skills/blender-interchange-qa/SKILL.md) |
 | 十大建筑分析图（区位/基地/场地/交通/理念/体块/功能/流线/日照/通风采光） | CAD 底图 + SketchUp 固定相机/阴影序列 + Blender / PS | [SKILL.md#建筑分析图制作规范](skills/agent-creator-mac/SKILL.md#建筑分析图制作规范) |
 | 建筑方案汇报 PPTX、保版局改、带水印客户 PDF | `architecture-ppt-design` 子技能 | [architecture-ppt-design/SKILL.md](skills/agent-creator-mac/architecture-ppt-design/SKILL.md) |
 | 建筑/室内竞赛与汇报展板（分层 PSD） | `photoshop`（`mcp/photoshop/visual.mjs`） | [psd_audit.py](skills/agent-creator-mac/scripts/psd_audit.py) `--expected-text` 清零 `FAIL` |
@@ -149,8 +150,8 @@ node --test feedback.test.mjs
 
 1. **大型 SketchUp 建筑改版与多视角审核**
    > 用 `agent-creator-mac` 检查当前 SketchUp 模型的结构树与“星空顶”相关场景，定位吊顶构件后调整材质并开启日照，用 `capture_views` 一次拍出 4 个对比视角，跑 `check_model` 和 `skp_audit.py` 后另存 SKP 2021 兼容版。
-2. **SKP → Blender 同日光渲染**
-   > 用 `agent-creator-mac` 从 SketchUp 调用 `export_for_render` 导出 OBJ、相机与 `_sun.json`，用 `blender_render.py` 启用 Apple Silicon Metal GPU 自动对齐 SketchUp 太阳角度，出图并保存 `.blend`。
+2. **SketchUp 定稿机位 → 原生生图渲染（默认） / Blender 渲染（指定时）**
+   > 未指定 Blender 时，用 `agent-creator-mac` 从 SketchUp `capture_views` 导出定稿机位底图，直接调用当前客户端原生生图能力（如 Antigravity 的 Nano Banana）渲染效果图并核对几何一致性；明确指定 Blender 时，调用 `export_for_render` 导出 OBJ、相机与 `_sun.json`，用 `blender_render.py` 启用 Apple Silicon Metal GPU 对齐日光出图。
 3. **AutoCAD 国标施工图绘制与原生出图**
    > 用 `agent-creator-mac` 通过原生桌面桥接在 AutoCAD 新建公制空白图，按 GB/T 规范绘制双视图与剖视后壁轮廓，保存 DWG、打印黑白 PDF 并完成 L1–L4 校验。
 4. **竞赛展板分层 PSD 逐区排版**

@@ -1,5 +1,7 @@
 # SKP 到 Blender 导入、实时 MCP 控制与渲染
 
+> **路由提示**：若任务仅需建筑/室内效果图且用户**未明确指定 Blender**，优先从 SketchUp 导出定稿机位底图并调用当前宿主 Agent 的原生生图能力（如 Antigravity 自带的 Nano Banana / `image-generator`）直接渲染，见 [跨软件衔接](pipeline-handoff.md#sketchup--渲染图默认原生生图-vs-blender)。用户明确要求 Blender 渲染、物理精准光影、实物/空间复刻或交付 `.blend` 时使用本指南。
+
 批量渲染使用 [blender_render.py](../scripts/blender_render.py)。需要观察桌面实时改动时用 `blender` MCP。通用建模、材质、动画与 QA 见 [blender-core](../blender-skills/blender-core/SKILL.md)。相机、灯光和陈设见[建筑与室内参考库](../blender-library/index.md)。按照片复刻时选[实物比对](../blender-workbench/SKILL.md)或[空间尺寸核对](../blender-reference-scene/SKILL.md)。
 
 ## 1. 本地 MCP 环境与防冲突配置

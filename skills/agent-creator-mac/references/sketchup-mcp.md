@@ -46,7 +46,8 @@
 | 反面修复、阵列/镜像复制、炸开、无弹窗导 CAD | `fix_geometry` | `orient_faces` 闭环修复 `check_model` 检出的反面实体；`import_file` 自动关摘要弹窗并预警大坐标 |
 | 模型体检与清理 | `check_model` / `purge_unused` | 交付前必跑，定位未编组裸面、裸面挂标签、反面实体、重叠重复件与超大贴图 |
 | 安全保存与旧版 SKP 交付 | `save_model` | 自动建父目录、校验落盘字节数并回读 `.skp` 头版本；支持 `version: "2021" / "2020" / "2018"` 等 |
-| 导出 Blender 渲染包 | `export_for_render` | 默认 `blender_script: false`（交由 `scripts/blender_render.py` 处理），自动写出 `<name>_sun.json` 同步日光 |
+| 导出默认效果图底图（未指定 Blender 时） | `capture_views` / `export_png` | 导出定稿机位高清底图，交由当前宿主 Agent 原生生图能力（如 Antigravity 自带 Nano Banana）渲染 |
+| 导出 Blender 渲染包（指定 Blender 时） | `export_for_render` | 默认 `blender_script: false`（交由 `scripts/blender_render.py` 处理），自动写出 `<name>_sun.json` 同步日光 |
 
 ---
 
@@ -98,6 +99,7 @@
   - 用 `open_model` 从最终路径**重开**，核对 `model_info`、抽查本轮修改构件的 `inspect_entity`（尺寸、标签、材质），并逐个激活分层/交付场景（`manage_scene(action="activate")`）核对本层构件、跨层楼梯与上下层遮挡。
 - **L4 多视角视觉交叉审查（`capture_views`）**：
   - 一次调用 `capture_views` 抓取总览轴测 + 分层平面 + 关键立面/剖面 + 本轮改造局部特写，肉眼排查反面发蓝发灰、穿模、悬空、贴图拉伸、文字/剖面错位及遮挡问题。
-  - **交付 Blender 渲染**：调用 `export_for_render(folder=..., overwrite=..., blender_script=false, export_sun=true)`（若模型存在难以全清的反面可传 `doublesided_faces=true`），再交由 [blender_render.py](../scripts/blender_render.py) 自动读取 `_cameras.json`、`_lights.json`、`_sun.json` 并用 Apple Silicon Metal GPU 出图；见 [Blender 渲染指南](blender-render.md)。
+  - **默认出效果图（未指定 Blender 时）**：先用 `capture_views` 或 `export_png` 输出定稿机位的高清无遮挡底图，直接调用当前宿主 Agent 的原生生图/图生图能力（例如 Antigravity 自带的 Nano Banana / `image-generator`）以底图为几何参考渲染，出图后必须对照原底图核查体量、洞口与透视未被改形。
+  - **指定 Blender 物理渲染**：仅当用户明确要求用 Blender 渲染、需要物理精准光影或交付 `.blend` 时，调用 `export_for_render(folder=..., overwrite=..., blender_script=false, export_sun=true)`（若模型存在难以全清的反面可传 `doublesided_faces=true`），再交由 [blender_render.py](../scripts/blender_render.py) 自动读取 `_cameras.json`、`_lights.json`、`_sun.json` 并用 Apple Silicon Metal GPU 出图；见 [Blender 渲染指南](blender-render.md)。
 
 已在 macOS + SketchUp 2026（26.0.428）+ SU MCP Bridge v1.10.0（开启 access token）+ `mcp/sketchup/enhanced.mjs` 实测百场景大型建筑模型巡检、检索、场景管理、日照角度读取、批量多视角 JPEG 截图、原生/旧版 SKP 保存及 `skp_audit.py` 静态校验。
