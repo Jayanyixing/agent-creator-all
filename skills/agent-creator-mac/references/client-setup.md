@@ -22,15 +22,18 @@
 dxf_python="$skill_dir/mcp/autocad/.venv/bin/python"
 dxf_server="$skill_dir/mcp/autocad/server.py"
 su_node="$(command -v node)"
-su_server=/path/to/sketchup-mcp/server/index.mjs
+su_server="$skill_dir/mcp/sketchup/enhanced.mjs"
+su_upstream="$HOME/.local/share/sketchup-mcp/server/index.mjs"
 uvx_bin="$(command -v uvx)"
 ```
+
+`sketchup` 增强入口 `mcp/sketchup/enhanced.mjs` 零 npm 依赖，自动代理上游 `2ez4gcx/sketchup-mcp`（默认读取 `~/.local/share/sketchup-mcp/server/index.mjs`，也可通过 `SKETCHUP_MCP_UPSTREAM` 覆盖；设 `SKETCHUP_MCP_ENHANCED=0` 回退上游原版）。
 
 **Codex**
 
 ```sh
 codex mcp add cad-dxf -- "$dxf_python" "$dxf_server"
-codex mcp add sketchup --env SKETCHUP_MCP_TIMEOUT=600 -- "$su_node" "$su_server"
+codex mcp add sketchup --env SKETCHUP_MCP_TIMEOUT=600 --env SKETCHUP_MCP_UPSTREAM="$su_upstream" -- "$su_node" "$su_server"
 codex mcp add blender --env BLENDER_PORT=9877 -- "$uvx_bin" mcp-for-blender@2.5.2 --port 9877
 ```
 
@@ -40,7 +43,7 @@ codex mcp add blender --env BLENDER_PORT=9877 -- "$uvx_bin" mcp-for-blender@2.5.
 
 ```sh
 claude mcp add --scope user --transport stdio cad-dxf -- "$dxf_python" "$dxf_server"
-claude mcp add --scope user --env SKETCHUP_MCP_TIMEOUT=600 --transport stdio sketchup -- "$su_node" "$su_server"
+claude mcp add --scope user --env SKETCHUP_MCP_TIMEOUT=600 --env SKETCHUP_MCP_UPSTREAM="$su_upstream" --transport stdio sketchup -- "$su_node" "$su_server"
 claude mcp add --scope user --env BLENDER_PORT=9877 --transport stdio blender -- "$uvx_bin" mcp-for-blender@2.5.2 --port 9877
 ```
 
@@ -50,8 +53,8 @@ claude mcp add --scope user --env BLENDER_PORT=9877 --transport stdio blender --
 
 ```json
 "cad-dxf": {"command": "/abs/autocad-mcp/.venv/bin/python", "args": ["/abs/autocad-mcp/server.py"]},
-"sketchup": {"command": "/abs/node", "args": ["/abs/sketchup-mcp/server/index.mjs"],
-             "env": {"SKETCHUP_MCP_TIMEOUT": "600"}},
+"sketchup": {"command": "/abs/node", "args": ["/abs/agent-creator-mac/mcp/sketchup/enhanced.mjs"],
+             "env": {"SKETCHUP_MCP_TIMEOUT": "600", "SKETCHUP_MCP_UPSTREAM": "/abs/sketchup-mcp/server/index.mjs"}},
 "blender": {"command": "/abs/uvx", "args": ["mcp-for-blender@2.5.2", "--port", "9877"],
             "env": {"BLENDER_PORT": "9877"}}
 ```
@@ -62,13 +65,13 @@ Photoshop 使用已安装技能的 `$skill_dir/mcp/photoshop/visual.mjs`。已�
 
 ```sh
 hermes mcp add cad-dxf --command "$dxf_python" --args "$dxf_server"
-hermes mcp add sketchup --command "$su_node" --env SKETCHUP_MCP_TIMEOUT=600 --args "$su_server"
+hermes mcp add sketchup --command "$su_node" --env SKETCHUP_MCP_TIMEOUT=600 --env SKETCHUP_MCP_UPSTREAM="$su_upstream" --args "$su_server"
 ```
 
 Blender 的参数里有 `--port`。若 Hermes 把它当作自己的选项而报错，就在 Hermes 的 MCP 配置中把参数写成 `mcp-for-blender@2.5.2`、`--port`、`9877` 三项。
 
-注册后重新加载 MCP 或开启新会话，确认工具已出现：`drawing_summary`、`autocad_status`、`autocad_live_status`、`ping`、`get_scene_info`、`photoshop_ping`、`photoshop_inspect_canvas`。
+注册后重新加载 MCP 或开启新会话，确认工具已出现：`drawing_summary`、`autocad_status`、`autocad_live_status`、`ping`、`capture_views`、`get_hierarchy`、`get_scene_info`、`photoshop_ping`、`photoshop_inspect_canvas`。
 
 ## 已验证范围
 
-`cad-dxf` 内置三引擎（ezdxf 文件/预览、macOS 无界面 `AcCoreConsole` 双向校验转存、AutoCAD 2027 原生 CRX 实时桌面桥接 `AcMcpBridge.bundle` 共 13 工具）已在 macOS Apple Silicon + AutoCAD 2027 + Antigravity 实机全链路验证通过。sketchup 和 photoshop 已在 Codex 中实测。Blender MCP 已在 Codex、Claude Code 和 Antigravity 中配置，并实测过 `get_scene_info` 与 `execute_blender_code`。新版桌面插件已在 Codex 核对协议与场景，Blender Lab 已独立验证 stdio 和后台场景。其余组合按各客户端的注册格式编写，尚未逐一实测；首次使用时先调用一次只读工具确认连接。
+`cad-dxf` 内置三引擎（ezdxf 文件/预览、macOS 无界面 `AcCoreConsole` 双向校验转存、AutoCAD 2027 原生 CRX 实时桌面桥接 `AcMcpBridge.bundle` 共 13 工具）已在 macOS Apple Silicon + AutoCAD 2027 + Antigravity 实机全链路验证通过。`sketchup`（上游 v1.10.0 + 内置零依赖增强层 `mcp/sketchup/enhanced.mjs` + `skp_audit.py`）已在 macOS SketchUp 2026（26.0.428）+ Antigravity / Codex 实机验证通过。`photoshop` 已在 Codex 中实测。Blender MCP 已在 Codex、Claude Code 和 Antigravity 中配置，并实测过 `get_scene_info`、`execute_blender_code` 与 `_sun.json` 联动自检。新版桌面插件已在 Codex 核对协议与场景，Blender Lab 已独立验证 stdio 和后台场景。其余组合按各客户端的注册格式编写，尚未逐一实测；首次使用时先调用一次只读工具确认连接。

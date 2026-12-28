@@ -17,7 +17,7 @@ macOS 上的 CAD、SketchUp、Blender、方案 PPT 与 Photoshop 展板工作流
 | 常规 2D DXF 新建、查询、批量修改、结构审计与白纸预览 | 无界面：`cad-dxf` MCP（`drawing_run` / `drawing_summary` / `drawing_preview`）；没有 MCP 时用已可用的 `ezdxf` | [无界面 DXF 与 AutoCAD MCP](references/headless-dxf.md) |
 | 规则 DXF 与原生 DWG 互转、无界面原生 AutoLISP | 无界面：`cad-dxf` MCP 的 `autocad_convert` / `autocad_run_lisp`（macOS 原生 `AcCoreConsole`），或独立脚本 [dxf_to_dwg.py](scripts/dxf_to_dwg.py) | [无界面 DXF 与 AutoCAD MCP](references/headless-dxf.md) |
 | 保留既有布局、块、外参和样式的 DWG 改图；读取画布选区；AutoCAD 原生三维实体；按既有布局打印；用户明确要求操作 AutoCAD 桌面端 | **优先** `cad-dxf` MCP 原生桌面桥接（`autocad_live_*` + `AcMcpBridge.bundle`）；未装桥接或遇弹窗交互时回退桌面 GUI + AutoLISP | 下文 [AutoCAD 桌面操作](#autocad-桌面操作) |
-| SketchUp 几何、墙体、门窗、群组、材质、场景，交付 SKP | `sketchup` MCP 通过 Ruby API 操作活动模型 | [SketchUp MCP](references/sketchup-mcp.md) |
+| SketchUp 建模、建筑改版、多视角审图、室内算量、分析图与 SKP 交付 | `sketchup` MCP（上游 v1.10.0+ 搭配内置 `mcp/sketchup/enhanced.mjs` 增强层） | [SketchUp MCP](references/sketchup-mcp.md) |
 | SKP 导入 Blender，场景构建与出图 | [blender_render.py](scripts/blender_render.py)：无界面 CLI，或在 Live MCP 中调用 `blender_render.run(...)`；SketchUp 用 `9876`，Blender MCP 用 `9877` | [Blender 渲染](references/blender-render.md) |
 | 实物照片复刻、异型局改、开口厚度与隆起、纹理接缝 | 对齐机位，分开核对轮廓、局部剖面、灰模和成品材质 | [实物复刻与验收](blender-workbench/SKILL.md) |
 | 依据建筑照片、室内透视或图纸复刻空间 | 区分实测和推断，固定相机，多视角检查洞口净距和构件位置 | [空间复刻与尺寸](blender-reference-scene/SKILL.md) |
@@ -36,7 +36,7 @@ macOS 上的 CAD、SketchUp、Blender、方案 PPT 与 Photoshop 展板工作流
 4. **检查所需工具。** 按所选路线确认工具可用：
    - 无界面 DXF / DWG：调用 `autocad_status` 确认 `drawing_summary` 与本机 `AcCoreConsole` 可用；无 MCP 时确认 `python3 -c "import ezdxf"` 与 `AcCoreConsole`（或 `ACCORECONSOLE_BIN`）。
    - AutoCAD 桌面：优先调用 `autocad_live_status` 确认 `AcMcpBridge.bundle` 实时桥接已连通（未启动 AutoCAD 时可用 `auto_launch=True` 后台拉起公制新图）；无桥接时再确认客户端桌面控制工具能读到目标 AutoCAD 窗口。
-   - SketchUp：`ping` 和 `model_info` 都有响应。
+   - SketchUp：`ping` 和 `model_info` 都有响应（未打开软件时可先调用 `ensure_sketchup` 拉起），确认 `capture_views` / `get_hierarchy` 增强工具已就绪；建筑/改版任务按原模型标签体系建模，不强套室内算量码。
    - Blender 有磁盘文件时优先后台运行 `run_in_blender.py --tool env_report`。检查未保存的桌面场景用 `blender`，API 查询和独立试验可选 `blender_lab`。见 [MCP 配置与排错](references/blender-mcp.md)。
    - Photoshop 展板用 `photoshop_ping` 核对连接，确认有 `photoshop_inspect_canvas`。已有文档先确认 ID、看原版。缺少自动回图时按[手动回看](references/photoshop-mcp.md#边做边看边改)逐步检查。
    - 工具缺失时说明影响范围和对应指南；不要擅自换成交付不同格式或文件的路线。
@@ -75,7 +75,7 @@ macOS 上的 CAD、SketchUp、Blender、方案 PPT 与 Photoshop 展板工作流
 - **建筑汇报 PPTX**：从交付路径重开核对页数、版式、实际字体与图件编辑性；客户预览 PDF 另存并检查页码、水印和裁切。见[建筑汇报 PPT](architecture-ppt-design/SKILL.md)。
 - **展板 PSD** 保留真实分组、独立图层、可编辑文字，禁止拼合和栅格化文字。整套并排核对主次、风格和重复图，再逐区按原尺寸检查。按[终稿复核](references/photoshop-mcp.md#终稿复核)逐板运行 [psd_audit.py](scripts/psd_audit.py) 并传入 `--expected-text`，清零 `FAIL`，重开终稿试改并核对导出文件。
 - **Blender 交付**按用途做[网格检查](blender-skills/blender-asset-qa/SKILL.md)。复刻另对照原图、重点局部和第二机位。GLB 等交换格式从最终交付路径[独立回读](blender-skills/blender-interchange-qa/SKILL.md)。区分运行成功、各检查通过和未核实部分。
-- **可编辑 SKP**：按 [SketchUp 建模与验收](references/sketchup-mcp.md#建模与验收)从最终路径重开并检查。
+- **可编辑 SKP**：按 [SketchUp L1–L4 分级验收](references/sketchup-mcp.md#6-建模与-l1l4-分级验收)执行 `check_model`、运行 [skp_audit.py](scripts/skp_audit.py) 校验文件头/版本/容器、从最终路径重开核对场景与构件，并用 `capture_views` 视觉抽查。
 
 ## AutoCAD 桌面操作
 

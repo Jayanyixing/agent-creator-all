@@ -58,6 +58,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--save-blend", type=Path, help="Save configured Blender scene to .blend")
     ap.add_argument("--cameras", type=Path, help="Optional SketchUp cameras JSON (auto-detected for .obj)")
     ap.add_argument("--lights", type=Path, help="Optional SketchUp LT lights JSON (auto-detected for .obj)")
+    ap.add_argument("--sun", type=Path, help="Optional SketchUp sun/shadow JSON (auto-detected for .obj)")
     ap.add_argument("--camera", default="auto", help="Camera name, 'auto' (first scene cam or birdseye), or 'birdseye'")
     ap.add_argument("--eye", help="Custom camera eye position in meters 'x,y,z'")
     ap.add_argument("--target", help="Custom camera target position in meters 'x,y,z'")
@@ -76,6 +77,19 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return ap.parse_args(argv)
 
 
+def _load_sun_angles(sun_path: Path) -> tuple[float, float] | None:
+    """Return (elevation_deg, azimuth_deg) from a SketchUp _sun.json if daytime sun is available."""
+    try:
+        data = json.loads(sun_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    elev = data.get("sun_elevation_deg")
+    az = data.get("sun_azimuth_deg")
+    if isinstance(elev, (int, float)) and isinstance(az, (int, float)) and elev > 0.5:
+        return (float(elev), float(az))
+    return None
+
+
 def _self_test() -> None:
     assert abs(srgb_to_linear(0.0)) < 1e-9
     assert abs(srgb_to_linear(1.0) - 1.0) < 1e-6
@@ -84,6 +98,13 @@ def _self_test() -> None:
     ns = parse_args(["model.obj", "-o", "out.png", "--samples", "32", "--engine", "BLENDER_EEVEE", "--eye", "1,2,3", "--target", "4,5,6"])
     assert ns.input == Path("model.obj") and ns.output == Path("out.png") and ns.samples == 32
     assert ns.engine == "BLENDER_EEVEE" and parse_vec3(ns.eye) == (1.0, 2.0, 3.0)
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        sp = Path(td) / "demo_sun.json"
+        sp.write_text(json.dumps({"sun_elevation_deg": 42.5, "sun_azimuth_deg": 135.0}), encoding="utf-8")
+        assert _load_sun_angles(sp) == (42.5, 135.0)
+        sp.write_text(json.dumps({"sun_elevation_deg": -5.0, "sun_azimuth_deg": 180.0}), encoding="utf-8")
+        assert _load_sun_angles(sp) is None
     print("SELF_TEST_OK")
 
 
@@ -141,6 +162,18 @@ def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False
 
     cams_path = args.cameras or (src.with_name(f"{src.stem}_cameras.json") if (src and ext == ".obj") else None)
     lights_path = args.lights or (src.with_name(f"{src.stem}_lights.json") if (src and ext == ".obj") else None)
+    sun_path = args.sun or (src.with_name(f"{src.stem}_sun.json") if (src and ext == ".obj") else None)
+
+    sun_synced = False
+    if sun_path and sun_path.is_file() and not args.no_sky:
+        angles = _load_sun_angles(sun_path)
+        if angles:
+            if "--sun-elevation" not in raw_argv:
+                args.sun_elevation = angles[0]
+                sun_synced = True
+            if "--sun-rotation" not in raw_argv:
+                args.sun_rotation = angles[1]
+                sun_synced = True
 
     aspect = None
     if cams_path and cams_path.is_file():
@@ -149,7 +182,7 @@ def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False
         _load_lights(bpy, sc, lights_path)
 
     # A plain Live import appends geometry without reconfiguring the existing camera or renderer.
-    if live and src and not replace_scene and set(raw_argv) <= {"--save-blend", "--cameras", "--lights"}:
+    if live and src and not replace_scene and set(raw_argv) <= {"--save-blend", "--cameras", "--lights", "--sun"}:
         if args.save_blend:
             _save_scene(bpy, args.save_blend)
         return _scene_summary(bpy, sc, src, args, bounds)
@@ -167,7 +200,7 @@ def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False
 
     sky_flags = {"--sky-strength", "--sun-elevation", "--sun-rotation"}
     preserve_world = is_blend or (live and not replace_scene and sc.world is not None)
-    if not args.no_sky and (not preserve_world or any(f in raw_argv for f in sky_flags)):
+    if not args.no_sky and (not preserve_world or sun_synced or any(f in raw_argv for f in sky_flags)):
         _setup_sky_world(bpy, sc, args.sun_elevation, args.sun_rotation, args.sky_strength)
     elif not preserve_world and sc.world is None:
         w = bpy.data.worlds.new("World")
@@ -476,7 +509,7 @@ def run(input_path: str | Path | None = None, *, replace_scene=False, **kwargs) 
     """In-Blender entry point (for live blender-mcp execute_blender_code calls)."""
     ns = parse_args([])
     ns.input = Path(input_path) if input_path else None
-    for path_key in ("output", "save_blend", "cameras", "lights"):
+    for path_key in ("output", "save_blend", "cameras", "lights", "sun"):
         if kwargs.get(path_key) is not None:
             kwargs[path_key] = Path(kwargs[path_key])
     raw_argv = []

@@ -8,7 +8,7 @@ SketchUp 桥用 9876，桌面 Blender 桥用 9877，可选 Blender Lab 独立会
 
 ## 2. 从 SKP 导出中间文件
 
-- **优先用 `sketchup` MCP 的 `export_for_render`**：在目标目录生成米制 Y-up `<name>.obj`、`.mtl`、贴图文件夹、`<name>_cameras.json` 与 `<name>_lights.json`（临时将组/组件继承材质烘焙到面后回滚，不改原 `.skp`）。
+- **优先用 `sketchup` MCP 的 `export_for_render`**：保持 `blender_script: false`（由本技能的 `blender_render.py` 统一接管，不生成重复的 CPU 脚本）与 `export_sun: true`，在目标目录生成米制 Y-up `<name>.obj`、`.mtl`、贴图文件夹、`<name>_cameras.json`、`<name>_lights.json` 与 `<name>_sun.json`（临时将组/组件继承材质烘焙到面后回滚，不改原 `.skp`）。若模型含难以逐个清理的局部反面，可传 `doublesided_faces: true` 防止 Blender 中变黑或漏面。
 - **未注册 `sketchup` MCP 但运行 SU MCP Bridge 时**：向 `127.0.0.1:9876` 发 `export_for_render` JSON 行请求；也可在 SketchUp 桌面端 **文件 → 导出 → 三维模型** 导出 `.obj` / `.glb` / 二进制 `.fbx`。
 - **避坑要点**：
   - **不要导出 `.dae`（Collada）**：Blender 5.0 起已永久移除原生 Collada 导入器；SketchUp ASCII FBX 亦无法在 Blender 读取。
@@ -36,7 +36,7 @@ SketchUp 桥用 9876，桌面 Blender 桥用 9877，可选 Blender Lab 独立会
 
 ## 4. 无界面控制命令（`blender_render.py`）
 
-支持 `.obj`（自动读同目录 `*_cameras.json` / `*_lights.json`、修补 `Kd` sRGB→线性色值、修正 `Roughness=1.0` 与透明玻璃/水体 `Thin Wall`）、`.glb`/`.gltf`、`.fbx`、`.usd`/`.usdz` 与 `.blend`：
+支持 `.obj`（自动读同目录 `*_cameras.json` / `*_lights.json` / `*_sun.json` 同步 SketchUp 相机、灯位与太阳高度角/方位角，修补 `Kd` sRGB→线性色值、修正 `Roughness=1.0` 与透明玻璃/水体 `Thin Wall`）、`.glb`/`.gltf`、`.fbx`、`.usd`/`.usdz` 与 `.blend`：
 
 ```bash
 # 1) 首次导入 OBJ，保存 .blend 并用 Cycles Metal GPU 出图
@@ -52,7 +52,7 @@ python3 "$skill_dir/scripts/blender_render.py" "/path/to/scene.blend" \
   --sun-elevation 24 --sun-rotation 55 -o "/path/to/courtyard.png" --samples 64 --width 1600
 ```
 
-- 常用参数：`--info`、`--camera <名称|auto|birdseye>`、`--engine CYCLES|BLENDER_EEVEE`、`--samples`、`--width` / `--height`、`--exposure`、`--sky-strength`、`--no-sky`。
+- 常用参数：`--info`、`--camera <名称|auto|birdseye>`、`--sun <sun.json>`、`--engine CYCLES|BLENDER_EEVEE`、`--samples`、`--width` / `--height`、`--exposure`、`--sky-strength`、`--no-sky`。显式传入 `--sun-elevation` / `--sun-rotation` 时覆盖 `_sun.json`。
 - 若需桌面人工继续调整，运行 `open -a Blender /path/to/scene.blend`；启动后用 `get_addon_status` 核对协议与端口，再用 `get_scene_info` 确认场景。
 
 ## 5. 验收核对与全套子技能路由
