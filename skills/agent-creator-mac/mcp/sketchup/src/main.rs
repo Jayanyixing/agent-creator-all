@@ -12,8 +12,9 @@ use std::process::ExitCode;
 
 use crate::ffi::SketchUpApi;
 use crate::headless::{
-    audit_skp_container, headless_export_obj, headless_find, headless_hierarchy, headless_info,
-    headless_save_version, headless_scenes, headless_tags_materials,
+    audit_skp_container, headless_export_obj, headless_extract_thumbnail, headless_find,
+    headless_hierarchy, headless_info, headless_save_version, headless_scenes,
+    headless_tags_materials,
 };
 use crate::mcp::{run_mcp_stdio, McpConfig, SERVER_VERSION};
 
@@ -23,8 +24,9 @@ fn print_help() {
 \n\
 USAGE:\n\
   sketchup-mcp-rs [--mcp] [--upstream <index.mjs>]     Run unified MCP stdio server (default)\n\
-  sketchup-mcp-rs audit <file.skp> [--expected-version V] [--min-bytes N] [--require-thumbnail] [--extract-thumbnail PATH]\n\
-  sketchup-mcp-rs info <file.skp> [--expected-version V] [--extract-thumbnail PATH]\n\
+  sketchup-mcp-rs audit <file.skp> [--expected-version V] [--min-bytes N] [--require-thumbnail] [--extract-thumbnail PATH [--overwrite]]\n\
+  sketchup-mcp-rs info <file.skp> [--expected-version V] [--require-thumbnail]\n\
+  sketchup-mcp-rs extract-thumbnail <file.skp> <out.png> [--overwrite]\n\
   sketchup-mcp-rs scenes <file.skp> [--filter REGEX] [--include-hidden-tags]\n\
   sketchup-mcp-rs tags <file.skp> [--filter REGEX] [--include-definitions]\n\
   sketchup-mcp-rs hierarchy <file.skp> [--max-depth N] [--max-nodes N]\n\
@@ -51,10 +53,13 @@ fn run_cli(args: &[String]) -> i32 {
             let mut min_bytes: usize = 1024;
             let mut req_thumb = false;
             let mut ext_thumb: Option<PathBuf> = None;
+            let mut overwrite = false;
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--expected-version" => expected = Some(next_arg(args, &mut i, "--expected-version")?),
+                    "--expected-version" => {
+                        expected = Some(next_arg(args, &mut i, "--expected-version")?)
+                    }
                     "--min-bytes" => {
                         min_bytes = next_arg(args, &mut i, "--min-bytes")?
                             .parse()
@@ -62,35 +67,67 @@ fn run_cli(args: &[String]) -> i32 {
                     }
                     "--require-thumbnail" => req_thumb = true,
                     "--extract-thumbnail" => {
-                        ext_thumb = Some(PathBuf::from(next_arg(args, &mut i, "--extract-thumbnail")?));
+                        ext_thumb = Some(PathBuf::from(next_arg(
+                            args,
+                            &mut i,
+                            "--extract-thumbnail",
+                        )?));
                     }
+                    "--overwrite" => overwrite = true,
                     other => return Err(format!("Unknown flag: {other}")),
                 }
                 i += 1;
             }
-            let r = audit_skp_container(&skp, expected.as_deref(), min_bytes, req_thumb, ext_thumb.as_deref())?;
-            let code = if r.get("ok").and_then(|v| v.as_bool()) == Some(true) { 0 } else { 1 };
+            let mut r = audit_skp_container(&skp, expected.as_deref(), min_bytes, req_thumb)?;
+            if let Some(ref out_thumb) = ext_thumb {
+                let ex = headless_extract_thumbnail(&skp, out_thumb, overwrite)?;
+                if let Some(c) = r.get_mut("container").and_then(|v| v.as_object_mut()) {
+                    c.insert("thumbnail_extracted_to".into(), ex["output_path"].clone());
+                }
+            }
+            let code = if r.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                0
+            } else {
+                1
+            };
             Ok((r, code))
         })(),
         "info" => (|| {
             let skp = PathBuf::from(args.get(1).ok_or("Missing <file.skp>")?);
             let mut expected: Option<String> = None;
-            let mut ext_thumb: Option<PathBuf> = None;
             let mut req_thumb = false;
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--expected-version" => expected = Some(next_arg(args, &mut i, "--expected-version")?),
-                    "--require-thumbnail" => req_thumb = true,
-                    "--extract-thumbnail" => {
-                        ext_thumb = Some(PathBuf::from(next_arg(args, &mut i, "--extract-thumbnail")?));
+                    "--expected-version" => {
+                        expected = Some(next_arg(args, &mut i, "--expected-version")?)
                     }
+                    "--require-thumbnail" => req_thumb = true,
                     other => return Err(format!("Unknown flag: {other}")),
                 }
                 i += 1;
             }
-            let r = headless_info(&skp, expected.as_deref(), req_thumb, ext_thumb.as_deref())?;
-            Ok((r, 0))
+            let r = headless_info(&skp, expected.as_deref(), req_thumb)?;
+            let code = if r.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                0
+            } else {
+                1
+            };
+            Ok((r, code))
+        })(),
+        "extract-thumbnail" => (|| {
+            let skp = PathBuf::from(args.get(1).ok_or("Missing <file.skp>")?);
+            let out = PathBuf::from(args.get(2).ok_or("Missing <out.png>")?);
+            let mut overwrite = false;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--overwrite" => overwrite = true,
+                    other => return Err(format!("Unknown flag: {other}")),
+                }
+                i += 1;
+            }
+            Ok((headless_extract_thumbnail(&skp, &out, overwrite)?, 0))
         })(),
         "scenes" => (|| {
             let skp = PathBuf::from(args.get(1).ok_or("Missing <file.skp>")?);
@@ -102,12 +139,19 @@ fn run_cli(args: &[String]) -> i32 {
                 match args[i].as_str() {
                     "--filter" => filter = Some(next_arg(args, &mut i, "--filter")?),
                     "--include-hidden-tags" => inc_tags = true,
-                    "--limit" => limit = next_arg(args, &mut i, "--limit")?.parse().map_err(|_| "Invalid --limit")?,
+                    "--limit" => {
+                        limit = next_arg(args, &mut i, "--limit")?
+                            .parse()
+                            .map_err(|_| "Invalid --limit")?
+                    }
                     other => return Err(format!("Unknown flag: {other}")),
                 }
                 i += 1;
             }
-            Ok((headless_scenes(&skp, filter.as_deref(), true, inc_tags, limit)?, 0))
+            Ok((
+                headless_scenes(&skp, filter.as_deref(), true, inc_tags, limit)?,
+                0,
+            ))
         })(),
         "tags" => (|| {
             let skp = PathBuf::from(args.get(1).ok_or("Missing <file.skp>")?);
@@ -119,12 +163,19 @@ fn run_cli(args: &[String]) -> i32 {
                 match args[i].as_str() {
                     "--filter" => filter = Some(next_arg(args, &mut i, "--filter")?),
                     "--include-definitions" => inc_defs = true,
-                    "--limit" => limit = next_arg(args, &mut i, "--limit")?.parse().map_err(|_| "Invalid --limit")?,
+                    "--limit" => {
+                        limit = next_arg(args, &mut i, "--limit")?
+                            .parse()
+                            .map_err(|_| "Invalid --limit")?
+                    }
                     other => return Err(format!("Unknown flag: {other}")),
                 }
                 i += 1;
             }
-            Ok((headless_tags_materials(&skp, filter.as_deref(), inc_defs, limit)?, 0))
+            Ok((
+                headless_tags_materials(&skp, filter.as_deref(), inc_defs, limit)?,
+                0,
+            ))
         })(),
         "hierarchy" => (|| {
             let skp = PathBuf::from(args.get(1).ok_or("Missing <file.skp>")?);
@@ -133,13 +184,24 @@ fn run_cli(args: &[String]) -> i32 {
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--max-depth" => max_depth = next_arg(args, &mut i, "--max-depth")?.parse().map_err(|_| "Invalid --max-depth")?,
-                    "--max-nodes" => max_nodes = next_arg(args, &mut i, "--max-nodes")?.parse().map_err(|_| "Invalid --max-nodes")?,
+                    "--max-depth" => {
+                        max_depth = next_arg(args, &mut i, "--max-depth")?
+                            .parse()
+                            .map_err(|_| "Invalid --max-depth")?
+                    }
+                    "--max-nodes" => {
+                        max_nodes = next_arg(args, &mut i, "--max-nodes")?
+                            .parse()
+                            .map_err(|_| "Invalid --max-nodes")?
+                    }
                     other => return Err(format!("Unknown flag: {other}")),
                 }
                 i += 1;
             }
-            Ok((headless_hierarchy(&skp, max_depth, max_nodes, true, true)?, 0))
+            Ok((
+                headless_hierarchy(&skp, max_depth, max_nodes, true, true)?,
+                0,
+            ))
         })(),
         "find" => (|| {
             let skp = PathBuf::from(args.get(1).ok_or("Missing <file.skp>")?);
@@ -156,8 +218,16 @@ fn run_cli(args: &[String]) -> i32 {
                     "--tag" => tag = Some(next_arg(args, &mut i, "--tag")?),
                     "--definition" => defn = Some(next_arg(args, &mut i, "--definition")?),
                     "--type" => etype = Some(next_arg(args, &mut i, "--type")?),
-                    "--limit" => limit = next_arg(args, &mut i, "--limit")?.parse().map_err(|_| "Invalid --limit")?,
-                    "--max-depth" => max_depth = next_arg(args, &mut i, "--max-depth")?.parse().map_err(|_| "Invalid --max-depth")?,
+                    "--limit" => {
+                        limit = next_arg(args, &mut i, "--limit")?
+                            .parse()
+                            .map_err(|_| "Invalid --limit")?
+                    }
+                    "--max-depth" => {
+                        max_depth = next_arg(args, &mut i, "--max-depth")?
+                            .parse()
+                            .map_err(|_| "Invalid --max-depth")?
+                    }
                     other => return Err(format!("Unknown flag: {other}")),
                 }
                 i += 1;
@@ -279,7 +349,15 @@ fn main() -> ExitCode {
     let exit_code = if let Some(first) = args.first() {
         if matches!(
             first.as_str(),
-            "audit" | "info" | "scenes" | "tags" | "hierarchy" | "find" | "export-obj" | "save-version"
+            "audit"
+                | "info"
+                | "extract-thumbnail"
+                | "scenes"
+                | "tags"
+                | "hierarchy"
+                | "find"
+                | "export-obj"
+                | "save-version"
         ) {
             run_cli(&args)
         } else {
@@ -327,10 +405,16 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use crate::ffi::{parse_model_version, SUPoint3D, SUTransformation};
-    use crate::headless::parse_skp_header;
+    use crate::ffi::{parse_model_version, SUPlane3D, SUPoint3D, SUTransformation};
+    use crate::headless::{
+        audit_skp_container, parse_skp_header, paths_refer_to_same_file, plane_intersects_box_mm,
+        validate_export_stem,
+    };
     use crate::tools::{decorate_stock_tools, HEADLESS_TOOL_NAMES};
     use serde_json::json;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use tempfile::TempDir;
 
     #[test]
     fn test_version_enum_mapping() {
@@ -348,7 +432,11 @@ mod tests {
         t.values[12] = 10.0;
         t.values[13] = 20.0;
         t.values[14] = 30.0;
-        let p = t.transform_point(SUPoint3D { x: 1.0, y: 2.0, z: 3.0 });
+        let p = t.transform_point(SUPoint3D {
+            x: 1.0,
+            y: 2.0,
+            z: 3.0,
+        });
         assert!((p.x - 11.0).abs() < 1e-9);
         assert!((p.y - 22.0).abs() < 1e-9);
         assert!((p.z - 33.0).abs() < 1e-9);
@@ -370,6 +458,76 @@ mod tests {
     }
 
     #[test]
+    fn test_corrupt_2026_header_without_zip_fails_audit() {
+        let td = TempDir::new().unwrap();
+        let p = td.path().join("corrupt_2026.skp");
+        let text = "\u{feff}SketchUp Model\u{feff}{26.0.428}";
+        let mut bytes: Vec<u8> = text.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        bytes.resize(4096, 0);
+        fs::write(&p, &bytes).unwrap();
+        let report = audit_skp_container(&p, Some("2026"), 1024, true).unwrap();
+        assert_eq!(report["ok"], json!(false));
+        let codes: Vec<&str> = report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["status"] == "FAIL")
+            .filter_map(|c| c["code"].as_str())
+            .collect();
+        assert!(codes.contains(&"missing_zip_container"));
+        assert!(codes.contains(&"missing_thumbnail"));
+        assert!(codes.contains(&"expected_version"));
+    }
+
+    #[test]
+    fn test_same_file_detection_symlink_and_hardlink() {
+        let td = TempDir::new().unwrap();
+        let orig = td.path().join("model.skp");
+        let sym = td.path().join("link.png");
+        let hard = td.path().join("hard.png");
+        let other = td.path().join("other.png");
+        fs::write(&orig, b"hello").unwrap();
+        symlink(&orig, &sym).unwrap();
+        fs::hard_link(&orig, &hard).unwrap();
+        assert!(paths_refer_to_same_file(&orig, &orig));
+        assert!(paths_refer_to_same_file(&orig, &sym));
+        assert!(paths_refer_to_same_file(&orig, &hard));
+        assert!(!paths_refer_to_same_file(&orig, &other));
+    }
+
+    #[test]
+    fn test_validate_export_stem_rejects_traversal() {
+        assert_eq!(validate_export_stem("museum_v2").unwrap(), "museum_v2");
+        assert!(validate_export_stem("../escape").is_err());
+        assert!(validate_export_stem("a/b").is_err());
+        assert!(validate_export_stem("a\\b").is_err());
+        assert!(validate_export_stem("..").is_err());
+        assert!(validate_export_stem("   ").is_err());
+    }
+
+    #[test]
+    fn test_plane_intersects_box_mm() {
+        // Horizontal section plane at z = 1200 mm (47.244094488 in): 0x + 0y - 1z + 47.244094488 = 0
+        let plane = SUPlane3D {
+            a: 0.0,
+            b: 0.0,
+            c: -1.0,
+            d: 1200.0 / 25.4,
+        };
+        let id = SUTransformation::identity();
+        assert!(plane_intersects_box_mm(
+            &plane,
+            &id,
+            &[5000.0, 5000.0, 0.0, 10000.0, 10000.0, 3000.0]
+        ));
+        assert!(!plane_intersects_box_mm(
+            &plane,
+            &id,
+            &[0.0, 0.0, 2000.0, 10000.0, 10000.0, 5000.0]
+        ));
+    }
+
+    #[test]
     fn test_decorate_stock_tools_merges_headless_and_desktop() {
         let stock = vec![
             json!({ "name": "ping", "description": "ping", "inputSchema": { "type": "object", "properties": {} } }),
@@ -384,8 +542,21 @@ mod tests {
         }
         assert!(names.contains(&"capture_views"));
         assert!(names.contains(&"get_hierarchy"));
-        let efr = out.iter().find(|t| t["name"] == "export_for_render").unwrap();
-        assert_eq!(efr["inputSchema"]["properties"]["blender_script"]["default"], json!(false));
+        let info = out
+            .iter()
+            .find(|t| t["name"] == "skp_headless_info")
+            .unwrap();
+        assert!(info["inputSchema"]["properties"]
+            .get("extract_thumbnail")
+            .is_none());
+        let efr = out
+            .iter()
+            .find(|t| t["name"] == "export_for_render")
+            .unwrap();
+        assert_eq!(
+            efr["inputSchema"]["properties"]["blender_script"]["default"],
+            json!(false)
+        );
         assert!(efr["inputSchema"]["properties"]["export_sun"].is_object());
     }
 }

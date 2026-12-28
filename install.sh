@@ -68,6 +68,18 @@ excludes=(
 lock=mcp/photoshop/package-lock.json
 autocad_req=mcp/autocad/requirements.txt
 sketchup_cargo=mcp/sketchup/Cargo.toml
+
+sketchup_build_fingerprint() {
+  local base="$1/mcp/sketchup"
+  [ -f "$base/Cargo.toml" ] || { echo ""; return; }
+  (
+    cd "$base"
+    find Cargo.toml Cargo.lock build_and_install.sh src -type f 2>/dev/null | LC_ALL=C sort | while IFS= read -r f; do
+      printf '%s\n' "$f"
+      cksum < "$f"
+    done
+  ) | cksum
+}
 backup_root="${XDG_STATE_HOME:-$HOME/.local/state}/$skill/backups/$(date +%Y%m%d-%H%M%S)-$$"
 
 synced=0
@@ -125,14 +137,14 @@ for client in ${requested:-$all_clients}; do
 
   old_lock=""
   old_ac_req=""
-  old_su_cargo=""
+  old_su_fp=""
   if [ -d "$previous" ]; then
     backup="$backup_root/$client/$(basename "$previous")"
     mkdir -p "$backup"
     rsync -a "${excludes[@]}" "$previous/" "$backup/"
     if [ -f "$previous/$lock" ]; then old_lock="$(cksum < "$previous/$lock")"; fi
     if [ -f "$previous/$autocad_req" ]; then old_ac_req="$(cksum < "$previous/$autocad_req")"; fi
-    if [ -f "$previous/$sketchup_cargo" ]; then old_su_cargo="$(cksum < "$previous/$sketchup_cargo")"; fi
+    old_su_fp="$(sketchup_build_fingerprint "$previous")"
   fi
   if [ "$previous" = "$legacy" ]; then
     mkdir -p "$legacy/$pending"
@@ -168,8 +180,8 @@ for client in ${requested:-$all_clients}; do
     echo "  AutoCAD MCP 依赖清单有变化，请在 $dst/mcp/autocad 运行:"
     echo "  uv pip install --python .venv/bin/python -r requirements.txt"
   fi
-  if [ -f "$dst/$sketchup_cargo" ] && { [ ! -x "$HOME/.local/bin/sketchup-mcp-rs" ] || [ "$old_su_cargo" != "$(cksum < "$dst/$sketchup_cargo")" ]; }; then
-    echo "  SketchUp Rust 双引擎清单有变化或未编译，请运行:"
+  if [ -f "$dst/$sketchup_cargo" ] && { [ ! -x "$HOME/.local/bin/sketchup-mcp-rs" ] || [ "$old_su_fp" != "$(sketchup_build_fingerprint "$dst")" ]; }; then
+    echo "  SketchUp Rust 双引擎源码/清单有变化或未编译，请运行:"
     echo "  bash \"$dst/mcp/sketchup/build_and_install.sh\""
   fi
   synced=$((synced + 1))

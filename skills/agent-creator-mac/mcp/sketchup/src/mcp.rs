@@ -1,12 +1,15 @@
 //! Unified JSON-RPC 2.0 MCP stdio server combining:
 //! 1. Native Rust Headless Engine (`skp_headless_*`) via `SketchUpAPI.framework` (never spawns Node or desktop SketchUp).
-//! 2. Lazy upstream `2ez4gcx/sketchup-mcp` Node bridge + all 12 enhanced desktop live tools.
+//! 2. Lazy upstream `2ez4gcx/sketchup-mcp` Node bridge + 12 enhanced desktop live tools,
+//!    with bounded timeouts, dead-child recovery (no auto-replay of writes), single-handshake passthrough,
+//!    and strict receipt validation.
 
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,8 +19,9 @@ use serde_json::{json, Map, Value};
 use tempfile::TempDir;
 
 use crate::headless::{
-    headless_export_obj, headless_find, headless_hierarchy, headless_info, headless_save_version,
-    headless_scenes, headless_tags_materials, read_skp_header_version,
+    headless_export_obj, headless_extract_thumbnail, headless_find, headless_hierarchy,
+    headless_info, headless_save_version, headless_scenes, headless_tags_materials,
+    paths_refer_to_same_file, read_skp_header_version,
 };
 use crate::ruby_ops::{
     build_capture_views, build_edit_material, build_export_obj_with_options, build_find_entities,
@@ -25,15 +29,14 @@ use crate::ruby_ops::{
     build_manage_scene, build_read_shadow_sun, build_save_model_versioned, build_set_camera,
     build_set_shadow_info, build_set_visibility, build_sync_undo, JSON_SENTINEL,
 };
-use crate::tools::{
-    decorate_stock_tools, headless_tools, is_headless_tool, EXTRA_INSTRUCTIONS,
-};
+use crate::tools::{decorate_stock_tools, headless_tools, is_headless_tool, EXTRA_INSTRUCTIONS};
 
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub struct McpConfig {
     pub upstream_path: PathBuf,
     pub enhanced: bool,
+    pub upstream_timeout_sec: u64,
 }
 
 impl McpConfig {
@@ -53,9 +56,15 @@ impl McpConfig {
         let enhanced = env::var("SKETCHUP_MCP_ENHANCED")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
+        let upstream_timeout_sec = env::var("SKETCHUP_MCP_TIMEOUT")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(120)
+            .clamp(5, 3600);
         Self {
             upstream_path,
             enhanced,
+            upstream_timeout_sec,
         }
     }
 }
@@ -153,19 +162,30 @@ fn err_text(msg: impl AsRef<str>) -> Value {
     })
 }
 
-fn parse_ruby_json_result(tool_res: &Value) -> Result<Value, String> {
-    let blocks = tool_res
+fn err_json(data: Value) -> Value {
+    json!({
+        "isError": true,
+        "content": [{ "type": "text", "text": serde_json::to_string(&data).unwrap_or_else(|_| "{}".into()) }]
+    })
+}
+
+fn extract_tool_text(tool_res: &Value) -> String {
+    tool_res
         .get("content")
         .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let raw_text: String = blocks
-        .iter()
-        .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
-        .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
-        .collect::<Vec<_>>()
-        .join("\n");
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
+                .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
 
+fn parse_ruby_json_result(tool_res: &Value) -> Result<Value, String> {
+    let raw_text = extract_tool_text(tool_res);
     if tool_res.get("isError").and_then(|v| v.as_bool()) == Some(true) {
         return Err(if raw_text.is_empty() {
             "SketchUp run_ruby failed".to_string()
@@ -187,22 +207,35 @@ fn parse_ruby_json_result(tool_res: &Value) -> Result<Value, String> {
     };
     let rest = &stdout_str[idx + JSON_SENTINEL.len()..];
     let first_line = rest.lines().next().unwrap_or("");
-    serde_json::from_str(first_line)
-        .map_err(|e| format!("Failed to parse Ruby JSON payload: {e}"))
+    serde_json::from_str(first_line).map_err(|e| format!("Failed to parse Ruby JSON payload: {e}"))
 }
 
-// ---- Lazy Upstream Child Client ----
+// ---- Lazy Upstream Child Client with Timeout & Broken-Pipe Recovery ----
+
+enum UpstreamErr {
+    /// Transport/process died or timed out -> drop and clear the child so next call reconnects.
+    Transport(String),
+    /// Upstream stayed alive and returned a JSON-RPC protocol error.
+    Rpc(String),
+}
+
+impl UpstreamErr {
+    fn into_string(self) -> String {
+        match self {
+            Self::Transport(s) | Self::Rpc(s) => s,
+        }
+    }
+}
 
 struct UpstreamClient {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    rx: Receiver<Result<String, String>>,
     next_id: u64,
-    init_result: Value,
 }
 
 impl UpstreamClient {
-    fn spawn(upstream_path: &Path, init_params: &Value) -> Result<Self, String> {
+    fn spawn_raw(upstream_path: &Path) -> Result<Self, String> {
         if !upstream_path.is_file() {
             return Err(format!(
                 "Upstream sketchup-mcp script not found at {}",
@@ -219,7 +252,13 @@ impl UpstreamClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-            .map_err(|e| format!("Failed to spawn {} {}: {e}", node.display(), upstream_path.display()))?;
+            .map_err(|e| {
+                format!(
+                    "Failed to spawn {} {}: {e}",
+                    node.display(),
+                    upstream_path.display()
+                )
+            })?;
 
         let stdin = child
             .stdin
@@ -230,32 +269,71 @@ impl UpstreamClient {
             .take()
             .ok_or_else(|| "Failed to acquire upstream stdout".to_string())?;
 
-        let mut client = Self {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => {
+                        let _ = tx.send(Err(
+                            "Upstream sketchup-mcp closed stdout unexpectedly".into()
+                        ));
+                        break;
+                    }
+                    Ok(_) => {
+                        if tx.send(Ok(line.clone())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("Upstream read failed: {e}")));
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
             child,
             stdin,
-            stdout: BufReader::new(stdout),
+            rx,
             next_id: 1,
-            init_result: Value::Null,
-        };
-        let init_res = client.request("initialize", Some(init_params.clone()))?;
-        client.notify("notifications/initialized", None)?;
-        client.init_result = init_res;
+        })
+    }
+
+    fn spawn_handshaked(upstream_path: &Path, init_params: &Value) -> Result<Self, String> {
+        let mut client = Self::spawn_raw(upstream_path)?;
+        let handshake_timeout = Duration::from_secs(15);
+        let _ = client
+            .request_with_timeout("initialize", Some(init_params.clone()), handshake_timeout)
+            .map_err(UpstreamErr::into_string)?;
+        client
+            .notify("notifications/initialized", None)
+            .map_err(UpstreamErr::into_string)?;
         Ok(client)
     }
 
-    fn notify(&mut self, method: &str, params: Option<Value>) -> Result<(), String> {
+    fn notify(&mut self, method: &str, params: Option<Value>) -> Result<(), UpstreamErr> {
         let msg = if let Some(p) = params {
             json!({ "jsonrpc": "2.0", "method": method, "params": p })
         } else {
             json!({ "jsonrpc": "2.0", "method": method })
         };
-        writeln!(self.stdin, "{msg}").map_err(|e| format!("Upstream write failed: {e}"))?;
+        writeln!(self.stdin, "{msg}")
+            .map_err(|e| UpstreamErr::Transport(format!("Upstream write failed: {e}")))?;
         self.stdin
             .flush()
-            .map_err(|e| format!("Upstream flush failed: {e}"))
+            .map_err(|e| UpstreamErr::Transport(format!("Upstream flush failed: {e}")))
     }
 
-    fn request(&mut self, method: &str, params: Option<Value>) -> Result<Value, String> {
+    fn request_with_timeout(
+        &mut self,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Value, UpstreamErr> {
         let id = format!("su_rs_{}", self.next_id);
         self.next_id += 1;
         let msg = if let Some(p) = params {
@@ -263,22 +341,37 @@ impl UpstreamClient {
         } else {
             json!({ "jsonrpc": "2.0", "id": id, "method": method })
         };
-        writeln!(self.stdin, "{msg}").map_err(|e| format!("Upstream write failed: {e}"))?;
+        writeln!(self.stdin, "{msg}")
+            .map_err(|e| UpstreamErr::Transport(format!("Upstream write failed: {e}")))?;
         self.stdin
             .flush()
-            .map_err(|e| format!("Upstream flush failed: {e}"))?;
+            .map_err(|e| UpstreamErr::Transport(format!("Upstream flush failed: {e}")))?;
 
-        let mut line = String::new();
+        let deadline = Instant::now() + timeout;
         loop {
-            line.clear();
-            let n = self
-                .stdout
-                .read_line(&mut line)
-                .map_err(|e| format!("Upstream read failed: {e}"))?;
-            if n == 0 {
-                return Err("Upstream sketchup-mcp closed stdout unexpectedly".to_string());
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(UpstreamErr::Transport(format!(
+                    "Upstream sketchup-mcp timed out after {}s on '{method}'",
+                    timeout.as_secs()
+                )));
             }
-            let trimmed = line.trim();
+            let raw = match self.rx.recv_timeout(rem) {
+                Ok(Ok(line)) => line,
+                Ok(Err(e)) => return Err(UpstreamErr::Transport(e)),
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(UpstreamErr::Transport(format!(
+                        "Upstream sketchup-mcp timed out after {}s on '{method}'",
+                        timeout.as_secs()
+                    )));
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(UpstreamErr::Transport(
+                        "Upstream sketchup-mcp process exited unexpectedly".to_string(),
+                    ));
+                }
+            };
+            let trimmed = raw.trim();
             if trimmed.is_empty() {
                 continue;
             }
@@ -291,7 +384,7 @@ impl UpstreamClient {
                         .get("message")
                         .and_then(|v| v.as_str())
                         .unwrap_or("Upstream MCP error");
-                    return Err(msg.to_string());
+                    return Err(UpstreamErr::Rpc(msg.to_string()));
                 }
                 return Ok(resp.get("result").cloned().unwrap_or(Value::Null));
             }
@@ -312,6 +405,7 @@ struct McpServer {
     cfg: McpConfig,
     init_params: Value,
     upstream: Option<UpstreamClient>,
+    upstream_has_run_ruby: Option<bool>,
 }
 
 impl McpServer {
@@ -324,31 +418,65 @@ impl McpServer {
                 "clientInfo": { "name": "sketchup-mcp-rs", "version": SERVER_VERSION }
             }),
             upstream: None,
+            upstream_has_run_ruby: None,
         }
+    }
+
+    fn reset_upstream(&mut self) {
+        self.upstream = None;
     }
 
     fn ensure_upstream(&mut self) -> Result<&mut UpstreamClient, String> {
         if self.upstream.is_none() {
-            let client = UpstreamClient::spawn(&self.cfg.upstream_path, &self.init_params)?;
+            let client = if self.cfg.enhanced {
+                UpstreamClient::spawn_handshaked(&self.cfg.upstream_path, &self.init_params)?
+            } else {
+                // Passthrough mode: do NOT pre-send initialize; let client handshake pass 1-to-1.
+                UpstreamClient::spawn_raw(&self.cfg.upstream_path)?
+            };
             self.upstream = Some(client);
         }
         Ok(self.upstream.as_mut().unwrap())
     }
 
+    /// Execute an upstream RPC with bounded timeout; if transport breaks or times out,
+    /// drop the dead child so the next request reconnects cleanly (without auto-replaying).
+    fn call_upstream(
+        &mut self,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let res = {
+            let up = self.ensure_upstream()?;
+            up.request_with_timeout(method, params, timeout)
+        };
+        match res {
+            Ok(val) => Ok(val),
+            Err(UpstreamErr::Transport(e)) => {
+                self.reset_upstream();
+                Err(e)
+            }
+            Err(UpstreamErr::Rpc(e)) => Err(e),
+        }
+    }
+
     fn call_upstream_tool(&mut self, name: &str, args: Value) -> Result<Value, String> {
-        self.ensure_upstream()?
-            .request("tools/call", Some(json!({ "name": name, "arguments": args })))
+        let timeout = Duration::from_secs(self.cfg.upstream_timeout_sec);
+        self.call_upstream(
+            "tools/call",
+            Some(json!({ "name": name, "arguments": args })),
+            timeout,
+        )
     }
 
     fn run_ruby_json(&mut self, code: String, undo_step: bool) -> Result<Value, String> {
-        let res = self.call_upstream_tool(
-            "run_ruby",
-            json!({ "code": code, "undo_step": undo_step }),
-        )?;
+        let res =
+            self.call_upstream_tool("run_ruby", json!({ "code": code, "undo_step": undo_step }))?;
         parse_ruby_json_result(&res)
     }
 
-    fn handle_headless_tool(&self, name: &str, args: &Value) -> Result<Value, String> {
+    fn handle_headless_tool(&self, name: &str, args: &Value) -> Value {
         let req_path = |key: &str| -> Result<PathBuf, String> {
             let s = args
                 .get(key)
@@ -359,21 +487,26 @@ impl McpServer {
             Ok(PathBuf::from(s))
         };
 
-        match name {
-            "skp_headless_info" => {
+        let res: Result<Value, String> = match name {
+            "skp_headless_info" => (|| {
                 let p = req_path("path")?;
                 let expected = args.get("expected_version").and_then(|v| v.as_str());
                 let req_thumb = args
                     .get("require_thumbnail")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let ext_thumb = args
-                    .get("extract_thumbnail")
-                    .and_then(|v| v.as_str())
-                    .map(PathBuf::from);
-                headless_info(&p, expected, req_thumb, ext_thumb.as_deref())
-            }
-            "skp_headless_scenes" => {
+                headless_info(&p, expected, req_thumb)
+            })(),
+            "skp_headless_extract_thumbnail" => (|| {
+                let p = req_path("path")?;
+                let out_p = req_path("output_path")?;
+                let overwrite = args
+                    .get("overwrite")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                headless_extract_thumbnail(&p, &out_p, overwrite)
+            })(),
+            "skp_headless_scenes" => (|| {
                 let p = req_path("path")?;
                 let filter = args.get("filter").and_then(|v| v.as_str());
                 let inc_cam = args
@@ -386,8 +519,8 @@ impl McpServer {
                     .unwrap_or(false);
                 let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
                 headless_scenes(&p, filter, inc_cam, inc_tags, limit)
-            }
-            "skp_headless_tags_materials" => {
+            })(),
+            "skp_headless_tags_materials" => (|| {
                 let p = req_path("path")?;
                 let filter = args.get("filter").and_then(|v| v.as_str());
                 let inc_defs = args
@@ -396,11 +529,15 @@ impl McpServer {
                     .unwrap_or(false);
                 let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
                 headless_tags_materials(&p, filter, inc_defs, limit)
-            }
-            "skp_headless_hierarchy" => {
+            })(),
+            "skp_headless_hierarchy" => (|| {
                 let p = req_path("path")?;
-                let max_depth = args.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
-                let max_nodes = args.get("max_nodes").and_then(|v| v.as_u64()).unwrap_or(250) as usize;
+                let max_depth =
+                    args.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
+                let max_nodes = args
+                    .get("max_nodes")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(250) as usize;
                 let inc_hidden = args
                     .get("include_hidden")
                     .and_then(|v| v.as_bool())
@@ -410,8 +547,8 @@ impl McpServer {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
                 headless_hierarchy(&p, max_depth, max_nodes, inc_hidden, inc_bounds)
-            }
-            "skp_headless_find" => {
+            })(),
+            "skp_headless_find" => (|| {
                 let p = req_path("path")?;
                 let within = args
                     .get("within_bounds_mm")
@@ -438,8 +575,8 @@ impl McpServer {
                     args.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(6) as usize,
                     args.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize,
                 )
-            }
-            "skp_headless_export_obj" => {
+            })(),
+            "skp_headless_export_obj" => (|| {
                 let p = req_path("path")?;
                 let folder = req_path("folder")?;
                 headless_export_obj(
@@ -463,8 +600,8 @@ impl McpServer {
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false),
                 )
-            }
-            "skp_headless_save_version" => {
+            })(),
+            "skp_headless_save_version" => (|| {
                 let p = req_path("path")?;
                 let out_p = req_path("output_path")?;
                 let ver = args
@@ -488,8 +625,22 @@ impl McpServer {
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false),
                 )
-            }
+            })(),
             _ => Err(format!("Unknown headless tool '{name}'")),
+        };
+
+        match res {
+            Ok(val) => {
+                // Propagate audit/expected_version failure on skp_headless_info while keeping full report.
+                if name == "skp_headless_info"
+                    && val.get("ok").and_then(|v| v.as_bool()) == Some(false)
+                {
+                    err_json(val)
+                } else {
+                    ok_text(val)
+                }
+            }
+            Err(e) => err_text(e),
         }
     }
 
@@ -564,15 +715,7 @@ impl McpServer {
 
     fn handle_ping(&mut self, args: Value) -> Result<Value, String> {
         let res = self.call_upstream_tool("ping", args)?;
-        let raw = res
-            .get("content")
-            .and_then(|c| c.as_array())
-            .and_then(|a| {
-                a.iter()
-                    .find(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
-            })
-            .and_then(|b| b.get("text").and_then(|t| t.as_str()))
-            .unwrap_or("");
+        let raw = extract_tool_text(&res);
         if res.get("isError").and_then(|v| v.as_bool()) == Some(true) {
             let low = raw.to_ascii_lowercase();
             if low.contains("undefined method") && low.contains("title") && low.contains("nil") {
@@ -586,7 +729,10 @@ impl McpServer {
             }
             return Ok(res);
         }
-        if let Ok(Value::Object(mut parsed)) = serde_json::from_str::<Value>(raw) {
+        if let Ok(Value::Object(mut parsed)) = serde_json::from_str::<Value>(&raw) {
+            if let Some(rr) = parsed.get("run_ruby").and_then(|v| v.as_bool()) {
+                self.upstream_has_run_ruby = Some(rr);
+            }
             parsed.insert(
                 "engine".into(),
                 json!(format!("sketchup-mcp-rs/{SERVER_VERSION}")),
@@ -600,12 +746,9 @@ impl McpServer {
     fn handle_tool_call(&mut self, name: &str, raw_args: Option<Value>) -> Value {
         let args = normalize_args(raw_args);
 
-        // 1. Native Rust headless tools (zero Node spawn, zero desktop SketchUp required!)
+        // 1. Native Rust headless tools (zero Node spawn, zero desktop SketchUp required)
         if is_headless_tool(name) {
-            return match self.handle_headless_tool(name, &args) {
-                Ok(val) => ok_text(val),
-                Err(e) => err_text(e),
-            };
+            return self.handle_headless_tool(name, &args);
         }
 
         // 2. Enhanced desktop live tools & decorated upstream tools
@@ -614,25 +757,53 @@ impl McpServer {
             "ensure_sketchup" => {
                 let first = self.handle_ping(json!({}))?;
                 let first_err = first.get("isError").and_then(|v| v.as_bool()) == Some(true);
-                let first_text = first
-                    .pointer("/content/0/text")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                let first_text = extract_tool_text(&first);
                 if !first_err {
                     let parsed: Value =
-                        serde_json::from_str(first_text).unwrap_or_else(|_| json!(first_text));
+                        serde_json::from_str(&first_text).unwrap_or_else(|_| json!(first_text));
                     let req_path = args.get("path").and_then(|v| v.as_str());
                     let no_model = parsed.get("model").is_none_or(|v| v.is_null())
                         || parsed.get("welcome_screen").and_then(|v| v.as_bool()) == Some(true);
                     if let Some(p) = req_path {
                         if no_model {
-                            let _ = self.call_upstream_tool("open_model", json!({ "path": p }))?;
+                            let open_res =
+                                self.call_upstream_tool("open_model", json!({ "path": p }))?;
+                            let open_txt = extract_tool_text(&open_res);
+                            if open_res.get("isError").and_then(|v| v.as_bool()) == Some(true) {
+                                return Err(format!("open_model failed for '{p}': {open_txt}"));
+                            }
+                            if let Ok(open_json) = serde_json::from_str::<Value>(&open_txt) {
+                                if open_json.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                                    return Err(format!(
+                                        "open_model returned ok=false: {open_txt}"
+                                    ));
+                                }
+                            }
+
                             let info = self.call_upstream_tool("model_info", json!({}))?;
-                            let info_json: Value = info
-                                .pointer("/content/0/text")
+                            let info_txt = extract_tool_text(&info);
+                            if info.get("isError").and_then(|v| v.as_bool()) == Some(true) {
+                                return Err(format!(
+                                    "model_info failed after open_model('{p}'): {info_txt}"
+                                ));
+                            }
+                            let info_json: Value =
+                                serde_json::from_str(&info_txt).map_err(|e| {
+                                    format!(
+                                        "model_info returned invalid JSON after open_model: {e}"
+                                    )
+                                })?;
+                            if let Some(active_path) = info_json
+                                .get("path")
                                 .and_then(|v| v.as_str())
-                                .and_then(|s| serde_json::from_str(s).ok())
-                                .unwrap_or(Value::Null);
+                                .filter(|s| !s.is_empty())
+                            {
+                                if !paths_refer_to_same_file(Path::new(p), Path::new(active_path)) {
+                                    return Err(format!(
+                                        "open_model requested '{p}', but active SketchUp model is '{active_path}'"
+                                    ));
+                                }
+                            }
                             return Ok(ok_text(json!({
                                 "launched": false,
                                 "opened": p,
@@ -674,12 +845,9 @@ impl McpServer {
                     thread::sleep(Duration::from_secs(1));
                     if let Ok(probe) = self.handle_ping(json!({})) {
                         if probe.get("isError").and_then(|v| v.as_bool()) != Some(true) {
-                            let t = probe
-                                .pointer("/content/0/text")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("{}");
+                            let t = extract_tool_text(&probe);
                             let status: Value =
-                                serde_json::from_str(t).unwrap_or_else(|_| json!(t));
+                                serde_json::from_str(&t).unwrap_or_else(|_| json!(t));
                             return Ok(ok_text(json!({
                                 "launched": true,
                                 "app": app.to_string_lossy(),
@@ -694,16 +862,26 @@ impl McpServer {
                     app.display()
                 ))
             }
-            "get_hierarchy" => Ok(ok_text(self.run_ruby_json(build_get_hierarchy(&args), false)?)),
-            "find_entities" => Ok(ok_text(self.run_ruby_json(build_find_entities(&args), false)?)),
-            "inspect_entity" => Ok(ok_text(self.run_ruby_json(build_inspect_entity(&args), false)?)),
-            "list_scenes" => Ok(ok_text(self.run_ruby_json(build_list_scenes(&args), false)?)),
+            "get_hierarchy" => Ok(ok_text(
+                self.run_ruby_json(build_get_hierarchy(&args), false)?,
+            )),
+            "find_entities" => Ok(ok_text(
+                self.run_ruby_json(build_find_entities(&args), false)?,
+            )),
+            "inspect_entity" => Ok(ok_text(
+                self.run_ruby_json(build_inspect_entity(&args), false)?,
+            )),
+            "list_scenes" => Ok(ok_text(
+                self.run_ruby_json(build_list_scenes(&args), false)?,
+            )),
             "manage_scene" => {
                 let ro = args.get("action").and_then(|v| v.as_str()) == Some("activate");
                 Ok(ok_text(self.run_ruby_json(build_manage_scene(&args), !ro)?))
             }
             "set_camera" => Ok(ok_text(self.run_ruby_json(build_set_camera(&args), false)?)),
-            "set_visibility" => Ok(ok_text(self.run_ruby_json(build_set_visibility(&args), true)?)),
+            "set_visibility" => Ok(ok_text(
+                self.run_ruby_json(build_set_visibility(&args), true)?,
+            )),
             "set_shadow_info" => {
                 let has_writes = args
                     .as_object()
@@ -713,8 +891,12 @@ impl McpServer {
                 ))
             }
             "capture_views" => self.handle_capture_views(&args),
-            "edit_material" => Ok(ok_text(self.run_ruby_json(build_edit_material(&args), true)?)),
-            "fix_geometry" => Ok(ok_text(self.run_ruby_json(build_fix_geometry(&args), true)?)),
+            "edit_material" => Ok(ok_text(
+                self.run_ruby_json(build_edit_material(&args), true)?,
+            )),
+            "fix_geometry" => Ok(ok_text(
+                self.run_ruby_json(build_fix_geometry(&args), true)?,
+            )),
             "save_model" => {
                 let target = args
                     .get("path")
@@ -727,7 +909,7 @@ impl McpServer {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
                 if let Some(ref tp) = target {
-                    if !overwrite && tp.exists() {
+                    if !overwrite && fs::symlink_metadata(tp).is_ok() {
                         return Err(format!(
                             "{} already exists: ask the user before replacing it (overwrite=true), or choose another file name.",
                             tp.display()
@@ -767,11 +949,8 @@ impl McpServer {
                 if up_res.get("isError").and_then(|v| v.as_bool()) == Some(true) {
                     return Ok(up_res);
                 }
-                let txt = up_res
-                    .pointer("/content/0/text")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("{}");
-                if let Ok(Value::Object(mut parsed)) = serde_json::from_str::<Value>(txt) {
+                let txt = extract_tool_text(&up_res);
+                if let Ok(Value::Object(mut parsed)) = serde_json::from_str::<Value>(&txt) {
                     let saved_path = parsed
                         .get("path")
                         .and_then(|v| v.as_str())
@@ -806,7 +985,10 @@ impl McpServer {
                     (Some(a), Some(b)) => a.max(b),
                     (Some(a), None) => a,
                     (None, Some(b)) => b,
-                    (None, None) => args.get("max_size").and_then(|v| v.as_u64()).unwrap_or(1024),
+                    (None, None) => args
+                        .get("max_size")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(1024),
                 };
                 let view = args
                     .get("view")
@@ -820,10 +1002,38 @@ impl McpServer {
                     "quality": quality
                 }))
             }
-            "undo" => match self.run_ruby_json(build_sync_undo(), false) {
-                Ok(r) => Ok(ok_text(r)),
-                Err(_) => self.call_upstream_tool("undo", args),
-            },
+            "undo" => {
+                // Only fall back to upstream `undo` if we know BEFORE execution that `run_ruby` is unavailable.
+                // NEVER automatically send a second undo after `run_ruby` was dispatched with an ambiguous/missing receipt!
+                if self.upstream_has_run_ruby == Some(false) {
+                    return self.call_upstream_tool("undo", args);
+                }
+                let res = self.call_upstream_tool(
+                    "run_ruby",
+                    json!({ "code": build_sync_undo(), "undo_step": false }),
+                )?;
+                let raw_text = extract_tool_text(&res);
+                if res.get("isError").and_then(|v| v.as_bool()) == Some(true) {
+                    let low = raw_text.to_ascii_lowercase();
+                    let not_executed_unavailable = low.contains("unknown tool")
+                        || low.contains("tool run_ruby not found")
+                        || low.contains("run_ruby is disabled")
+                        || low.contains("allow run_ruby");
+                    if not_executed_unavailable {
+                        self.upstream_has_run_ruby = Some(false);
+                        return self.call_upstream_tool("undo", args);
+                    }
+                    return Err(format!(
+                        "undo via run_ruby failed (not retrying upstream undo to prevent double-undo): {raw_text}"
+                    ));
+                }
+                match parse_ruby_json_result(&res) {
+                    Ok(r) => Ok(ok_text(r)),
+                    Err(e) => Err(format!(
+                        "undo via run_ruby returned an unverified receipt (not retrying upstream undo to prevent double-undo; inspect model state before undoing again): {e}"
+                    )),
+                }
+            }
             "export_for_render" => {
                 let export_sun = args
                     .get("export_sun")
@@ -846,11 +1056,8 @@ impl McpServer {
                 if up_res.get("isError").and_then(|v| v.as_bool()) == Some(true) {
                     return Ok(up_res);
                 }
-                let txt = up_res
-                    .pointer("/content/0/text")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("{}");
-                let Ok(mut parsed) = serde_json::from_str::<Value>(txt) else {
+                let txt = extract_tool_text(&up_res);
+                let Ok(mut parsed) = serde_json::from_str::<Value>(&txt) else {
                     return Ok(up_res);
                 };
                 if let Some(obj_path) = parsed
@@ -879,21 +1086,34 @@ impl McpServer {
                                 } else {
                                     format!("{obj_path}_sun.json")
                                 };
-                                let _ = fs::write(
-                                    &sun_path,
-                                    serde_json::to_string_pretty(&sun).unwrap_or_else(|_| "{}".into()),
-                                );
-                                if let Some(files) =
-                                    parsed.get_mut("files").and_then(|v| v.as_object_mut())
-                                {
-                                    files.insert("sun".into(), json!(sun_path));
+                                let serialized = serde_json::to_string_pretty(&sun)
+                                    .unwrap_or_else(|_| "{}".into());
+                                match fs::write(&sun_path, serialized) {
+                                    Ok(()) => {
+                                        if let Some(files) =
+                                            parsed.get_mut("files").and_then(|v| v.as_object_mut())
+                                        {
+                                            files.insert("sun".into(), json!(sun_path));
+                                        }
+                                        parsed["sun"] = json!({
+                                            "display": sun["display"],
+                                            "sun_elevation_deg": sun["sun_elevation_deg"],
+                                            "sun_azimuth_deg": sun["sun_azimuth_deg"],
+                                            "time_local_iso": sun["time_local_iso"]
+                                        });
+                                    }
+                                    Err(e) => {
+                                        let mut notes = parsed
+                                            .get("notes")
+                                            .and_then(|v| v.as_array())
+                                            .cloned()
+                                            .unwrap_or_default();
+                                        notes.push(json!(format!(
+                                            "Sun metadata failed to write to '{sun_path}': {e}"
+                                        )));
+                                        parsed["notes"] = Value::Array(notes);
+                                    }
                                 }
-                                parsed["sun"] = json!({
-                                    "display": sun["display"],
-                                    "sun_elevation_deg": sun["sun_elevation_deg"],
-                                    "sun_azimuth_deg": sun["sun_azimuth_deg"],
-                                    "time_local_iso": sun["time_local_iso"]
-                                });
                             }
                             Err(e) => {
                                 let mut notes = parsed
@@ -924,12 +1144,17 @@ impl McpServer {
         let params = msg.get("params").cloned();
 
         if !self.cfg.enhanced {
-            let res = self
-                .ensure_upstream()
-                .and_then(|up| up.request(method, params));
+            let timeout = if method == "initialize" || method == "tools/list" {
+                Duration::from_secs(15)
+            } else {
+                Duration::from_secs(self.cfg.upstream_timeout_sec)
+            };
+            let res = self.call_upstream(method, params, timeout);
             return Some(match res {
                 Ok(r) => json!({ "jsonrpc": "2.0", "id": id, "result": r }),
-                Err(e) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": e } }),
+                Err(e) => {
+                    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": e } })
+                }
             });
         }
 
@@ -943,7 +1168,6 @@ impl McpServer {
                     .get("protocolVersion")
                     .and_then(|v| v.as_str())
                     .unwrap_or("2025-03-26");
-                // Fast native Rust initialize (does not spawn Node until tools/list or a desktop tool is called).
                 Ok(json!({
                     "protocolVersion": proto,
                     "serverInfo": {
@@ -957,27 +1181,27 @@ impl McpServer {
                 }))
             }
             "ping" => Ok(json!({})),
-            "tools/list" => {
-                match self
-                    .ensure_upstream()
-                    .and_then(|up| up.request("tools/list", params))
-                {
-                    Ok(mut up_res) => {
-                        let stock = up_res
-                            .get("tools")
-                            .and_then(|v| v.as_array())
-                            .cloned()
-                            .unwrap_or_default();
-                        let decorated = decorate_stock_tools(stock);
-                        up_res["tools"] = Value::Array(decorated);
-                        Ok(up_res)
-                    }
-                    Err(_) => {
-                        // Graceful headless-only fallback if upstream sketchup-mcp isn't installed
-                        Ok(json!({ "tools": headless_tools() }))
-                    }
+            "tools/list" => match self.call_upstream("tools/list", params, Duration::from_secs(15))
+            {
+                Ok(mut up_res) => {
+                    let stock = up_res
+                        .get("tools")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let has_rr = stock
+                        .iter()
+                        .any(|t| t.get("name").and_then(|v| v.as_str()) == Some("run_ruby"));
+                    self.upstream_has_run_ruby = Some(has_rr);
+                    let decorated = decorate_stock_tools(stock);
+                    up_res["tools"] = Value::Array(decorated);
+                    Ok(up_res)
                 }
-            }
+                Err(_) => {
+                    // Graceful headless-only fallback if upstream sketchup-mcp isn't available
+                    Ok(json!({ "tools": headless_tools() }))
+                }
+            },
             "tools/call" => {
                 let name = params
                     .as_ref()
@@ -987,9 +1211,11 @@ impl McpServer {
                 let arguments = params.as_ref().and_then(|p| p.get("arguments")).cloned();
                 Ok(self.handle_tool_call(name, arguments))
             }
-            _ => self
-                .ensure_upstream()
-                .and_then(|up| up.request(method, params)),
+            _ => self.call_upstream(
+                method,
+                params,
+                Duration::from_secs(self.cfg.upstream_timeout_sec),
+            ),
         };
 
         Some(match res {
@@ -1017,17 +1243,19 @@ pub fn run_mcp_stdio(cfg: McpConfig) -> Result<(), String> {
             continue;
         };
         if msg.get("id").is_none() {
-            // Notification: forward to upstream only if already spawned
-            if let Some(ref mut up) = server.upstream {
-                if let Some(method) = msg.get("method").and_then(|v| v.as_str()) {
-                    let _ = up.notify(method, msg.get("params").cloned());
+            if let Some(method) = msg.get("method").and_then(|v| v.as_str()) {
+                if let Some(ref mut up) = server.upstream {
+                    if up.notify(method, msg.get("params").cloned()).is_err() {
+                        server.reset_upstream();
+                    }
                 }
             }
             continue;
         }
         if let Some(resp) = server.handle_request(msg) {
             writeln!(out, "{resp}").map_err(|e| format!("stdout write error: {e}"))?;
-            out.flush().map_err(|e| format!("stdout flush error: {e}"))?;
+            out.flush()
+                .map_err(|e| format!("stdout flush error: {e}"))?;
         }
     }
     Ok(())

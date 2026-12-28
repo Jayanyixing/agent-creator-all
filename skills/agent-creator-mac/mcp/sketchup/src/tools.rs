@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 
 pub const HEADLESS_TOOL_NAMES: &[&str] = &[
     "skp_headless_info",
+    "skp_headless_extract_thumbnail",
     "skp_headless_scenes",
     "skp_headless_tags_materials",
     "skp_headless_hierarchy",
@@ -25,7 +26,7 @@ pub fn headless_tools() -> Vec<Value> {
     vec![
         json!({
             "name": "skp_headless_info",
-            "description": "Headless (no desktop SketchUp required): read .skp file metadata, exact build version, container ZIP integrity & SHA-256 audit, units, global bounds (mm), entity statistics, active camera, ShadowInfo (local solar time + sun elevation/azimuth), and optionally extract the embedded PNG thumbnail.",
+            "description": "Headless, strictly read-only (no desktop SketchUp required): read .skp file metadata, exact build version, container ZIP integrity & SHA-256 audit, units, global bounds (mm), entity statistics, active camera, and ShadowInfo (local solar time + sun elevation/azimuth). Returns isError=true if expected_version or container audit fails.",
             "annotations": read,
             "inputSchema": {
                 "type": "object",
@@ -33,8 +34,21 @@ pub fn headless_tools() -> Vec<Value> {
                 "properties": {
                     "path": { "type": "string", "description": "Absolute path to .skp file" },
                     "expected_version": { "type": "string", "description": "Optional version assertion (e.g. '2026', '2021+', '2020', '2018')" },
-                    "extract_thumbnail": { "type": "string", "description": "Optional output path to extract embedded PNG thumbnail" },
                     "require_thumbnail": { "type": "boolean", "default": false }
+                }
+            }
+        }),
+        json!({
+            "name": "skp_headless_extract_thumbnail",
+            "description": "Headless (no desktop SketchUp required): safely extract the embedded PNG thumbnail from a 2021+ .skp container to output_path. Refuses overwriting the input .skp (including via symlinks/hardlinks) and defaults to overwrite=false (create-new only).",
+            "annotations": write_destructive,
+            "inputSchema": {
+                "type": "object",
+                "required": ["path", "output_path"],
+                "properties": {
+                    "path": { "type": "string", "description": "Absolute path to source .skp file" },
+                    "output_path": { "type": "string", "description": "Absolute output path for extracted PNG thumbnail (must not alias path)" },
+                    "overwrite": { "type": "boolean", "default": false }
                 }
             }
         }),
@@ -152,7 +166,8 @@ pub fn headless_tools() -> Vec<Value> {
 pub fn desktop_extra_tools() -> Vec<Value> {
     let read = json!({ "readOnlyHint": true, "openWorldHint": false });
     let edit_idem = json!({ "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false });
-    let destructive = json!({ "readOnlyHint": false, "destructiveHint": true, "openWorldHint": false });
+    let destructive =
+        json!({ "readOnlyHint": false, "destructiveHint": true, "openWorldHint": false });
 
     vec![
         json!({

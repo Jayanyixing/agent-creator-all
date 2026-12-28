@@ -1,30 +1,34 @@
 //! High-level headless SketchUp `.skp` engine backed by Trimble `SketchUpAPI.framework`.
 //!
-//! Provides zero-GUI inspection, container auditing, hierarchy traversal, NFC regex entity search,
-//! Blender-ready OBJ/MTL/texture/camera/light/sun export, and format version conversion / repair.
+//! Provides strictly read-only inspection & container auditing, safe thumbnail extraction,
+//! native-accurate scene visibility computation, hierarchy traversal, NFC regex entity search
+//! (including 3D section-plane spatial intersection), staged atomic Blender-ready OBJ/MTL/texture
+//! export, and readback-verified format version conversion.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::{c_double, c_int, c_long, CString};
-use std::fs::{self, File};
+use std::ffi::{c_double, c_int, c_long, c_void, CString};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Cursor, Read, Write};
-use std::path::Path;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use regex::{Regex, RegexBuilder};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use tempfile::TempDir;
 use unicode_normalization::UnicodeNormalization;
 use zip::ZipArchive;
 
 use crate::ffi::{
     parse_model_version, su_error_name, su_material_type_name, su_units_name, SUBoundingBox3D,
     SUCameraRef, SUColor, SUComponentDefinitionRef, SUComponentInstanceRef, SUDrawingElementRef,
-    SUEntitiesRef, SUEntityRef, SUFaceRef, SUGroupRef, SULayerFolderRef, SULayerRef, SUMaterialRef,
-    SUMeshHelperRef, SUModelRef, SUModelStatistics, SUPoint3D, SUSceneRef, SUSectionPlaneRef,
-    SUShadowInfoRef, SUTextureRef, SUTextureWriterRef, SUTransformation,
-    SUTypedValueRef, SUVector3D, SketchUpApi, SuMeshHelperGuard, SuTextureWriterGuard,
-    SuTypedValueGuard, SU_ERROR_NONE,
+    SUEdgeRef, SUEntitiesRef, SUEntityRef, SUFaceRef, SUGroupRef, SULayerFolderRef, SULayerRef,
+    SUMaterialRef, SUMeshHelperRef, SUModelRef, SUModelStatistics, SUPlane3D, SUPoint3D,
+    SUSceneRef, SUSectionPlaneRef, SUShadowInfoRef, SUTextureRef, SUTextureWriterRef,
+    SUTransformation, SUTypedValueRef, SUVector3D, SketchUpApi, SuMeshHelperGuard,
+    SuTextureWriterGuard, SuTypedValueGuard, SU_ERROR_NONE,
 };
 
 const INCH_TO_MM: f64 = 25.4;
@@ -54,6 +58,198 @@ fn vec_round(v: SUVector3D, decimals: i32) -> Value {
         round_n(v.y, decimals),
         round_n(v.z, decimals)
     ])
+}
+
+/// Resolve a possibly non-existent path by canonicalizing its existing ancestor.
+fn normalize_path_best_effort(p: &Path) -> PathBuf {
+    if let Ok(c) = fs::canonicalize(p) {
+        return c;
+    }
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(p))
+            .unwrap_or_else(|_| p.to_path_buf())
+    };
+    let mut tail = Vec::new();
+    let mut cur = abs.as_path();
+    while !cur.exists() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        } else {
+            break;
+        }
+        match cur.parent() {
+            Some(parent) => cur = parent,
+            None => break,
+        }
+    }
+    let mut base = fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+    for seg in tail.into_iter().rev() {
+        base.push(seg);
+    }
+    base
+}
+
+/// Returns true if `a` and `b` refer to the same file, accounting for symlinks and hardlinks.
+pub fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if normalize_path_best_effort(a) == normalize_path_best_effort(b) {
+        return true;
+    }
+    if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+        if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+            return true;
+        }
+    }
+    // Check symlink target when `b` is a symlink pointing to `a`.
+    if let Ok(link_target) = fs::read_link(b) {
+        let resolved = if link_target.is_absolute() {
+            link_target
+        } else {
+            b.parent()
+                .map(|p| p.join(&link_target))
+                .unwrap_or(link_target)
+        };
+        if normalize_path_best_effort(a) == normalize_path_best_effort(&resolved) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validate a single-segment output filename stem (rejects path separators and traversal).
+pub fn validate_export_stem(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Export 'name' must not be empty".to_string());
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('\0') {
+        return Err(format!(
+            "Export 'name' must be a single filename without path separators: '{trimmed}'"
+        ));
+    }
+    if trimmed == "." || trimmed == ".." || trimmed.contains("..") {
+        return Err(format!(
+            "Export 'name' must not contain relative path traversal ('..'): '{trimmed}'"
+        ));
+    }
+    let mut comps = Path::new(trimmed).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(trimmed.to_string()),
+        _ => Err(format!("Invalid export 'name': '{trimmed}'")),
+    }
+}
+
+/// Atomically publish bytes to `dst` while refusing to alias `src_guard` and honoring `overwrite`.
+fn write_bytes_safe(
+    src_guard: Option<&Path>,
+    dst: &Path,
+    bytes: &[u8],
+    overwrite: bool,
+) -> Result<PathBuf, String> {
+    if let Some(src) = src_guard {
+        if paths_refer_to_same_file(src, dst) {
+            return Err(format!(
+                "Refusing to overwrite source file '{}' via output path '{}'",
+                src.display(),
+                dst.display()
+            ));
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(dst) {
+        if meta.is_dir() {
+            return Err(format!(
+                "Output path '{}' is an existing directory",
+                dst.display()
+            ));
+        }
+        if !overwrite {
+            return Err(format!(
+                "{} already exists (pass overwrite=true to replace it).",
+                dst.display()
+            ));
+        }
+    }
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed to create parent dir '{}': {e}", parent.display()))?;
+
+    if !overwrite {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dst)
+            .map_err(|e| format!("Failed to create '{}': {e}", dst.display()))?;
+        f.write_all(bytes)
+            .map_err(|e| format!("Failed to write '{}': {e}", dst.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("Failed to sync '{}': {e}", dst.display()))?;
+    } else {
+        let tmp_dir = TempDir::new_in(parent).map_err(|e| {
+            format!(
+                "Failed to create staging dir in '{}': {e}",
+                parent.display()
+            )
+        })?;
+        let tmp_file = tmp_dir.path().join("payload.tmp");
+        {
+            let mut f =
+                File::create(&tmp_file).map_err(|e| format!("Failed to create temp file: {e}"))?;
+            f.write_all(bytes)
+                .map_err(|e| format!("Failed to write temp file: {e}"))?;
+            f.sync_all()
+                .map_err(|e| format!("Failed to sync temp file: {e}"))?;
+        }
+        fs::rename(&tmp_file, dst)
+            .map_err(|e| format!("Failed to publish '{}': {e}", dst.display()))?;
+    }
+    Ok(normalize_path_best_effort(dst))
+}
+
+fn publish_file(src: &Path, dst: &Path, overwrite: bool) -> Result<(), String> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create dir '{}': {e}", parent.display()))?;
+    }
+    if !overwrite && fs::symlink_metadata(dst).is_ok() {
+        return Err(format!(
+            "{} already exists (pass overwrite=true to replace it).",
+            dst.display()
+        ));
+    }
+    if fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    // Cross-device fallback: copy to sibling temp file, then move/link into place.
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp_dir = TempDir::new_in(parent)
+        .map_err(|e| format!("Failed to create temp dir in '{}': {e}", parent.display()))?;
+    let sibling = tmp_dir.path().join("staged.tmp");
+    fs::copy(src, &sibling)
+        .map_err(|e| format!("Failed to stage copy to '{}': {e}", dst.display()))?;
+    if !overwrite {
+        if fs::hard_link(&sibling, dst).is_err() {
+            if fs::symlink_metadata(dst).is_ok() {
+                return Err(format!(
+                    "{} already exists (pass overwrite=true to replace it).",
+                    dst.display()
+                ));
+            }
+            fs::rename(&sibling, dst)
+                .map_err(|e| format!("Failed to publish '{}': {e}", dst.display()))?;
+        }
+    } else {
+        fs::rename(&sibling, dst)
+            .map_err(|e| format!("Failed to publish '{}': {e}", dst.display()))?;
+    }
+    Ok(())
 }
 
 fn bbox_is_valid(bb: &SUBoundingBox3D) -> bool {
@@ -134,6 +330,44 @@ fn bbox_intersects_mm(bb: &SUBoundingBox3D, box_mm: &[f64; 6]) -> bool {
         || mn[2] > box_mm[5])
 }
 
+/// Exact 3D plane vs AABB intersection test after transforming a local `SUPlane3D` by `parent_tr`.
+pub fn plane_intersects_box_mm(
+    plane: &SUPlane3D,
+    parent_tr: &SUTransformation,
+    box_mm: &[f64; 6],
+) -> bool {
+    let n2 = plane.a * plane.a + plane.b * plane.b + plane.c * plane.c;
+    if !n2.is_finite() || n2 < 1e-18 {
+        return false;
+    }
+    let local_p0 = SUPoint3D {
+        x: -plane.a * plane.d / n2,
+        y: -plane.b * plane.d / n2,
+        z: -plane.c * plane.d / n2,
+    };
+    let wp0 = parent_tr.transform_point(local_p0);
+    let wn = parent_tr.transform_normal(SUVector3D {
+        x: plane.a,
+        y: plane.b,
+        z: plane.c,
+    });
+    let xs = [box_mm[0] / INCH_TO_MM, box_mm[3] / INCH_TO_MM];
+    let ys = [box_mm[1] / INCH_TO_MM, box_mm[4] / INCH_TO_MM];
+    let zs = [box_mm[2] / INCH_TO_MM, box_mm[5] / INCH_TO_MM];
+    let mut min_d = f64::INFINITY;
+    let mut max_d = f64::NEG_INFINITY;
+    for &x in &xs {
+        for &y in &ys {
+            for &z in &zs {
+                let d = wn.x * (x - wp0.x) + wn.y * (y - wp0.y) + wn.z * (z - wp0.z);
+                min_d = min_d.min(d);
+                max_d = max_d.max(d);
+            }
+        }
+    }
+    min_d <= 1e-5 && max_d >= -1e-5
+}
+
 fn compile_nfc_regex(pat: Option<&str>) -> Result<Option<Regex>, String> {
     let Some(raw) = pat else { return Ok(None) };
     let trimmed = raw.trim();
@@ -148,7 +382,7 @@ fn compile_nfc_regex(pat: Option<&str>) -> Result<Option<Regex>, String> {
         .map_err(|e| format!("Invalid regex '{trimmed}': {e}"))
 }
 
-// ---- SKP Binary/ZIP Container Audit (replaces Python skp_audit.py natively) ----
+// ---- SKP Binary/ZIP Container Audit (strictly read-only) ----
 
 fn major_to_year(major: i64) -> Option<i64> {
     if major >= 13 {
@@ -211,6 +445,7 @@ fn check_expected_version(expected: &str, header: &Value, format_family: &str) -
         .trim()
         .to_ascii_lowercase()
         .trim_start_matches("version_")
+        .trim_start_matches("su")
         .trim_start_matches('v')
         .to_string();
     let major = header.get("major").and_then(|v| v.as_i64());
@@ -234,29 +469,37 @@ fn check_expected_version(expected: &str, header: &Value, format_family: &str) -
         );
     };
     let want_year = if (13..=99).contains(&n) { 2000 + n } else { n };
-    if want_year == 2021 && format_family == "versionless_zip" && major.is_some_and(|m| m >= 21) {
+    if want_year >= 2021 {
+        let ok = format_family == "versionless_zip"
+            && ((want_year == 2021 && major.is_some_and(|m| m >= 21)) || year == Some(want_year));
         return (
-            true,
-            format!("versionless_zip ({vraw}) is natively compatible with SketchUp 2021+"),
+            ok,
+            format!(
+                "expected SketchUp {want_year} (versionless_zip), got {} ({vraw}, {format_family})",
+                year.map(|y| y.to_string())
+                    .unwrap_or_else(|| "unknown".into())
+            ),
         );
     }
-    let ok = year == Some(want_year);
+    let ok = format_family == "legacy_binary" && year == Some(want_year);
     (
         ok,
         format!(
-            "expected SketchUp {want_year}, got {} ({vraw})",
+            "expected SketchUp {want_year} (legacy_binary), got {} ({vraw}, {format_family})",
             year.map(|y| y.to_string())
                 .unwrap_or_else(|| "unknown".into())
         ),
     )
 }
 
+/// Pure read-only container & header audit for `.skp` files.
+/// Cross-validates header major version against ZIP container presence and enforces
+/// `require_thumbnail` strictly as FAIL when absent.
 pub fn audit_skp_container(
     path: &Path,
     expected_version: Option<&str>,
     min_bytes: usize,
     require_thumbnail: bool,
-    extract_thumbnail: Option<&Path>,
 ) -> Result<Value, String> {
     let raw = fs::read(path).map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
     let size = raw.len();
@@ -264,6 +507,7 @@ pub fn audit_skp_container(
     hasher.update(&raw);
     let sha256 = hex::encode(hasher.finalize());
     let header = parse_skp_header(&raw[..size.min(512)]);
+    let header_major = header.get("major").and_then(|v| v.as_i64());
 
     let mut checks: Vec<Value> = Vec::new();
     let mut add = |status: &str, code: &str, msg: String| {
@@ -306,11 +550,13 @@ pub fn audit_skp_container(
     let pk_offset = raw[..search_len]
         .windows(4)
         .position(|w| w == b"PK\x03\x04");
-    let format_family = if pk_offset.is_some() {
-        "versionless_zip"
-    } else {
-        "legacy_binary"
+    let header_expects_zip = header_major.is_some_and(|m| m >= 21);
+    let format_family = match (pk_offset.is_some(), header_expects_zip) {
+        (true, _) => "versionless_zip",
+        (false, true) => "corrupt_missing_zip",
+        (false, false) => "legacy_binary",
     };
+
     let mut container = Map::new();
     container.insert("format_family".into(), json!(format_family));
 
@@ -333,7 +579,6 @@ pub fn audit_skp_container(
                         Ok(mut file) => {
                             let name = file.name().to_string();
                             let uncomp = file.size();
-                            // Verify entry stream CRC by draining it.
                             let mut sink = std::io::sink();
                             if std::io::copy(&mut file, &mut sink).is_err() && bad_entry.is_none() {
                                 bad_entry = Some(name.clone());
@@ -409,26 +654,22 @@ pub fn audit_skp_container(
                         let _ = tf.read_to_end(&mut thumb_bytes);
                     }
                     container.insert("thumbnail_bytes".into(), json!(thumb_bytes.len()));
-                    if let Some(out_thumb) = extract_thumbnail {
-                        if let Some(parent) = out_thumb.parent() {
-                            fs::create_dir_all(parent).map_err(|e| {
-                                format!("Failed to create thumbnail dir '{}': {e}", parent.display())
-                            })?;
-                        }
-                        fs::write(out_thumb, &thumb_bytes).map_err(|e| {
-                            format!("Failed to write thumbnail '{}': {e}", out_thumb.display())
-                        })?;
-                        let canon = fs::canonicalize(out_thumb).unwrap_or_else(|_| out_thumb.to_path_buf());
-                        container.insert(
-                            "thumbnail_extracted_to".into(),
-                            json!(canon.to_string_lossy()),
+                    if thumb_bytes.is_empty() {
+                        add(
+                            if require_thumbnail { "FAIL" } else { "WARN" },
+                            "empty_thumbnail",
+                            format!("Embedded thumbnail entry {tn} is empty"),
+                        );
+                    } else {
+                        add(
+                            "PASS",
+                            "thumbnail",
+                            format!(
+                                "Embedded thumbnail found ({tn}, {} bytes)",
+                                thumb_bytes.len()
+                            ),
                         );
                     }
-                    add(
-                        "PASS",
-                        "thumbnail",
-                        format!("Embedded thumbnail found ({tn}, {} bytes)", thumb_bytes.len()),
-                    );
                 } else if require_thumbnail {
                     add(
                         "FAIL",
@@ -451,12 +692,39 @@ pub fn audit_skp_container(
                 );
             }
         }
-    } else if require_thumbnail {
+    } else if header_expects_zip {
         add(
-            "WARN",
-            "legacy_thumbnail",
-            "Thumbnail extraction is only supported on SketchUp 2021+ versionless SKP files".into(),
+            "FAIL",
+            "missing_zip_container",
+            format!(
+                "SketchUp 2021+ header (major {}) requires a ZIP container ('PK\\x03\\x04'), but none was found",
+                header_major.unwrap_or(0)
+            ),
         );
+        if require_thumbnail {
+            add(
+                "FAIL",
+                "missing_thumbnail",
+                "Cannot read required thumbnail because SKP 2021+ ZIP container is missing".into(),
+            );
+        }
+    } else {
+        // Legacy <=2020 binary SKP: verify body after header is not empty/all-zeros.
+        let body = if size > 128 { &raw[128..] } else { &[] };
+        if body.is_empty() || body.iter().all(|&b| b == 0) {
+            add(
+                "FAIL",
+                "corrupt_empty_body",
+                "Legacy binary SKP body after header is empty or all-zero bytes".into(),
+            );
+        }
+        if require_thumbnail {
+            add(
+                "FAIL",
+                "missing_thumbnail",
+                "Thumbnail required, but legacy <=2020 binary SKP does not provide a ZIP PNG thumbnail".into(),
+            );
+        }
     }
 
     if let Some(exp) = expected_version {
@@ -473,7 +741,7 @@ pub fn audit_skp_container(
         .filter(|c| c.get("status").and_then(|s| s.as_str()) == Some("WARN"))
         .count();
     let pass_count = checks.len() - fail_count - warn_count;
-    let abs_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let abs_path = normalize_path_best_effort(path);
 
     Ok(json!({
         "ok": fail_count == 0,
@@ -487,7 +755,72 @@ pub fn audit_skp_container(
     }))
 }
 
-// ---- SketchUp C API Shared Readers ----
+/// Safely extract embedded PNG thumbnail from a 2021+ `.skp` container.
+/// Always refuses if `output_path` aliases `path` (including via symlinks/hardlinks),
+/// and never modifies existing files unless `overwrite=true`.
+pub fn headless_extract_thumbnail(
+    path: &Path,
+    output_path: &Path,
+    overwrite: bool,
+) -> Result<Value, String> {
+    if paths_refer_to_same_file(path, output_path) {
+        return Err(format!(
+            "Refusing to overwrite input .skp '{}' with extracted thumbnail '{}'",
+            path.display(),
+            output_path.display()
+        ));
+    }
+    if !overwrite && fs::symlink_metadata(output_path).is_ok() {
+        return Err(format!(
+            "{} already exists (pass overwrite=true to replace it).",
+            output_path.display()
+        ));
+    }
+    let raw = fs::read(path).map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
+    let search_len = raw.len().min(4096);
+    let pk_offset = raw[..search_len]
+        .windows(4)
+        .position(|w| w == b"PK\x03\x04")
+        .ok_or_else(|| {
+            format!(
+                "No 2021+ ZIP container found in '{}' (cannot extract PNG thumbnail)",
+                path.display()
+            )
+        })?;
+
+    let mut zf = ZipArchive::new(Cursor::new(&raw[pk_offset..]))
+        .map_err(|e| format!("Invalid ZIP container in '{}': {e}", path.display()))?;
+    let thumb_entry = ["meta/preview_thumbnail.png", "meta/model_thumbnail.png"]
+        .iter()
+        .find(|&&name| zf.by_name(name).is_ok())
+        .copied()
+        .ok_or_else(|| {
+            format!(
+                "No embedded PNG thumbnail found inside '{}'",
+                path.display()
+            )
+        })?;
+    let mut thumb_bytes = Vec::new();
+    zf.by_name(thumb_entry)
+        .map_err(|e| format!("Failed to open '{thumb_entry}': {e}"))?
+        .read_to_end(&mut thumb_bytes)
+        .map_err(|e| format!("Failed to read '{thumb_entry}': {e}"))?;
+    if thumb_bytes.is_empty() {
+        return Err(format!("Embedded thumbnail '{thumb_entry}' is empty"));
+    }
+
+    let written = write_bytes_safe(Some(path), output_path, &thumb_bytes, overwrite)?;
+    Ok(json!({
+        "ok": true,
+        "engine": "sketchup-mcp-rs/headless",
+        "source": normalize_path_best_effort(path).to_string_lossy(),
+        "thumbnail_entry": thumb_entry,
+        "output_path": written.to_string_lossy(),
+        "size_bytes": thumb_bytes.len()
+    }))
+}
+
+// ---- SketchUp C API Shared Readers & Unified Scene Visibility ----
 
 fn read_layer_name(api: &SketchUpApi, layer: SULayerRef, default_layer: SULayerRef) -> String {
     if !layer.is_valid() || layer == default_layer {
@@ -576,6 +909,193 @@ fn is_layer_effectively_visible(api: &SketchUpApi, layer: SULayerRef) -> bool {
     true
 }
 
+fn layer_has_hidden_ancestor_folder(
+    api: &SketchUpApi,
+    layer: SULayerRef,
+    hidden_folders: &HashSet<*mut c_void>,
+) -> bool {
+    if hidden_folders.is_empty() || !layer.is_valid() {
+        return false;
+    }
+    let mut folder = SULayerFolderRef::null();
+    unsafe {
+        if (api.SULayerGetParentLayerFolder)(layer, &mut folder) != SU_ERROR_NONE {
+            return false;
+        }
+    }
+    let mut guard = 0;
+    while folder.is_valid() && guard < 32 {
+        guard += 1;
+        if hidden_folders.contains(&folder.ptr) {
+            return true;
+        }
+        let mut parent = SULayerFolderRef::null();
+        unsafe {
+            if (api.SULayerFolderGetParentLayerFolder)(folder, &mut parent) != SU_ERROR_NONE {
+                break;
+            }
+        }
+        folder = parent;
+    }
+    false
+}
+
+fn get_model_layers(api: &SketchUpApi, model: SUModelRef) -> Vec<SULayerRef> {
+    let mut nl: usize = 0;
+    unsafe {
+        if (api.SUModelGetNumLayers)(model, &mut nl) != SU_ERROR_NONE || nl == 0 {
+            return Vec::new();
+        }
+        let mut layers = vec![SULayerRef::null(); nl];
+        let mut gl: usize = 0;
+        if (api.SUModelGetLayers)(model, nl, layers.as_mut_ptr(), &mut gl) != SU_ERROR_NONE {
+            return Vec::new();
+        }
+        layers.truncate(gl);
+        layers
+    }
+}
+
+struct SceneVisibility {
+    hidden_layers: HashSet<*mut c_void>,
+    hidden_layer_names: Vec<String>,
+    use_scene_hidden_objects: bool,
+    use_scene_hidden_geometry: bool,
+    scene_hidden_entities: HashSet<*mut c_void>,
+}
+
+/// Unified effective visibility calculator shared across `skp_headless_scenes`,
+/// `skp_headless_export_obj` geometry filtering, and `_cameras.json`.
+/// Matches native `SUSceneActivate` semantics:
+/// - `SUSceneGetLayers` toggles relative to `SULayerGetSceneBehavior` default_type
+///   (`0 = Visible`, `1 = Hidden`).
+/// - `SUSceneGetLayerFolders` lists folders hidden by the scene (hiding all descendant layers).
+/// - When `SUSceneGetUseHiddenLayers == false` (or `scene_opt == None`), current model
+///   layer & folder visibility is preserved.
+/// - When `SUSceneGetUseHiddenObjects` / `SUSceneGetUseHiddenGeometry` is true, root entity
+///   hidden state comes from `SUSceneGetHiddenEntities`.
+fn compute_scene_visibility(
+    api: &SketchUpApi,
+    model: SUModelRef,
+    default_layer: SULayerRef,
+    scene_opt: Option<SUSceneRef>,
+) -> SceneVisibility {
+    let all_layers = get_model_layers(api, model);
+    let mut hidden_layers: HashSet<*mut c_void> = HashSet::new();
+    let mut hidden_layer_names: Vec<String> = Vec::new();
+    let mut use_scene_hidden_objects = false;
+    let mut use_scene_hidden_geometry = false;
+    let mut scene_hidden_entities: HashSet<*mut c_void> = HashSet::new();
+
+    unsafe {
+        if let Some(sc) = scene_opt {
+            let mut use_hl = false;
+            let _ = (api.SUSceneGetUseHiddenLayers)(sc, &mut use_hl);
+            if use_hl {
+                let mut n_sl: usize = 0;
+                let _ = (api.SUSceneGetNumLayers)(sc, &mut n_sl);
+                let mut toggled_layers: HashSet<*mut c_void> = HashSet::new();
+                if n_sl > 0 {
+                    let mut sl = vec![SULayerRef::null(); n_sl];
+                    let mut gl: usize = 0;
+                    if (api.SUSceneGetLayers)(sc, n_sl, sl.as_mut_ptr(), &mut gl) == SU_ERROR_NONE {
+                        for l in &sl[..gl] {
+                            if l.is_valid() {
+                                toggled_layers.insert(l.ptr);
+                            }
+                        }
+                    }
+                }
+
+                let mut hidden_folders: HashSet<*mut c_void> = HashSet::new();
+                if let (Some(f_num), Some(f_get)) =
+                    (api.SUSceneGetNumLayerFolders, api.SUSceneGetLayerFolders)
+                {
+                    let mut n_sf: usize = 0;
+                    if f_num(sc, &mut n_sf) == SU_ERROR_NONE && n_sf > 0 {
+                        let mut sf = vec![SULayerFolderRef::null(); n_sf];
+                        let mut gf: usize = 0;
+                        if f_get(sc, n_sf, sf.as_mut_ptr(), &mut gf) == SU_ERROR_NONE {
+                            for f in &sf[..gf] {
+                                if f.is_valid() {
+                                    hidden_folders.insert(f.ptr);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for l in &all_layers {
+                    if !l.is_valid() || *l == default_layer {
+                        continue;
+                    }
+                    let mut default_type: c_int = 0; // 0 = Visible, 1 = Hidden
+                    let mut new_scene_type: c_int = 0;
+                    if let Some(get_beh) = api.SULayerGetSceneBehavior {
+                        let _ = get_beh(*l, &mut default_type, &mut new_scene_type);
+                    }
+                    let default_visible = default_type != 1;
+                    let toggled = toggled_layers.contains(&l.ptr);
+                    let own_visible = default_visible ^ toggled;
+                    let folder_hidden = layer_has_hidden_ancestor_folder(api, *l, &hidden_folders);
+                    if !own_visible || folder_hidden {
+                        hidden_layers.insert(l.ptr);
+                        hidden_layer_names.push(read_layer_name(api, *l, default_layer));
+                    }
+                }
+            } else {
+                // Scene does not store layer visibility -> preserve current model visibility.
+                for l in &all_layers {
+                    if l.is_valid() && *l != default_layer && !is_layer_effectively_visible(api, *l)
+                    {
+                        hidden_layers.insert(l.ptr);
+                        hidden_layer_names.push(read_layer_name(api, *l, default_layer));
+                    }
+                }
+            }
+
+            let _ = (api.SUSceneGetUseHiddenObjects)(sc, &mut use_scene_hidden_objects);
+            if let Some(f_hg) = api.SUSceneGetUseHiddenGeometry {
+                let _ = f_hg(sc, &mut use_scene_hidden_geometry);
+            } else {
+                use_scene_hidden_geometry = use_scene_hidden_objects;
+            }
+            if use_scene_hidden_objects || use_scene_hidden_geometry {
+                let mut nhe: usize = 0;
+                let _ = (api.SUSceneGetNumHiddenEntities)(sc, &mut nhe);
+                if nhe > 0 {
+                    let mut es = vec![SUEntityRef::null(); nhe];
+                    let mut ge: usize = 0;
+                    if (api.SUSceneGetHiddenEntities)(sc, nhe, es.as_mut_ptr(), &mut ge)
+                        == SU_ERROR_NONE
+                    {
+                        for e in &es[..ge] {
+                            if e.is_valid() {
+                                scene_hidden_entities.insert(e.ptr);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for l in &all_layers {
+                if l.is_valid() && *l != default_layer && !is_layer_effectively_visible(api, *l) {
+                    hidden_layers.insert(l.ptr);
+                    hidden_layer_names.push(read_layer_name(api, *l, default_layer));
+                }
+            }
+        }
+    }
+
+    SceneVisibility {
+        hidden_layers,
+        hidden_layer_names,
+        use_scene_hidden_objects,
+        use_scene_hidden_geometry,
+        scene_hidden_entities,
+    }
+}
+
 fn read_camera_json(api: &SketchUpApi, cam: SUCameraRef, default_aspect: f64) -> Option<Value> {
     if !cam.is_valid() {
         return None;
@@ -591,7 +1111,11 @@ fn read_camera_json(api: &SketchUpApi, cam: SUCameraRef, default_aspect: f64) ->
         let _ = (api.SUCameraGetPerspective)(cam, &mut perspective);
         let mut aspect: c_double = 0.0;
         let _ = (api.SUCameraGetAspectRatio)(cam, &mut aspect);
-        let eff_aspect = if aspect > 1e-6 { aspect } else { default_aspect };
+        let eff_aspect = if aspect > 1e-6 {
+            aspect
+        } else {
+            default_aspect
+        };
 
         let mut is_2d = false;
         let _ = (api.SUCameraGet2D)(cam, &mut is_2d);
@@ -681,7 +1205,6 @@ fn read_shadow_info_json(api: &SketchUpApi, model: SUModelRef) -> Value {
                 8 => {
                     let mut ts: i64 = 0;
                     if (api.SUTypedValueGetTime)(tv, &mut ts) == SU_ERROR_NONE {
-                        // SketchUp stores local solar clock time inside ShadowTime UTC fields.
                         let iso = DateTime::<Utc>::from_timestamp(ts, 0)
                             .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S").to_string())
                             .unwrap_or_else(|| ts.to_string());
@@ -797,6 +1320,22 @@ fn get_entities_faces(api: &SketchUpApi, ents: SUEntitiesRef) -> Vec<SUFaceRef> 
     }
 }
 
+fn get_entities_edges(api: &SketchUpApi, ents: SUEntitiesRef) -> Vec<SUEdgeRef> {
+    let mut n: usize = 0;
+    unsafe {
+        if (api.SUEntitiesGetNumEdges)(ents, false, &mut n) != SU_ERROR_NONE || n == 0 {
+            return Vec::new();
+        }
+        let mut vec = vec![SUEdgeRef::null(); n];
+        let mut got: usize = 0;
+        if (api.SUEntitiesGetEdges)(ents, false, n, vec.as_mut_ptr(), &mut got) != SU_ERROR_NONE {
+            return Vec::new();
+        }
+        vec.truncate(got);
+        vec
+    }
+}
+
 fn get_entities_section_planes(api: &SketchUpApi, ents: SUEntitiesRef) -> Vec<SUSectionPlaneRef> {
     let mut n: usize = 0;
     unsafe {
@@ -813,16 +1352,17 @@ fn get_entities_section_planes(api: &SketchUpApi, ents: SUEntitiesRef) -> Vec<SU
     }
 }
 
-// ---- Tool 1: skp_headless_info ----
+// ---- Tool 1: skp_headless_info (strictly read-only) ----
 
 pub fn headless_info(
     path: &Path,
     expected_version: Option<&str>,
     require_thumbnail: bool,
-    extract_thumbnail: Option<&Path>,
 ) -> Result<Value, String> {
     let t0 = Instant::now();
-    let audit = audit_skp_container(path, expected_version, 1024, require_thumbnail, extract_thumbnail)?;
+    let audit = audit_skp_container(path, expected_version, 1024, require_thumbnail)?;
+    let audit_ok = audit.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+
     let api = SketchUpApi::global()?;
     api.with_cached_model(path, |model, load_status, cache_hit| unsafe {
         let mut v_maj: c_int = 0;
@@ -873,11 +1413,16 @@ pub fn headless_info(
         let _ = (api.SUModelGetNumActiveSectionPlanes)(model, &mut n_sec);
 
         let mut active_scene_ref = SUSceneRef::null();
-        let active_scene = if (api.SUModelGetActiveScene)(model, &mut active_scene_ref) == SU_ERROR_NONE
+        let active_scene = if (api.SUModelGetActiveScene)(model, &mut active_scene_ref)
+            == SU_ERROR_NONE
             && active_scene_ref.is_valid()
         {
             let nm = api.read_su_string(|s| (api.SUSceneGetName)(active_scene_ref, s));
-            if nm.is_empty() { None } else { Some(nm) }
+            if nm.is_empty() {
+                None
+            } else {
+                Some(nm)
+            }
         } else {
             None
         };
@@ -893,6 +1438,7 @@ pub fn headless_info(
         let elapsed_ms = round_n(t0.elapsed().as_secs_f64() * 1000.0, 1);
 
         Ok(json!({
+            "ok": audit_ok,
             "engine": "sketchup-mcp-rs/headless",
             "api_version": format!("{}.{}", api.api_major, api.api_minor),
             "framework": api.framework_path.to_string_lossy(),
@@ -954,7 +1500,11 @@ pub fn headless_scenes(
         let _ = (api.SUModelGetActiveScene)(model, &mut active_scene_ref);
         let active_name = if active_scene_ref.is_valid() {
             let s = api.read_su_string(|sr| (api.SUSceneGetName)(active_scene_ref, sr));
-            if s.is_empty() { None } else { Some(s) }
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
         } else {
             None
         };
@@ -999,8 +1549,7 @@ pub fn headless_scenes(
             let _ = (api.SUSceneGetUseRenderingOptions)(sc, &mut use_style);
             let _ = (api.SUSceneGetUseAxes)(sc, &mut use_axes);
 
-            let mut nl: usize = 0;
-            let _ = (api.SUSceneGetNumLayers)(sc, &mut nl);
+            let vis = compute_scene_visibility(api, model, default_layer, Some(sc));
             let mut nhe: usize = 0;
             let _ = (api.SUSceneGetNumHiddenEntities)(sc, &mut nhe);
 
@@ -1016,7 +1565,10 @@ pub fn headless_scenes(
             obj.insert("use_section_planes".into(), json!(use_section));
             obj.insert("use_style".into(), json!(use_style));
             obj.insert("use_axes".into(), json!(use_axes));
-            obj.insert("hidden_tags_count".into(), json!(nl));
+            obj.insert(
+                "hidden_tags_count".into(),
+                json!(vis.hidden_layer_names.len()),
+            );
             obj.insert("hidden_entities_count".into(), json!(nhe));
 
             if include_camera {
@@ -1027,17 +1579,8 @@ pub fn headless_scenes(
                     }
                 }
             }
-            if include_hidden_tags && nl > 0 {
-                let mut ls = vec![SULayerRef::null(); nl];
-                let mut gl: usize = 0;
-                if (api.SUSceneGetLayers)(sc, nl, ls.as_mut_ptr(), &mut gl) == SU_ERROR_NONE {
-                    ls.truncate(gl);
-                    let names: Vec<String> = ls
-                        .into_iter()
-                        .map(|l| read_layer_name(api, l, default_layer))
-                        .collect();
-                    obj.insert("hidden_tags".into(), json!(names));
-                }
+            if include_hidden_tags {
+                obj.insert("hidden_tags".into(), json!(vis.hidden_layer_names));
             }
             out.push(Value::Object(obj));
         }
@@ -1061,15 +1604,19 @@ fn count_tag_usage(
     api: &SketchUpApi,
     ents: SUEntitiesRef,
     default_layer: SULayerRef,
-    counts: &mut HashMap<*mut std::ffi::c_void, usize>,
-    visited_defs: &mut HashSet<*mut std::ffi::c_void>,
+    counts: &mut HashMap<*mut c_void, usize>,
+    visited_defs: &mut HashSet<*mut c_void>,
 ) {
-    let bump = |elem: SUDrawingElementRef, counts: &mut HashMap<*mut std::ffi::c_void, usize>| {
+    let bump = |elem: SUDrawingElementRef, counts: &mut HashMap<*mut c_void, usize>| {
         let mut l = SULayerRef::null();
         unsafe {
             let _ = (api.SUDrawingElementGetLayer)(elem, &mut l);
         }
-        let key = if l.is_valid() { l.ptr } else { default_layer.ptr };
+        let key = if l.is_valid() {
+            l.ptr
+        } else {
+            default_layer.ptr
+        };
         *counts.entry(key).or_insert(0) += 1;
     };
 
@@ -1105,6 +1652,9 @@ fn count_tag_usage(
     for f in get_entities_faces(api, ents) {
         bump(unsafe { (api.SUFaceToDrawingElement)(f) }, counts);
     }
+    for ed in get_entities_edges(api, ents) {
+        bump(unsafe { (api.SUEdgeToDrawingElement)(ed) }, counts);
+    }
     for sp in get_entities_section_planes(api, ents) {
         bump(unsafe { (api.SUSectionPlaneToDrawingElement)(sp) }, counts);
     }
@@ -1126,21 +1676,13 @@ pub fn headless_tags_materials(
 
         let mut root_ents = SUEntitiesRef::null();
         let _ = (api.SUModelGetEntities)(model, &mut root_ents);
-        let mut tag_counts: HashMap<*mut std::ffi::c_void, usize> = HashMap::new();
-        let mut visited_defs: HashSet<*mut std::ffi::c_void> = HashSet::new();
+        let mut tag_counts: HashMap<*mut c_void, usize> = HashMap::new();
+        let mut visited_defs: HashSet<*mut c_void> = HashSet::new();
         if root_ents.is_valid() {
             count_tag_usage(api, root_ents, default_layer, &mut tag_counts, &mut visited_defs);
         }
 
-        // Layers / Tags
-        let mut nl: usize = 0;
-        let _ = (api.SUModelGetNumLayers)(model, &mut nl);
-        let mut layers = vec![SULayerRef::null(); nl];
-        let mut gl: usize = 0;
-        if nl > 0 {
-            let _ = (api.SUModelGetLayers)(model, nl, layers.as_mut_ptr(), &mut gl);
-            layers.truncate(gl);
-        }
+        let layers = get_model_layers(api, model);
         let mut tags_out = Vec::new();
         for l in &layers {
             let nm = read_layer_name(api, *l, default_layer);
@@ -1155,6 +1697,11 @@ pub fn headless_tags_materials(
             let mut own_vis = true;
             let _ = (api.SULayerGetVisibility)(*l, &mut own_vis);
             let eff_vis = is_layer_effectively_visible(api, *l);
+            let mut def_type: c_int = 0;
+            let mut new_scene_type: c_int = 0;
+            if let Some(get_beh) = api.SULayerGetSceneBehavior {
+                let _ = get_beh(*l, &mut def_type, &mut new_scene_type);
+            }
             let folder = read_layer_folder_path(api, *l);
             let count = tag_counts.get(&l.ptr).copied().unwrap_or(0);
             tags_out.push(json!({
@@ -1162,12 +1709,12 @@ pub fn headless_tags_materials(
                 "is_default": *l == default_layer,
                 "visible": own_vis,
                 "effectively_visible": eff_vis,
+                "scene_default_visible": def_type != 1,
                 "folder": folder,
                 "entity_count": count
             }));
         }
 
-        // Materials
         let mut nm: usize = 0;
         let _ = (api.SUModelGetNumMaterials)(model, &mut nm);
         let mut mats = vec![SUMaterialRef::null(); nm];
@@ -1197,31 +1744,38 @@ pub fn headless_tags_materials(
             let _ = (api.SUMaterialGetType)(*m, &mut mtype);
 
             let mut tex = SUTextureRef::null();
-            let tex_info = if (api.SUMaterialGetTexture)(*m, &mut tex) == SU_ERROR_NONE && tex.is_valid() {
-                let fname = api.read_su_string(|s| (api.SUTextureGetFileName)(tex, s));
-                let mut w_px: usize = 0;
-                let mut h_px: usize = 0;
-                let mut s_scale: c_double = 0.0;
-                let mut t_scale: c_double = 0.0;
-                let _ = (api.SUTextureGetDimensions)(tex, &mut w_px, &mut h_px, &mut s_scale, &mut t_scale);
-                let w_mm = if s_scale.abs() > 1e-12 {
-                    Some(round_n((1.0 / s_scale) * INCH_TO_MM, 2))
+            let tex_info =
+                if (api.SUMaterialGetTexture)(*m, &mut tex) == SU_ERROR_NONE && tex.is_valid() {
+                    let fname = api.read_su_string(|s| (api.SUTextureGetFileName)(tex, s));
+                    let mut w_px: usize = 0;
+                    let mut h_px: usize = 0;
+                    let mut s_scale: c_double = 0.0;
+                    let mut t_scale: c_double = 0.0;
+                    let _ = (api.SUTextureGetDimensions)(
+                        tex,
+                        &mut w_px,
+                        &mut h_px,
+                        &mut s_scale,
+                        &mut t_scale,
+                    );
+                    let w_mm = if s_scale.abs() > 1e-12 {
+                        Some(round_n((1.0 / s_scale) * INCH_TO_MM, 2))
+                    } else {
+                        None
+                    };
+                    let h_mm = if t_scale.abs() > 1e-12 {
+                        Some(round_n((1.0 / t_scale) * INCH_TO_MM, 2))
+                    } else {
+                        None
+                    };
+                    json!({
+                        "filename": fname,
+                        "pixels": [w_px, h_px],
+                        "size_mm": [w_mm, h_mm]
+                    })
                 } else {
-                    None
+                    Value::Null
                 };
-                let h_mm = if t_scale.abs() > 1e-12 {
-                    Some(round_n((1.0 / t_scale) * INCH_TO_MM, 2))
-                } else {
-                    None
-                };
-                json!({
-                    "filename": fname,
-                    "pixels": [w_px, h_px],
-                    "size_mm": [w_mm, h_mm]
-                })
-            } else {
-                Value::Null
-            };
 
             mats_out.push(json!({
                 "name": name,
@@ -1233,7 +1787,6 @@ pub fn headless_tags_materials(
             }));
         }
 
-        // Optional Component Definitions
         let mut defs_out: Option<Vec<Value>> = None;
         let mut total_defs: usize = 0;
         let _ = (api.SUModelGetNumComponentDefinitions)(model, &mut total_defs);
@@ -1241,7 +1794,12 @@ pub fn headless_tags_materials(
             let mut defs = vec![SUComponentDefinitionRef::null(); total_defs];
             let mut gd: usize = 0;
             if total_defs > 0 {
-                let _ = (api.SUModelGetComponentDefinitions)(model, total_defs, defs.as_mut_ptr(), &mut gd);
+                let _ = (api.SUModelGetComponentDefinitions)(
+                    model,
+                    total_defs,
+                    defs.as_mut_ptr(),
+                    &mut gd,
+                );
                 defs.truncate(gd);
             }
             let mut list = Vec::new();
@@ -1265,7 +1823,8 @@ pub fn headless_tags_materials(
                 let _ = (api.SUComponentDefinitionIsManifold)(*d, &mut manifold);
                 let mut de = SUEntitiesRef::null();
                 let mut bb = SUBoundingBox3D::default();
-                let bounds_mm = if (api.SUComponentDefinitionGetEntities)(*d, &mut de) == SU_ERROR_NONE
+                let bounds_mm = if (api.SUComponentDefinitionGetEntities)(*d, &mut de)
+                    == SU_ERROR_NONE
                     && de.is_valid()
                     && (api.SUEntitiesGetBoundingBox)(de, &mut bb) == SU_ERROR_NONE
                     && bbox_is_valid(&bb)
@@ -1290,6 +1849,8 @@ pub fn headless_tags_materials(
             "path": path.to_string_lossy(),
             "elapsed_ms": round_n(t0.elapsed().as_secs_f64() * 1000.0, 1),
             "cache_hit": cache_hit,
+            "counting_scope": "root_entities_and_unique_component_definitions",
+            "counted_entity_types": ["Group", "ComponentInstance", "Face", "Edge", "SectionPlane"],
             "tags_total": layers.len(),
             "tags_returned": tags_out.len(),
             "tags": tags_out,
@@ -1338,7 +1899,6 @@ fn walk_hierarchy(
     let mut out = Vec::new();
     let api = ctx.api;
 
-    // Groups
     for g in get_entities_groups(api, ents) {
         if ctx.count >= ctx.max_nodes {
             ctx.truncated = true;
@@ -1394,7 +1954,11 @@ fn walk_hierarchy(
                     }
                 }
             }
-            if depth < ctx.max_depth && children_count > 0 && ctx.count < ctx.max_nodes && sub_ents.is_valid() {
+            if depth < ctx.max_depth
+                && children_count > 0
+                && ctx.count < ctx.max_nodes
+                && sub_ents.is_valid()
+            {
                 let kids = walk_hierarchy(ctx, sub_ents, &world_tr, depth + 1);
                 node.insert("children".into(), json!(kids));
             }
@@ -1402,7 +1966,6 @@ fn walk_hierarchy(
         }
     }
 
-    // ComponentInstances
     for inst in get_entities_instances(api, ents) {
         if ctx.count >= ctx.max_nodes {
             ctx.truncated = true;
@@ -1467,7 +2030,11 @@ fn walk_hierarchy(
                     }
                 }
             }
-            if depth < ctx.max_depth && children_count > 0 && ctx.count < ctx.max_nodes && sub_ents.is_valid() {
+            if depth < ctx.max_depth
+                && children_count > 0
+                && ctx.count < ctx.max_nodes
+                && sub_ents.is_valid()
+            {
                 let kids = walk_hierarchy(ctx, sub_ents, &world_tr, depth + 1);
                 node.insert("children".into(), json!(kids));
             }
@@ -1768,7 +2335,7 @@ fn find_walk(
         }
     }
 
-    // SectionPlanes
+    // SectionPlanes (with exact 3D plane-AABB spatial intersection)
     if scan_sections {
         for sp in get_entities_section_planes(api, ents) {
             if ctx.truncated {
@@ -1810,8 +2377,18 @@ fn find_walk(
                         }
                     }
                 }
+
+                let mut plane = SUPlane3D::default();
+                let has_plane = (api.SUSectionPlaneGetPlane)(sp, &mut plane) == SU_ERROR_NONE;
                 if ok {
-                    ctx.items.push(json!({
+                    if let Some(ref box_mm) = ctx.within_mm {
+                        if !has_plane || !plane_intersects_box_mm(&plane, parent_tr, box_mm) {
+                            ok = false;
+                        }
+                    }
+                }
+                if ok {
+                    let mut row = json!({
                         "id": id,
                         "persistent_id": pid,
                         "type": "SectionPlane",
@@ -1820,7 +2397,16 @@ fn find_walk(
                         "tag": tag,
                         "hidden": hidden,
                         "path": path_segs.join(" / ")
-                    }));
+                    });
+                    if has_plane {
+                        let wn = parent_tr.transform_normal(SUVector3D {
+                            x: plane.a,
+                            y: plane.b,
+                            z: plane.c,
+                        });
+                        row["plane_normal"] = vec_round(wn, 5);
+                    }
+                    ctx.items.push(row);
                     if ctx.items.len() >= ctx.limit {
                         ctx.truncated = true;
                         return;
@@ -1900,77 +2486,66 @@ fn find_walk(
 
     // Edges (only when explicitly requested)
     if scan_edges {
-        let mut ne: usize = 0;
-        unsafe {
-            let _ = (api.SUEntitiesGetNumEdges)(ents, false, &mut ne);
-            if ne > 0 {
-                let mut edges = vec![crate::ffi::SUEdgeRef::null(); ne];
-                let mut got: usize = 0;
-                if (api.SUEntitiesGetEdges)(ents, false, ne, edges.as_mut_ptr(), &mut got)
-                    == SU_ERROR_NONE
-                {
-                    edges.truncate(got);
-                    for ed in edges {
-                        if ctx.truncated {
-                            return;
-                        }
-                        ctx.scanned += 1;
-                        if ctx.scanned > ctx.max_scan {
-                            ctx.truncated = true;
-                            return;
-                        }
-                        let de = (api.SUEdgeToDrawingElement)(ed);
-                        let ent = (api.SUEdgeToEntity)(ed);
-                        let (id, pid) = entity_ids(api, ent);
-                        let mut hidden = false;
-                        let _ = (api.SUDrawingElementGetHidden)(de, &mut hidden);
-                        let mut layer = SULayerRef::null();
-                        let _ = (api.SUDrawingElementGetLayer)(de, &mut layer);
-                        let tag = read_layer_name(api, layer, ctx.default_layer);
+        for ed in get_entities_edges(api, ents) {
+            if ctx.truncated {
+                return;
+            }
+            ctx.scanned += 1;
+            if ctx.scanned > ctx.max_scan {
+                ctx.truncated = true;
+                return;
+            }
+            unsafe {
+                let de = (api.SUEdgeToDrawingElement)(ed);
+                let ent = (api.SUEdgeToEntity)(ed);
+                let (id, pid) = entity_ids(api, ent);
+                let mut hidden = false;
+                let _ = (api.SUDrawingElementGetHidden)(de, &mut hidden);
+                let mut layer = SULayerRef::null();
+                let _ = (api.SUDrawingElementGetLayer)(de, &mut layer);
+                let tag = read_layer_name(api, layer, ctx.default_layer);
 
-                        let mut ok = ctx.name_re.is_none() && ctx.def_re.is_none();
-                        if ok && ctx.want_hidden.is_some_and(|wh| wh != hidden) {
+                let mut ok = ctx.name_re.is_none() && ctx.def_re.is_none();
+                if ok && ctx.want_hidden.is_some_and(|wh| wh != hidden) {
+                    ok = false;
+                }
+                if ok {
+                    if let Some(ref rx) = ctx.tag_re {
+                        if !rx.is_match(&nfc(&tag)) {
                             ok = false;
                         }
-                        if ok {
-                            if let Some(ref rx) = ctx.tag_re {
-                                if !rx.is_match(&nfc(&tag)) {
-                                    ok = false;
-                                }
-                            }
+                    }
+                }
+                let wbb = if ok {
+                    let mut lbb = SUBoundingBox3D::default();
+                    if (api.SUDrawingElementGetBoundingBox)(de, &mut lbb) == SU_ERROR_NONE {
+                        transform_bbox(&lbb, parent_tr)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if ok {
+                    if let Some(ref box_mm) = ctx.within_mm {
+                        if !wbb.as_ref().is_some_and(|b| bbox_intersects_mm(b, box_mm)) {
+                            ok = false;
                         }
-                        let wbb = if ok {
-                            let mut lbb = SUBoundingBox3D::default();
-                            if (api.SUDrawingElementGetBoundingBox)(de, &mut lbb) == SU_ERROR_NONE {
-                                transform_bbox(&lbb, parent_tr)
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        };
-                        if ok {
-                            if let Some(ref box_mm) = ctx.within_mm {
-                                if !wbb.as_ref().is_some_and(|b| bbox_intersects_mm(b, box_mm)) {
-                                    ok = false;
-                                }
-                            }
-                        }
-                        if ok {
-                            ctx.items.push(json!({
-                                "id": id,
-                                "persistent_id": pid,
-                                "type": "Edge",
-                                "tag": tag,
-                                "hidden": hidden,
-                                "path": path_segs.join(" / "),
-                                "bounds_mm": wbb.as_ref().map(bbox_mm_json)
-                            }));
-                            if ctx.items.len() >= ctx.limit {
-                                ctx.truncated = true;
-                                return;
-                            }
-                        }
+                    }
+                }
+                if ok {
+                    ctx.items.push(json!({
+                        "id": id,
+                        "persistent_id": pid,
+                        "type": "Edge",
+                        "tag": tag,
+                        "hidden": hidden,
+                        "path": path_segs.join(" / "),
+                        "bounds_mm": wbb.as_ref().map(bbox_mm_json)
+                    }));
+                    if ctx.items.len() >= ctx.limit {
+                        ctx.truncated = true;
+                        return;
                     }
                 }
             }
@@ -2023,7 +2598,13 @@ pub fn headless_find(
 
         let mut segs = Vec::new();
         if root_ents.is_valid() {
-            find_walk(&mut ctx, root_ents, &SUTransformation::identity(), &mut segs, 1);
+            find_walk(
+                &mut ctx,
+                root_ents,
+                &SUTransformation::identity(),
+                &mut segs,
+                1,
+            );
         }
 
         Ok(json!({
@@ -2038,7 +2619,7 @@ pub fn headless_find(
     })
 }
 
-// ---- Tool 6: skp_headless_export_obj ----
+// ---- Tool 6: skp_headless_export_obj (staged + atomic conflict check) ----
 
 #[derive(Clone)]
 struct MatEntry {
@@ -2070,9 +2651,8 @@ fn sanitize_ident(s: &str, fallback: &str) -> String {
 struct ObjExportCtx<'a> {
     api: &'a SketchUpApi,
     default_layer: SULayerRef,
-    hidden_layers: HashSet<*mut std::ffi::c_void>,
-    hidden_entities: HashSet<*mut std::ffi::c_void>,
-    materials: HashMap<*mut std::ffi::c_void, MatEntry>,
+    vis: SceneVisibility,
+    materials: HashMap<*mut c_void, MatEntry>,
     tex_writer: SUTextureWriterRef,
     doublesided: bool,
     obj_out: BufWriter<File>,
@@ -2091,7 +2671,23 @@ impl ObjExportCtx<'_> {
         if !layer.is_valid() || layer == self.default_layer {
             return false;
         }
-        self.hidden_layers.contains(&layer.ptr)
+        self.vis.hidden_layers.contains(&layer.ptr)
+    }
+
+    fn is_object_hidden(&self, ent: SUEntityRef, elem_hidden: bool, depth: usize) -> bool {
+        if depth == 0 && self.vis.use_scene_hidden_objects {
+            self.vis.scene_hidden_entities.contains(&ent.ptr)
+        } else {
+            elem_hidden || self.vis.scene_hidden_entities.contains(&ent.ptr)
+        }
+    }
+
+    fn is_face_hidden(&self, ent: SUEntityRef, elem_hidden: bool, depth: usize) -> bool {
+        if depth == 0 && self.vis.use_scene_hidden_geometry {
+            self.vis.scene_hidden_entities.contains(&ent.ptr)
+        } else {
+            elem_hidden || self.vis.scene_hidden_entities.contains(&ent.ptr)
+        }
     }
 
     fn set_group(&mut self, name: &str) -> Result<(), String> {
@@ -2116,6 +2712,7 @@ impl ObjExportCtx<'_> {
         world_tr: &SUTransformation,
         inherited_mat: Option<SUMaterialRef>,
         group_label: &str,
+        depth: usize,
     ) -> Result<(), String> {
         let api = self.api;
         unsafe {
@@ -2123,7 +2720,7 @@ impl ObjExportCtx<'_> {
             let ent = (api.SUFaceToEntity)(face);
             let mut hidden = false;
             let _ = (api.SUDrawingElementGetHidden)(de, &mut hidden);
-            if hidden || self.hidden_entities.contains(&ent.ptr) {
+            if self.is_face_hidden(ent, hidden, depth) {
                 return Ok(());
             }
             let mut layer = SULayerRef::null();
@@ -2150,11 +2747,11 @@ impl ObjExportCtx<'_> {
                 eff_front
             };
 
-            // Determine whether non-affine direct texture needs TextureWriter
             let mut use_tw = false;
             if has_direct_front {
                 let mut affine = true;
-                if (api.SUFaceIsFrontMaterialAffine)(face, &mut affine) == SU_ERROR_NONE && !affine {
+                if (api.SUFaceIsFrontMaterialAffine)(face, &mut affine) == SU_ERROR_NONE && !affine
+                {
                     use_tw = true;
                 }
             }
@@ -2180,10 +2777,12 @@ impl ObjExportCtx<'_> {
 
             let mut n_tris: usize = 0;
             let mut n_verts: usize = 0;
-            if (api.SUMeshHelperGetNumTriangles)(mesh, &mut n_tris) != SU_ERROR_NONE || n_tris == 0 {
+            if (api.SUMeshHelperGetNumTriangles)(mesh, &mut n_tris) != SU_ERROR_NONE || n_tris == 0
+            {
                 return Ok(());
             }
-            if (api.SUMeshHelperGetNumVertices)(mesh, &mut n_verts) != SU_ERROR_NONE || n_verts == 0 {
+            if (api.SUMeshHelperGetNumVertices)(mesh, &mut n_verts) != SU_ERROR_NONE || n_verts == 0
+            {
                 return Ok(());
             }
 
@@ -2193,9 +2792,14 @@ impl ObjExportCtx<'_> {
             let mut indices = vec![0usize; n_tris * 3];
             let (mut gv, mut gn, mut gs, mut gi) = (0usize, 0usize, 0usize, 0usize);
 
-            if (api.SUMeshHelperGetVertices)(mesh, n_verts, verts.as_mut_ptr(), &mut gv) != SU_ERROR_NONE
-                || (api.SUMeshHelperGetVertexIndices)(mesh, n_tris * 3, indices.as_mut_ptr(), &mut gi)
-                    != SU_ERROR_NONE
+            if (api.SUMeshHelperGetVertices)(mesh, n_verts, verts.as_mut_ptr(), &mut gv)
+                != SU_ERROR_NONE
+                || (api.SUMeshHelperGetVertexIndices)(
+                    mesh,
+                    n_tris * 3,
+                    indices.as_mut_ptr(),
+                    &mut gi,
+                ) != SU_ERROR_NONE
             {
                 return Ok(());
             }
@@ -2214,7 +2818,6 @@ impl ObjExportCtx<'_> {
                 .as_ref()
                 .map(|e| e.mtl_name.as_str())
                 .unwrap_or("DefaultMaterial");
-            // Inherited textured materials receive inch-space STQ from SUMeshHelper, so multiply by (s_scale, t_scale).
             let (u_mul, v_mul) = if !has_direct_front {
                 if let Some(ref me) = front_entry {
                     if me.has_texture {
@@ -2238,7 +2841,6 @@ impl ObjExportCtx<'_> {
 
             for p in &verts[..gv] {
                 let wp = world_tr.transform_point(*p);
-                // SketchUp Z-up inches -> Blender OBJ Y-up meters: (x, z, -y) * 0.0254
                 let ox = wp.x * INCH_TO_M;
                 let oy = wp.z * INCH_TO_M;
                 let oz = -wp.y * INCH_TO_M;
@@ -2282,7 +2884,10 @@ impl ObjExportCtx<'_> {
                     (true, true) => {
                         let (t0, t1, t2) = (vt_base + i0 + 1, vt_base + i1 + 1, vt_base + i2 + 1);
                         let (n0, n1, n2) = (vn_base + i0 + 1, vn_base + i1 + 1, vn_base + i2 + 1);
-                        writeln!(self.obj_out, "f {v0}/{t0}/{n0} {v1}/{t1}/{n1} {v2}/{t2}/{n2}")
+                        writeln!(
+                            self.obj_out,
+                            "f {v0}/{t0}/{n0} {v1}/{t1}/{n1} {v2}/{t2}/{n2}"
+                        )
                     }
                     (true, false) => {
                         let (t0, t1, t2) = (vt_base + i0 + 1, vt_base + i1 + 1, vt_base + i2 + 1);
@@ -2351,7 +2956,6 @@ impl ObjExportCtx<'_> {
                     self.vn_count += gv;
                 }
                 for t in 0..tri_n {
-                    // Reversed winding relative to front face
                     let (i0, i1, i2) = if mirrored {
                         (indices[t * 3], indices[t * 3 + 1], indices[t * 3 + 2])
                     } else {
@@ -2367,7 +2971,10 @@ impl ObjExportCtx<'_> {
                                 (bvt_base + i0 + 1, bvt_base + i1 + 1, bvt_base + i2 + 1);
                             let (n0, n1, n2) =
                                 (bvn_base + i0 + 1, bvn_base + i1 + 1, bvn_base + i2 + 1);
-                            writeln!(self.obj_out, "f {v0}/{t0}/{n0} {v1}/{t1}/{n1} {v2}/{t2}/{n2}")
+                            writeln!(
+                                self.obj_out,
+                                "f {v0}/{t0}/{n0} {v1}/{t1}/{n1} {v2}/{t2}/{n2}"
+                            )
                         }
                         (true, false) => {
                             let (t0, t1, t2) =
@@ -2398,7 +3005,8 @@ impl ObjExportCtx<'_> {
         world_tr: &SUTransformation,
     ) {
         let up = tag_name.to_ascii_uppercase();
-        if !(up == "LT" || up.starts_with("LT_") || up.starts_with("LT-") || up.starts_with("LT ")) {
+        if !(up == "LT" || up.starts_with("LT_") || up.starts_with("LT-") || up.starts_with("LT "))
+        {
             return;
         }
         let mut lbb = SUBoundingBox3D::default();
@@ -2439,7 +3047,7 @@ impl ObjExportCtx<'_> {
         }
         let api = self.api;
         for f in get_entities_faces(api, ents) {
-            self.emit_face(f, world_tr, inherited_mat, group_label)?;
+            self.emit_face(f, world_tr, inherited_mat, group_label, depth)?;
         }
 
         for g in get_entities_groups(api, ents) {
@@ -2448,7 +3056,7 @@ impl ObjExportCtx<'_> {
                 let ent = (api.SUGroupToEntity)(g);
                 let mut hidden = false;
                 let _ = (api.SUDrawingElementGetHidden)(de, &mut hidden);
-                if hidden || self.hidden_entities.contains(&ent.ptr) {
+                if self.is_object_hidden(ent, hidden, depth) {
                     continue;
                 }
                 let mut layer = SULayerRef::null();
@@ -2468,7 +3076,9 @@ impl ObjExportCtx<'_> {
                 let child_tr = world_tr.mul(&local_tr);
 
                 let mut sub_ents = SUEntitiesRef::null();
-                if (api.SUGroupGetEntities)(g, &mut sub_ents) == SU_ERROR_NONE && sub_ents.is_valid() {
+                if (api.SUGroupGetEntities)(g, &mut sub_ents) == SU_ERROR_NONE
+                    && sub_ents.is_valid()
+                {
                     let tag = read_layer_name(api, layer, self.default_layer);
                     self.record_light_if_lt(&tag, sub_ents, &child_tr);
                     let raw_name = api.read_su_string(|s| (api.SUGroupGetName)(g, s));
@@ -2490,7 +3100,7 @@ impl ObjExportCtx<'_> {
                 let ent = (api.SUComponentInstanceToEntity)(inst);
                 let mut hidden = false;
                 let _ = (api.SUDrawingElementGetHidden)(de, &mut hidden);
-                if hidden || self.hidden_entities.contains(&ent.ptr) {
+                if self.is_object_hidden(ent, hidden, depth) {
                     continue;
                 }
                 let mut layer = SULayerRef::null();
@@ -2510,15 +3120,19 @@ impl ObjExportCtx<'_> {
                 let child_tr = world_tr.mul(&local_tr);
 
                 let mut def = SUComponentDefinitionRef::null();
-                if (api.SUComponentInstanceGetDefinition)(inst, &mut def) == SU_ERROR_NONE && def.is_valid() {
+                if (api.SUComponentInstanceGetDefinition)(inst, &mut def) == SU_ERROR_NONE
+                    && def.is_valid()
+                {
                     let mut sub_ents = SUEntitiesRef::null();
                     if (api.SUComponentDefinitionGetEntities)(def, &mut sub_ents) == SU_ERROR_NONE
                         && sub_ents.is_valid()
                     {
                         let tag = read_layer_name(api, layer, self.default_layer);
                         self.record_light_if_lt(&tag, sub_ents, &child_tr);
-                        let raw_name = api.read_su_string(|s| (api.SUComponentInstanceGetName)(inst, s));
-                        let def_name = api.read_su_string(|s| (api.SUComponentDefinitionGetName)(def, s));
+                        let raw_name =
+                            api.read_su_string(|s| (api.SUComponentInstanceGetName)(inst, s));
+                        let def_name =
+                            api.read_su_string(|s| (api.SUComponentDefinitionGetName)(def, s));
                         let lbl = if !raw_name.is_empty() {
                             sanitize_ident(&raw_name, group_label)
                         } else if !def_name.is_empty() {
@@ -2548,40 +3162,72 @@ pub fn headless_export_obj(
     overwrite: bool,
 ) -> Result<Value, String> {
     let t0 = Instant::now();
-    let stem = name
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .unwrap_or_else(|| {
-            path.file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("model")
-                .to_string()
-        });
-    fs::create_dir_all(folder)
-        .map_err(|e| format!("Failed to create output folder '{}': {e}", folder.display()))?;
+    let raw_stem = match name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(n) => n.to_string(),
+        None => path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("model")
+            .to_string(),
+    };
+    let stem = validate_export_stem(&raw_stem)?;
 
-    let obj_path = folder.join(format!("{stem}.obj"));
-    let mtl_path = folder.join(format!("{stem}.mtl"));
+    // Fast pre-check on known primary outputs before doing tessellation work when overwrite=false.
+    let final_obj = folder.join(format!("{stem}.obj"));
+    let final_mtl = folder.join(format!("{stem}.mtl"));
     let tex_dir_name = format!("{stem}_textures");
-    let tex_dir = folder.join(&tex_dir_name);
+    let final_tex_dir = folder.join(&tex_dir_name);
+    let final_cams = folder.join(format!("{stem}_cameras.json"));
+    let final_lights = folder.join(format!("{stem}_lights.json"));
+    let final_sun = folder.join(format!("{stem}_sun.json"));
 
-    if obj_path.exists() && !overwrite {
-        return Err(format!(
-            "{} already exists (pass overwrite=true to replace it).",
-            obj_path.display()
-        ));
+    let mut precheck = vec![&final_obj, &final_mtl];
+    if export_cameras {
+        precheck.push(&final_cams);
     }
+    if export_lights {
+        precheck.push(&final_lights);
+    }
+    if export_sun {
+        precheck.push(&final_sun);
+    }
+    for target in &precheck {
+        if paths_refer_to_same_file(path, target) {
+            return Err(format!(
+                "Refusing to overwrite input .skp '{}' via export target '{}'",
+                path.display(),
+                target.display()
+            ));
+        }
+    }
+    if !overwrite {
+        let existing: Vec<String> = precheck
+            .iter()
+            .filter(|p| fs::symlink_metadata(p).is_ok())
+            .map(|p| p.display().to_string())
+            .collect();
+        if !existing.is_empty() {
+            return Err(format!(
+                "Export aborted (overwrite=false): target file(s) already exist: {}",
+                existing.join(", ")
+            ));
+        }
+    }
+
+    // Stage ALL generated files in an isolated temporary directory first.
+    let staging =
+        TempDir::new().map_err(|e| format!("Failed to create export staging dir: {e}"))?;
+    let stg_obj = staging.path().join(format!("{stem}.obj"));
+    let stg_mtl = staging.path().join(format!("{stem}.mtl"));
+    let stg_tex_dir = staging.path().join(&tex_dir_name);
 
     let api = SketchUpApi::global()?;
     api.with_cached_model(path, |model, _load_status, cache_hit| unsafe {
         let mut default_layer = SULayerRef::null();
         let _ = (api.SUModelGetDefaultLayer)(model, &mut default_layer);
 
-        // Determine visibility set (optional scene override vs current model layer visibility)
-        let mut hidden_layers: HashSet<*mut std::ffi::c_void> = HashSet::new();
-        let mut hidden_entities: HashSet<*mut std::ffi::c_void> = HashSet::new();
         let mut matched_scene_name: Option<String> = None;
+        let mut target_scene_ref: Option<SUSceneRef> = None;
 
         if let Some(target_scene) = scene_name.map(str::trim).filter(|s| !s.is_empty()) {
             let want_nfc = nfc(target_scene);
@@ -2598,63 +3244,18 @@ pub fn headless_export_obj(
                 nm == target_scene || nfc(&nm) == want_nfc
             });
             let Some(sc) = found else {
-                return Err(format!("Scene '{target_scene}' not found in {}", path.display()));
+                return Err(format!(
+                    "Scene '{target_scene}' not found in {}",
+                    path.display()
+                ));
             };
             matched_scene_name = Some(api.read_su_string(|s| (api.SUSceneGetName)(sc, s)));
-
-            let mut use_hl = false;
-            let _ = (api.SUSceneGetUseHiddenLayers)(sc, &mut use_hl);
-            if use_hl {
-                let mut nl: usize = 0;
-                let _ = (api.SUSceneGetNumLayers)(sc, &mut nl);
-                if nl > 0 {
-                    let mut ls = vec![SULayerRef::null(); nl];
-                    let mut gl: usize = 0;
-                    if (api.SUSceneGetLayers)(sc, nl, ls.as_mut_ptr(), &mut gl) == SU_ERROR_NONE {
-                        for l in &ls[..gl] {
-                            if l.is_valid() && *l != default_layer {
-                                hidden_layers.insert(l.ptr);
-                            }
-                        }
-                    }
-                }
-            }
-            let mut use_ho = false;
-            let _ = (api.SUSceneGetUseHiddenObjects)(sc, &mut use_ho);
-            if use_ho {
-                let mut nhe: usize = 0;
-                let _ = (api.SUSceneGetNumHiddenEntities)(sc, &mut nhe);
-                if nhe > 0 {
-                    let mut es = vec![SUEntityRef::null(); nhe];
-                    let mut ge: usize = 0;
-                    if (api.SUSceneGetHiddenEntities)(sc, nhe, es.as_mut_ptr(), &mut ge)
-                        == SU_ERROR_NONE
-                    {
-                        for e in &es[..ge] {
-                            if e.is_valid() {
-                                hidden_entities.insert(e.ptr);
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            let mut nl: usize = 0;
-            let _ = (api.SUModelGetNumLayers)(model, &mut nl);
-            if nl > 0 {
-                let mut ls = vec![SULayerRef::null(); nl];
-                let mut gl: usize = 0;
-                if (api.SUModelGetLayers)(model, nl, ls.as_mut_ptr(), &mut gl) == SU_ERROR_NONE {
-                    for l in &ls[..gl] {
-                        if l.is_valid() && *l != default_layer && !is_layer_effectively_visible(api, *l) {
-                            hidden_layers.insert(l.ptr);
-                        }
-                    }
-                }
-            }
+            target_scene_ref = Some(sc);
         }
 
-        // Export materials & embedded textures to .mtl + <stem>_textures/
+        let vis = compute_scene_visibility(api, model, default_layer, target_scene_ref);
+
+        // Export materials & embedded textures into staging
         let mut nm: usize = 0;
         let _ = (api.SUModelGetNumMaterials)(model, &mut nm);
         let mut mats = vec![SUMaterialRef::null(); nm];
@@ -2664,10 +3265,10 @@ pub fn headless_export_obj(
             mats.truncate(gm);
         }
 
-        let mut materials_map: HashMap<*mut std::ffi::c_void, MatEntry> = HashMap::new();
+        let mut materials_map: HashMap<*mut c_void, MatEntry> = HashMap::new();
         let mut used_mtl_names: HashSet<String> = HashSet::new();
         used_mtl_names.insert("DefaultMaterial".into());
-        let mut textures_written: usize = 0;
+        let mut staged_textures: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut mtl_buf = String::new();
         mtl_buf.push_str("# Exported by sketchup-mcp-rs (headless SketchUpAPI.framework)\n");
         mtl_buf.push_str("newmtl DefaultMaterial\nKa 0.0000 0.0000 0.0000\nKd 0.8500 0.8500 0.8500\nKs 0.1000 0.1000 0.1000\nd 1.0000\nillum 2\n\n");
@@ -2704,7 +3305,13 @@ pub fn headless_export_obj(
             if (api.SUMaterialGetTexture)(m, &mut tex) == SU_ERROR_NONE && tex.is_valid() {
                 let mut w_px: usize = 0;
                 let mut h_px: usize = 0;
-                let _ = (api.SUTextureGetDimensions)(tex, &mut w_px, &mut h_px, &mut s_scale, &mut t_scale);
+                let _ = (api.SUTextureGetDimensions)(
+                    tex,
+                    &mut w_px,
+                    &mut h_px,
+                    &mut s_scale,
+                    &mut t_scale,
+                );
                 if s_scale.abs() < 1e-12 {
                     s_scale = 1.0;
                 }
@@ -2716,21 +3323,25 @@ pub fn headless_export_obj(
                     .extension()
                     .and_then(|e| e.to_str())
                     .map(|e| e.to_ascii_lowercase())
-                    .filter(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "tif" | "tiff" | "bmp" | "webp"))
+                    .filter(|e| {
+                        matches!(
+                            e.as_str(),
+                            "png" | "jpg" | "jpeg" | "tif" | "tiff" | "bmp" | "webp"
+                        )
+                    })
                     .unwrap_or_else(|| "png".to_string());
                 let safe_tex_name = format!("{mtl_name}.{ext}");
-                fs::create_dir_all(&tex_dir).map_err(|e| {
-                    format!("Failed to create texture dir '{}': {e}", tex_dir.display())
-                })?;
-                let abs_tex = tex_dir.join(&safe_tex_name);
-                if let Ok(c_tex) = CString::new(abs_tex.to_string_lossy().as_bytes()) {
+                fs::create_dir_all(&stg_tex_dir)
+                    .map_err(|e| format!("Failed to create staged texture dir: {e}"))?;
+                let abs_stg_tex = stg_tex_dir.join(&safe_tex_name);
+                if let Ok(c_tex) = CString::new(abs_stg_tex.to_string_lossy().as_bytes()) {
                     let r1 = (api.SUTextureWriteOriginalToFile)(tex, c_tex.as_ptr());
                     let ok = r1 == SU_ERROR_NONE
                         || (api.SUTextureWriteToFile)(tex, c_tex.as_ptr()) == SU_ERROR_NONE;
-                    if ok && abs_tex.is_file() {
+                    if ok && abs_stg_tex.is_file() {
                         has_texture = true;
-                        textures_written += 1;
                         tex_rel_path = Some(format!("{tex_dir_name}/{safe_tex_name}"));
+                        staged_textures.push((abs_stg_tex, final_tex_dir.join(&safe_tex_name)));
                     }
                 }
             }
@@ -2761,27 +3372,32 @@ pub fn headless_export_obj(
             );
         }
 
-        fs::write(&mtl_path, &mtl_buf)
-            .map_err(|e| format!("Failed to write MTL '{}': {e}", mtl_path.display()))?;
+        fs::write(&stg_mtl, &mtl_buf)
+            .map_err(|e| format!("Failed to write staged MTL: {e}"))?;
 
         let mut tw = SUTextureWriterRef::null();
         let _ = (api.SUTextureWriterCreate)(&mut tw);
         let _tw_guard = SuTextureWriterGuard { api, writer: tw };
 
-        let obj_file = File::create(&obj_path)
-            .map_err(|e| format!("Failed to create OBJ '{}': {e}", obj_path.display()))?;
+        let obj_file = File::create(&stg_obj)
+            .map_err(|e| format!("Failed to create staged OBJ: {e}"))?;
         let mut obj_out = BufWriter::with_capacity(256 * 1024, obj_file);
-        writeln!(obj_out, "# Exported by sketchup-mcp-rs (headless SketchUpAPI.framework)")
-            .map_err(|e| format!("OBJ write error: {e}"))?;
-        writeln!(obj_out, "# Units: meters, Y-up (Blender wm.obj_import compatible)")
-            .map_err(|e| format!("OBJ write error: {e}"))?;
+        writeln!(
+            obj_out,
+            "# Exported by sketchup-mcp-rs (headless SketchUpAPI.framework)"
+        )
+        .map_err(|e| format!("OBJ write error: {e}"))?;
+        writeln!(
+            obj_out,
+            "# Units: meters, Y-up (Blender wm.obj_import compatible)"
+        )
+        .map_err(|e| format!("OBJ write error: {e}"))?;
         writeln!(obj_out, "mtllib {stem}.mtl").map_err(|e| format!("OBJ write error: {e}"))?;
 
         let mut ctx = ObjExportCtx {
             api,
             default_layer,
-            hidden_layers,
-            hidden_entities,
+            vis,
             materials: materials_map,
             tex_writer: tw,
             doublesided: doublesided_faces,
@@ -2806,15 +3422,12 @@ pub fn headless_export_obj(
             .map_err(|e| format!("OBJ flush error: {e}"))?;
         drop(ctx.obj_out);
 
-        let obj_bytes = fs::metadata(&obj_path).map(|m| m.len()).unwrap_or(0);
-        let mut files = Map::new();
-        files.insert("obj".into(), json!(obj_path.to_string_lossy()));
-        files.insert("mtl".into(), json!(mtl_path.to_string_lossy()));
-        if textures_written > 0 {
-            files.insert("textures_dir".into(), json!(tex_dir.to_string_lossy()));
-        }
+        let mut staged_pairs: Vec<(PathBuf, PathBuf)> = vec![
+            (stg_obj.clone(), final_obj.clone()),
+            (stg_mtl, final_mtl.clone()),
+        ];
+        staged_pairs.extend(staged_textures.iter().cloned());
 
-        // Write <stem>_cameras.json matching scripts/blender_render.py schema
         let mut cameras_count = 0usize;
         if export_cameras {
             let mut cams = Vec::new();
@@ -2823,7 +3436,8 @@ pub fn headless_export_obj(
             if ns > 0 {
                 let mut scenes = vec![SUSceneRef::null(); ns];
                 let mut gs: usize = 0;
-                if (api.SUModelGetScenes)(model, ns, scenes.as_mut_ptr(), &mut gs) == SU_ERROR_NONE {
+                if (api.SUModelGetScenes)(model, ns, scenes.as_mut_ptr(), &mut gs) == SU_ERROR_NONE
+                {
                     for sc in &scenes[..gs] {
                         let mut use_cam = true;
                         let _ = (api.SUSceneGetUseCamera)(*sc, &mut use_cam);
@@ -2834,20 +3448,8 @@ pub fn headless_export_obj(
                         if (api.SUSceneGetCamera)(*sc, &mut cam) == SU_ERROR_NONE {
                             if let Some(cj) = read_camera_json(api, cam, 1.7778) {
                                 let nm = api.read_su_string(|s| (api.SUSceneGetName)(*sc, s));
-                                let mut nl: usize = 0;
-                                let _ = (api.SUSceneGetNumLayers)(*sc, &mut nl);
-                                let mut hidden_tags = Vec::new();
-                                if nl > 0 {
-                                    let mut ls = vec![SULayerRef::null(); nl];
-                                    let mut gl: usize = 0;
-                                    if (api.SUSceneGetLayers)(*sc, nl, ls.as_mut_ptr(), &mut gl)
-                                        == SU_ERROR_NONE
-                                    {
-                                        for l in &ls[..gl] {
-                                            hidden_tags.push(read_layer_name(api, *l, default_layer));
-                                        }
-                                    }
-                                }
+                                let sc_vis =
+                                    compute_scene_visibility(api, model, default_layer, Some(*sc));
                                 cams.push(json!({
                                     "name": nm,
                                     "eye": cj["eye_mm"],
@@ -2857,7 +3459,7 @@ pub fn headless_export_obj(
                                     "fov": cj["fov"],
                                     "height_mm": cj["height_mm"],
                                     "aspect": cj["aspect"],
-                                    "hidden_tags": hidden_tags
+                                    "hidden_tags": sc_vis.hidden_layer_names
                                 }));
                             }
                         }
@@ -2877,49 +3479,106 @@ pub fn headless_export_obj(
                             "fov": cj["fov"],
                             "height_mm": cj["height_mm"],
                             "aspect": cj["aspect"],
-                            "hidden_tags": []
+                            "hidden_tags": ctx.vis.hidden_layer_names
                         }));
                     }
                 }
             }
             cameras_count = cams.len();
-            let cams_path = folder.join(format!("{stem}_cameras.json"));
+            let stg_cams = staging.path().join(format!("{stem}_cameras.json"));
             fs::write(
-                &cams_path,
+                &stg_cams,
                 serde_json::to_string_pretty(&cams).unwrap_or_else(|_| "[]".into()),
             )
-            .map_err(|e| format!("Failed to write cameras JSON: {e}"))?;
-            files.insert("cameras".into(), json!(cams_path.to_string_lossy()));
+            .map_err(|e| format!("Failed to write staged cameras JSON: {e}"))?;
+            staged_pairs.push((stg_cams, final_cams.clone()));
         }
 
-        // Write <stem>_lights.json
         if export_lights {
-            let lights_path = folder.join(format!("{stem}_lights.json"));
+            let stg_lights = staging.path().join(format!("{stem}_lights.json"));
             fs::write(
-                &lights_path,
+                &stg_lights,
                 serde_json::to_string_pretty(&ctx.lights).unwrap_or_else(|_| "[]".into()),
             )
-            .map_err(|e| format!("Failed to write lights JSON: {e}"))?;
-            files.insert("lights".into(), json!(lights_path.to_string_lossy()));
+            .map_err(|e| format!("Failed to write staged lights JSON: {e}"))?;
+            staged_pairs.push((stg_lights, final_lights.clone()));
         }
 
-        // Write <stem>_sun.json
         let mut sun_summary = Value::Null;
         if export_sun {
             let sun = read_shadow_info_json(api, model);
-            let sun_path = folder.join(format!("{stem}_sun.json"));
+            let stg_sun = staging.path().join(format!("{stem}_sun.json"));
             fs::write(
-                &sun_path,
+                &stg_sun,
                 serde_json::to_string_pretty(&sun).unwrap_or_else(|_| "{}".into()),
             )
-            .map_err(|e| format!("Failed to write sun JSON: {e}"))?;
-            files.insert("sun".into(), json!(sun_path.to_string_lossy()));
+            .map_err(|e| format!("Failed to write staged sun JSON: {e}"))?;
+            staged_pairs.push((stg_sun, final_sun.clone()));
             sun_summary = json!({
                 "display": sun["display"],
                 "sun_elevation_deg": sun["sun_elevation_deg"],
                 "sun_azimuth_deg": sun["sun_azimuth_deg"],
                 "time_local_iso": sun["time_local_iso"]
             });
+        }
+
+        // Complete conflict validation across ALL final targets (including every texture file!)
+        for (_, dst) in &staged_pairs {
+            if paths_refer_to_same_file(path, dst) {
+                return Err(format!(
+                    "Refusing to overwrite input .skp '{}' via export target '{}'",
+                    path.display(),
+                    dst.display()
+                ));
+            }
+        }
+        if !staged_textures.is_empty() {
+            if let Ok(m) = fs::symlink_metadata(&final_tex_dir) {
+                if !m.is_dir() {
+                    return Err(format!(
+                        "Texture directory target '{}' exists and is not a directory",
+                        final_tex_dir.display()
+                    ));
+                }
+            }
+        }
+        if !overwrite {
+            let mut conflicts = Vec::new();
+            for (_, dst) in &staged_pairs {
+                if fs::symlink_metadata(dst).is_ok() {
+                    conflicts.push(dst.display().to_string());
+                }
+            }
+            if !conflicts.is_empty() {
+                return Err(format!(
+                    "Export aborted (overwrite=false): target file(s) already exist: {}",
+                    conflicts.join(", ")
+                ));
+            }
+        }
+
+        // Publish all staged files into destination folder
+        fs::create_dir_all(folder)
+            .map_err(|e| format!("Failed to create output folder '{}': {e}", folder.display()))?;
+        for (src, dst) in &staged_pairs {
+            publish_file(src, dst, overwrite)?;
+        }
+
+        let obj_bytes = fs::metadata(&final_obj).map(|m| m.len()).unwrap_or(0);
+        let mut files = Map::new();
+        files.insert("obj".into(), json!(final_obj.to_string_lossy()));
+        files.insert("mtl".into(), json!(final_mtl.to_string_lossy()));
+        if !staged_textures.is_empty() {
+            files.insert("textures_dir".into(), json!(final_tex_dir.to_string_lossy()));
+        }
+        if export_cameras {
+            files.insert("cameras".into(), json!(final_cams.to_string_lossy()));
+        }
+        if export_lights {
+            files.insert("lights".into(), json!(final_lights.to_string_lossy()));
+        }
+        if export_sun {
+            files.insert("sun".into(), json!(final_sun.to_string_lossy()));
         }
 
         Ok(json!({
@@ -2934,7 +3593,7 @@ pub fn headless_export_obj(
             "triangles_exported": ctx.tri_count,
             "vertices_exported": ctx.v_count,
             "materials_exported": ctx.materials.len(),
-            "textures_written": textures_written,
+            "textures_written": staged_textures.len(),
             "cameras_exported": cameras_count,
             "lights_exported": ctx.lights.len(),
             "obj_size_bytes": obj_bytes,
@@ -2944,7 +3603,7 @@ pub fn headless_export_obj(
     })
 }
 
-// ---- Tool 7: skp_headless_save_version ----
+// ---- Tool 7: skp_headless_save_version (staged + readback version check + explicit skip report) ----
 
 pub fn headless_save_version(
     path: &Path,
@@ -2956,17 +3615,27 @@ pub fn headless_save_version(
     overwrite: bool,
 ) -> Result<Value, String> {
     let t0 = Instant::now();
-    if output_path.exists() && !overwrite {
+    if paths_refer_to_same_file(path, output_path) {
         return Err(format!(
-            "{} already exists (pass overwrite=true to replace it).",
-            output_path.display()
+            "Refusing to overwrite input .skp '{}' in place; specify a distinct output_path",
+            path.display()
         ));
     }
-    let ver_enum = parse_model_version(version)?;
-    if let Some(parent) = output_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create parent dir '{}': {e}", parent.display()))?;
+    if let Ok(meta) = fs::symlink_metadata(output_path) {
+        if meta.is_dir() {
+            return Err(format!(
+                "Output path '{}' is an existing directory",
+                output_path.display()
+            ));
+        }
+        if !overwrite {
+            return Err(format!(
+                "{} already exists (pass overwrite=true to replace it).",
+                output_path.display()
+            ));
+        }
     }
+    let ver_enum = parse_model_version(version)?;
 
     let api = SketchUpApi::global()?;
     let guard = api.open_model(path)?;
@@ -2974,14 +3643,19 @@ pub fn headless_save_version(
 
     let mut purged_layers: usize = 0;
     let mut purged_layer_folders: usize = 0;
-    let mut actions = Vec::new();
+    let mut operations = Map::new();
+    let mut executed_ops: Vec<&'static str> = Vec::new();
+    let mut skipped_ops: Vec<Value> = Vec::new();
+    let api_ver = format!("{}.{}", api.api_major, api.api_minor);
+
     unsafe {
         if fix_errors {
             let r = (api.SUModelFixErrors)(model);
             if r != SU_ERROR_NONE {
                 return Err(format!("SUModelFixErrors failed ({})", su_error_name(r)));
             }
-            actions.push("fix_errors");
+            operations.insert("fix_errors".into(), json!({ "status": "executed" }));
+            executed_ops.push("fix_errors");
         }
         if orient_faces {
             if let Some(f) = api.SUModelOrientFacesConsistently {
@@ -2992,26 +3666,119 @@ pub fn headless_save_version(
                         su_error_name(r)
                     ));
                 }
-                actions.push("orient_faces");
+                operations.insert("orient_faces".into(), json!({ "status": "executed" }));
+                executed_ops.push("orient_faces");
+            } else {
+                let reason = format!(
+                    "SUModelOrientFacesConsistently unavailable in loaded SketchUpAPI {api_ver}"
+                );
+                operations.insert(
+                    "orient_faces".into(),
+                    json!({ "status": "skipped", "reason": reason }),
+                );
+                skipped_ops.push(json!({ "operation": "orient_faces", "reason": reason }));
             }
         }
         if purge_unused {
             if let Some(f) = api.SUModelPurgeUnusedLayers {
-                let _ = f(model, &mut purged_layers);
+                let r = f(model, &mut purged_layers);
+                if r == SU_ERROR_NONE {
+                    operations.insert(
+                        "purge_unused_layers".into(),
+                        json!({ "status": "executed", "purged": purged_layers }),
+                    );
+                    executed_ops.push("purge_unused_layers");
+                } else {
+                    let reason = format!("SUModelPurgeUnusedLayers returned {}", su_error_name(r));
+                    operations.insert(
+                        "purge_unused_layers".into(),
+                        json!({ "status": "failed", "reason": reason }),
+                    );
+                    skipped_ops
+                        .push(json!({ "operation": "purge_unused_layers", "reason": reason }));
+                }
+            } else {
+                let reason =
+                    format!("SUModelPurgeUnusedLayers unavailable in loaded SketchUpAPI {api_ver}");
+                operations.insert(
+                    "purge_unused_layers".into(),
+                    json!({ "status": "skipped", "reason": reason }),
+                );
+                skipped_ops.push(json!({ "operation": "purge_unused_layers", "reason": reason }));
             }
+
             if let Some(f) = api.SUModelPurgeEmptyLayerFolders {
-                let _ = f(model, &mut purged_layer_folders);
+                let r = f(model, &mut purged_layer_folders);
+                if r == SU_ERROR_NONE {
+                    operations.insert(
+                        "purge_empty_layer_folders".into(),
+                        json!({ "status": "executed", "purged": purged_layer_folders }),
+                    );
+                    executed_ops.push("purge_empty_layer_folders");
+                } else {
+                    let reason = format!(
+                        "SUModelPurgeEmptyLayerFolders returned {}",
+                        su_error_name(r)
+                    );
+                    operations.insert(
+                        "purge_empty_layer_folders".into(),
+                        json!({ "status": "failed", "reason": reason }),
+                    );
+                    skipped_ops.push(
+                        json!({ "operation": "purge_empty_layer_folders", "reason": reason }),
+                    );
+                }
+            } else {
+                let reason = format!(
+                    "SUModelPurgeEmptyLayerFolders unavailable in loaded SketchUpAPI {api_ver}"
+                );
+                operations.insert(
+                    "purge_empty_layer_folders".into(),
+                    json!({ "status": "skipped", "reason": reason }),
+                );
+                skipped_ops
+                    .push(json!({ "operation": "purge_empty_layer_folders", "reason": reason }));
             }
+
             if let Some(f) = api.SUModelPurgeUnusedMaterials {
-                let _ = f(model);
+                let r = f(model);
+                if r == SU_ERROR_NONE {
+                    operations.insert(
+                        "purge_unused_materials".into(),
+                        json!({ "status": "executed" }),
+                    );
+                    executed_ops.push("purge_unused_materials");
+                } else {
+                    let reason =
+                        format!("SUModelPurgeUnusedMaterials returned {}", su_error_name(r));
+                    operations.insert(
+                        "purge_unused_materials".into(),
+                        json!({ "status": "failed", "reason": reason }),
+                    );
+                    skipped_ops
+                        .push(json!({ "operation": "purge_unused_materials", "reason": reason }));
+                }
+            } else {
+                let reason = format!(
+                    "SUModelPurgeUnusedMaterials requires SketchUp C API >= 14.2 (loaded: {api_ver}); unused materials were NOT purged"
+                );
+                operations.insert(
+                    "purge_unused_materials".into(),
+                    json!({ "status": "skipped", "reason": reason }),
+                );
+                skipped_ops
+                    .push(json!({ "operation": "purge_unused_materials", "reason": reason }));
             }
-            actions.push("purge_unused");
         }
 
-        let out_str = output_path
+        // Write to staging first, verify header & version match, then publish atomically.
+        let staging =
+            TempDir::new().map_err(|e| format!("Failed to create save staging dir: {e}"))?;
+        let staged_skp = staging.path().join("output.skp");
+        let staged_str = staged_skp
             .to_str()
-            .ok_or_else(|| format!("Invalid UTF-8 output path: {}", output_path.display()))?;
-        let c_out = CString::new(out_str).map_err(|_| "Output path contains NUL byte".to_string())?;
+            .ok_or_else(|| "Invalid UTF-8 staging path".to_string())?;
+        let c_out = CString::new(staged_str).map_err(|_| "Path contains NUL byte".to_string())?;
         let r = (api.SUModelSaveToFileWithVersion)(model, c_out.as_ptr(), ver_enum);
         if r != SU_ERROR_NONE {
             return Err(format!(
@@ -3021,21 +3788,36 @@ pub fn headless_save_version(
                 r
             ));
         }
-    }
-    api.invalidate_model_cache();
 
+        let readback = audit_skp_container(&staged_skp, Some(version), 1024, false)?;
+        if readback.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(format!(
+                "Saved SKP failed readback verification for target version '{version}': {}",
+                serde_json::to_string(&readback["checks"]).unwrap_or_default()
+            ));
+        }
+
+        publish_file(&staged_skp, output_path, overwrite)?;
+    }
+
+    api.invalidate_model_cache();
     let size_bytes = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
     let header_ver = read_skp_header_version(output_path);
+
     Ok(json!({
         "ok": true,
         "engine": "sketchup-mcp-rs/headless",
+        "api_version": api_ver,
         "elapsed_ms": round_n(t0.elapsed().as_secs_f64() * 1000.0, 1),
         "source": path.to_string_lossy(),
         "output_path": output_path.to_string_lossy(),
         "requested_version": version,
         "skp_header_version": header_ver,
+        "version_verified": true,
         "size_bytes": size_bytes,
-        "actions": actions,
+        "actions": executed_ops,
+        "operations": Value::Object(operations),
+        "skipped_operations": skipped_ops,
         "purged_layers": purged_layers,
         "purged_layer_folders": purged_layer_folders
     }))

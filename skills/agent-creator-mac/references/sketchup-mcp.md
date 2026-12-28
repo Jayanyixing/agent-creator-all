@@ -28,13 +28,14 @@
 
 | 无头 MCP 工具 | 等价 CLI 子命令（`sketchup-mcp-rs ...`） | 核心能力 |
 | :--- | :--- | :--- |
-| `skp_headless_info` | `info <file.skp>` / `audit <file.skp>` | 一次返回 `.skp` 文件头/ZIP 容器 CRC 与 SHA-256 审计（可选提取内嵌 PNG 缩略图）+ C API 版本、单位、全局包围盒（mm）、实体统计、活动相机与 `ShadowInfo` 太阳角 |
-| `skp_headless_scenes` | `scenes <file.skp> [--filter R]` | 列出场景、激活标记、保存标志位、隐藏标签及完整相机参数（自动换算垂直 FOV） |
-| `skp_headless_tags_materials` | `tags <file.skp> [--include-definitions]` | 列出全部标签（含标签文件夹路径、有效可见性与递归实体计数）、材质（RGB、透明度、贴图物理毫米尺寸）及可选组件定义统计 |
+| `skp_headless_info` | `info <file.skp>` / `audit <file.skp>` | **严格只读**：一次返回 `.skp` 文件头/ZIP 容器 CRC 与 SHA-256 双校验审计 + C API 版本、单位、全局包围盒（mm）、实体统计、活动相机与 `ShadowInfo` 太阳角；版本或容器不符时统一返回失败 |
+| `skp_headless_extract_thumbnail` | `extract-thumbnail <file.skp> <out.png>` | 安全提取 2021+ `.skp` 内嵌 PNG 缩略图；默认 `overwrite=false` 仅新建文件，严禁覆盖源文件（含软硬链接检测） |
+| `skp_headless_scenes` | `scenes <file.skp> [--filter R]` | 列出场景、激活标记、保存标志位、对齐原生 `SUSceneActivate` 的真实隐藏标签（支持默认隐藏图层反转、父文件夹与仅存相机场景）及完整相机参数 |
+| `skp_headless_tags_materials` | `tags <file.skp> [--include-definitions]` | 列出全部标签（含标签文件夹路径、有效可见性、场景默认显隐与含边/面/组/组件/剖切面的实体计数）、材质（RGB、透明度、贴图物理毫米尺寸）及可选组件定义统计 |
 | `skp_headless_hierarchy` | `hierarchy <file.skp> [--max-depth N]` | 毫秒级群组与组件实例层级树，含 `entity_id`、`persistent_id`、标签、锁定状态与世界包围盒（mm） |
-| `skp_headless_find` | `find <file.skp> [--name R] [--tag R]` | NFC 规范化递归正则检索（名称/标签/组件定义/实体类型/3D 包围盒），20 万节点级检索数百毫秒完成 |
-| `skp_headless_export_obj` | `export-obj <file.skp> --folder <DIR>` | 原生三角化导出 Blender 就绪 `<name>.obj`（米、Y-up、正确处理镜像变换与继承材质/UV）、`<name>.mtl` + 内嵌贴图、`<name>_cameras.json`、`<name>_lights.json` 与 `<name>_sun.json`；支持按指定 `scene` 过滤可见性及 `doublesided_faces` |
-| `skp_headless_save_version` | `save-version <in.skp> <out.skp> --version V` | 无需开桌面软件即可转存旧版 SKP（`2020`/`2018`/`2017`/`8`/`2021`/`current`），可选串联 `fix_errors`、`orient_faces`、`purge_unused` 并回读文件头核验 |
+| `skp_headless_find` | `find <file.skp> [--name R] [--tag R]` | NFC 规范化递归正则检索（名称/标签/组件定义/实体类型/3D 包围盒，含剖切面 3D 平面相交过滤） |
+| `skp_headless_export_obj` | `export-obj <file.skp> --folder <DIR>` | 临时目录完整暂存、全目标冲突校验后再发布的无头三角化导出：Blender 就绪 `<name>.obj`（米、Y-up、处理镜像变换与继承材质/UV）、`<name>.mtl` + 内嵌贴图、`<name>_cameras.json`、`<name>_lights.json` 与 `<name>_sun.json` |
+| `skp_headless_save_version` | `save-version <in.skp> <out.skp> --version V` | 无需开桌面软件即可转存旧版 SKP（`2020`/`2018`/`2017`/`8`/`2021`/`current`），写后回读校验目标版本、禁止原位覆盖输入文件，并逐项汇报已执行与跳过项（如 API 14.0 跳过未使用材质清理） |
 
 ---
 

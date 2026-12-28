@@ -49,6 +49,16 @@ pub struct SUBoundingBox3D {
     pub max_point: SUPoint3D,
 }
 
+/// Plane equation `a*x + b*y + c*z + d = 0` in inches.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct SUPlane3D {
+    pub a: c_double,
+    pub b: c_double,
+    pub c: c_double,
+    pub d: c_double,
+}
+
 /// Column-major 4x4 transformation matrix (OpenGL / SketchUp convention).
 /// Translation lives in values[12..15], homogeneous divisor in values[15].
 #[repr(C)]
@@ -112,8 +122,7 @@ impl SUTransformation {
     /// Determinant of the upper-left 3x3 linear block divided by w^3 (sign indicates mirroring).
     pub fn det3(&self) -> f64 {
         let m = &self.values;
-        let d = m[0] * (m[5] * m[10] - m[9] * m[6])
-            - m[4] * (m[1] * m[10] - m[9] * m[2])
+        let d = m[0] * (m[5] * m[10] - m[9] * m[6]) - m[4] * (m[1] * m[10] - m[9] * m[2])
             + m[8] * (m[1] * m[6] - m[5] * m[2]);
         let w = if m[15].abs() > 1e-12 { m[15] } else { 1.0 };
         d / (w * w * w)
@@ -328,7 +337,8 @@ pub struct SketchUpApi {
     pub SUModelRelease: unsafe extern "C" fn(*mut SUModelRef) -> c_int,
     pub SUModelSaveToFileWithVersion:
         unsafe extern "C" fn(SUModelRef, *const c_char, c_int) -> c_int,
-    pub SUModelGetVersion: unsafe extern "C" fn(SUModelRef, *mut c_int, *mut c_int, *mut c_int) -> c_int,
+    pub SUModelGetVersion:
+        unsafe extern "C" fn(SUModelRef, *mut c_int, *mut c_int, *mut c_int) -> c_int,
     pub SUModelGetName: unsafe extern "C" fn(SUModelRef, *mut SUStringRef) -> c_int,
     pub SUModelGetTitle: unsafe extern "C" fn(SUModelRef, *mut SUStringRef) -> c_int,
     pub SUModelGetDescription: unsafe extern "C" fn(SUModelRef, *mut SUStringRef) -> c_int,
@@ -340,10 +350,12 @@ pub struct SketchUpApi {
     pub SUModelGetCamera: unsafe extern "C" fn(SUModelRef, *mut SUCameraRef) -> c_int,
     pub SUModelGetShadowInfo: unsafe extern "C" fn(SUModelRef, *mut SUShadowInfoRef) -> c_int,
     pub SUModelGetNumScenes: unsafe extern "C" fn(SUModelRef, *mut usize) -> c_int,
-    pub SUModelGetScenes: unsafe extern "C" fn(SUModelRef, usize, *mut SUSceneRef, *mut usize) -> c_int,
+    pub SUModelGetScenes:
+        unsafe extern "C" fn(SUModelRef, usize, *mut SUSceneRef, *mut usize) -> c_int,
     pub SUModelGetActiveScene: unsafe extern "C" fn(SUModelRef, *mut SUSceneRef) -> c_int,
     pub SUModelGetNumLayers: unsafe extern "C" fn(SUModelRef, *mut usize) -> c_int,
-    pub SUModelGetLayers: unsafe extern "C" fn(SUModelRef, usize, *mut SULayerRef, *mut usize) -> c_int,
+    pub SUModelGetLayers:
+        unsafe extern "C" fn(SUModelRef, usize, *mut SULayerRef, *mut usize) -> c_int,
     pub SUModelGetDefaultLayer: unsafe extern "C" fn(SUModelRef, *mut SULayerRef) -> c_int,
     pub SUModelGetNumLayerFolders: unsafe extern "C" fn(SUModelRef, *mut usize) -> c_int,
     pub SUModelGetNumMaterials: unsafe extern "C" fn(SUModelRef, *mut usize) -> c_int,
@@ -357,17 +369,23 @@ pub struct SketchUpApi {
     pub SUModelFixErrors: unsafe extern "C" fn(SUModelRef) -> c_int,
     pub SUModelOrientFacesConsistently: Option<unsafe extern "C" fn(SUModelRef, bool) -> c_int>,
     pub SUModelPurgeUnusedLayers: Option<unsafe extern "C" fn(SUModelRef, *mut usize) -> c_int>,
-    pub SUModelPurgeEmptyLayerFolders: Option<unsafe extern "C" fn(SUModelRef, *mut usize) -> c_int>,
+    pub SUModelPurgeEmptyLayerFolders:
+        Option<unsafe extern "C" fn(SUModelRef, *mut usize) -> c_int>,
     pub SUModelPurgeUnusedMaterials: Option<unsafe extern "C" fn(SUModelRef) -> c_int>,
 
     // Entities
-    pub SUEntitiesGetBoundingBox: unsafe extern "C" fn(SUEntitiesRef, *mut SUBoundingBox3D) -> c_int,
+    pub SUEntitiesGetBoundingBox:
+        unsafe extern "C" fn(SUEntitiesRef, *mut SUBoundingBox3D) -> c_int,
     pub SUEntitiesGetNumGroups: unsafe extern "C" fn(SUEntitiesRef, *mut usize) -> c_int,
     pub SUEntitiesGetGroups:
         unsafe extern "C" fn(SUEntitiesRef, usize, *mut SUGroupRef, *mut usize) -> c_int,
     pub SUEntitiesGetNumInstances: unsafe extern "C" fn(SUEntitiesRef, *mut usize) -> c_int,
-    pub SUEntitiesGetInstances:
-        unsafe extern "C" fn(SUEntitiesRef, usize, *mut SUComponentInstanceRef, *mut usize) -> c_int,
+    pub SUEntitiesGetInstances: unsafe extern "C" fn(
+        SUEntitiesRef,
+        usize,
+        *mut SUComponentInstanceRef,
+        *mut usize,
+    ) -> c_int,
     pub SUEntitiesGetNumFaces: unsafe extern "C" fn(SUEntitiesRef, *mut usize) -> c_int,
     pub SUEntitiesGetFaces:
         unsafe extern "C" fn(SUEntitiesRef, usize, *mut SUFaceRef, *mut usize) -> c_int,
@@ -432,11 +450,14 @@ pub struct SketchUpApi {
         unsafe extern "C" fn(SUSectionPlaneRef) -> SUDrawingElementRef,
     pub SUSectionPlaneGetName: unsafe extern "C" fn(SUSectionPlaneRef, *mut SUStringRef) -> c_int,
     pub SUSectionPlaneIsActive: unsafe extern "C" fn(SUSectionPlaneRef, *mut bool) -> c_int,
+    pub SUSectionPlaneGetPlane: unsafe extern "C" fn(SUSectionPlaneRef, *mut SUPlane3D) -> c_int,
 
     // Layer & LayerFolder
     pub SULayerGetName: unsafe extern "C" fn(SULayerRef, *mut SUStringRef) -> c_int,
     pub SULayerGetDisplayName: unsafe extern "C" fn(SULayerRef, *mut SUStringRef) -> c_int,
     pub SULayerGetVisibility: unsafe extern "C" fn(SULayerRef, *mut bool) -> c_int,
+    pub SULayerGetSceneBehavior:
+        Option<unsafe extern "C" fn(SULayerRef, *mut c_int, *mut c_int) -> c_int>,
     pub SULayerGetParentLayerFolder:
         unsafe extern "C" fn(SULayerRef, *mut SULayerFolderRef) -> c_int,
     pub SULayerFolderGetName: unsafe extern "C" fn(SULayerFolderRef, *mut SUStringRef) -> c_int,
@@ -459,8 +480,7 @@ pub struct SketchUpApi {
         *mut c_double,
         *mut c_double,
     ) -> c_int,
-    pub SUTextureWriteOriginalToFile:
-        unsafe extern "C" fn(SUTextureRef, *const c_char) -> c_int,
+    pub SUTextureWriteOriginalToFile: unsafe extern "C" fn(SUTextureRef, *const c_char) -> c_int,
     pub SUTextureWriteToFile: unsafe extern "C" fn(SUTextureRef, *const c_char) -> c_int,
 
     // TextureWriter
@@ -476,6 +496,7 @@ pub struct SketchUpApi {
     pub SUSceneGetUseCamera: unsafe extern "C" fn(SUSceneRef, *mut bool) -> c_int,
     pub SUSceneGetUseHiddenLayers: unsafe extern "C" fn(SUSceneRef, *mut bool) -> c_int,
     pub SUSceneGetUseHiddenObjects: unsafe extern "C" fn(SUSceneRef, *mut bool) -> c_int,
+    pub SUSceneGetUseHiddenGeometry: Option<unsafe extern "C" fn(SUSceneRef, *mut bool) -> c_int>,
     pub SUSceneGetUseShadowInfo: unsafe extern "C" fn(SUSceneRef, *mut bool) -> c_int,
     pub SUSceneGetUseSectionPlanes: unsafe extern "C" fn(SUSceneRef, *mut bool) -> c_int,
     pub SUSceneGetUseRenderingOptions: unsafe extern "C" fn(SUSceneRef, *mut bool) -> c_int,
@@ -483,16 +504,15 @@ pub struct SketchUpApi {
     pub SUSceneGetNumLayers: unsafe extern "C" fn(SUSceneRef, *mut usize) -> c_int,
     pub SUSceneGetLayers:
         unsafe extern "C" fn(SUSceneRef, usize, *mut SULayerRef, *mut usize) -> c_int,
+    pub SUSceneGetNumLayerFolders: Option<unsafe extern "C" fn(SUSceneRef, *mut usize) -> c_int>,
+    pub SUSceneGetLayerFolders:
+        Option<unsafe extern "C" fn(SUSceneRef, usize, *mut SULayerFolderRef, *mut usize) -> c_int>,
     pub SUSceneGetNumHiddenEntities: unsafe extern "C" fn(SUSceneRef, *mut usize) -> c_int,
     pub SUSceneGetHiddenEntities:
         unsafe extern "C" fn(SUSceneRef, usize, *mut SUEntityRef, *mut usize) -> c_int,
 
-    pub SUCameraGetOrientation: unsafe extern "C" fn(
-        SUCameraRef,
-        *mut SUPoint3D,
-        *mut SUPoint3D,
-        *mut SUVector3D,
-    ) -> c_int,
+    pub SUCameraGetOrientation:
+        unsafe extern "C" fn(SUCameraRef, *mut SUPoint3D, *mut SUPoint3D, *mut SUVector3D) -> c_int,
     pub SUCameraGetPerspective: unsafe extern "C" fn(SUCameraRef, *mut bool) -> c_int,
     pub SUCameraGetPerspectiveFrustumFOV: unsafe extern "C" fn(SUCameraRef, *mut c_double) -> c_int,
     pub SUCameraGetFOVIsHeight: unsafe extern "C" fn(SUCameraRef, *mut bool) -> c_int,
@@ -634,12 +654,8 @@ impl SketchUpApi {
     fn load() -> Result<Self, String> {
         let framework_path = discover_framework_path()?;
         unsafe {
-            let lib = Library::new(&framework_path).map_err(|e| {
-                format!(
-                    "Failed to dlopen {}: {e}",
-                    framework_path.display()
-                )
-            })?;
+            let lib = Library::new(&framework_path)
+                .map_err(|e| format!("Failed to dlopen {}: {e}", framework_path.display()))?;
 
             let api = Self {
                 SUInitialize: load_sym!(lib, SUInitialize),
@@ -674,7 +690,10 @@ impl SketchUpApi {
                 SUModelGetNumLayerFolders: load_sym!(lib, SUModelGetNumLayerFolders),
                 SUModelGetNumMaterials: load_sym!(lib, SUModelGetNumMaterials),
                 SUModelGetMaterials: load_sym!(lib, SUModelGetMaterials),
-                SUModelGetNumComponentDefinitions: load_sym!(lib, SUModelGetNumComponentDefinitions),
+                SUModelGetNumComponentDefinitions: load_sym!(
+                    lib,
+                    SUModelGetNumComponentDefinitions
+                ),
                 SUModelGetComponentDefinitions: load_sym!(lib, SUModelGetComponentDefinitions),
                 SUModelGetNumGroupDefinitions: load_sym!(lib, SUModelGetNumGroupDefinitions),
                 SUModelGetNumActiveSectionPlanes: load_sym!(lib, SUModelGetNumActiveSectionPlanes),
@@ -712,7 +731,10 @@ impl SketchUpApi {
                 SUGroupGetDefinition: load_sym!(lib, SUGroupGetDefinition),
 
                 SUComponentInstanceToEntity: load_sym!(lib, SUComponentInstanceToEntity),
-                SUComponentInstanceToDrawingElement: load_sym!(lib, SUComponentInstanceToDrawingElement),
+                SUComponentInstanceToDrawingElement: load_sym!(
+                    lib,
+                    SUComponentInstanceToDrawingElement
+                ),
                 SUComponentInstanceGetName: load_sym!(lib, SUComponentInstanceGetName),
                 SUComponentInstanceGetTransform: load_sym!(lib, SUComponentInstanceGetTransform),
                 SUComponentInstanceGetDefinition: load_sym!(lib, SUComponentInstanceGetDefinition),
@@ -720,8 +742,14 @@ impl SketchUpApi {
 
                 SUComponentDefinitionGetName: load_sym!(lib, SUComponentDefinitionGetName),
                 SUComponentDefinitionGetEntities: load_sym!(lib, SUComponentDefinitionGetEntities),
-                SUComponentDefinitionGetNumUsedInstances: load_sym!(lib, SUComponentDefinitionGetNumUsedInstances),
-                SUComponentDefinitionGetNumInstances: load_sym!(lib, SUComponentDefinitionGetNumInstances),
+                SUComponentDefinitionGetNumUsedInstances: load_sym!(
+                    lib,
+                    SUComponentDefinitionGetNumUsedInstances
+                ),
+                SUComponentDefinitionGetNumInstances: load_sym!(
+                    lib,
+                    SUComponentDefinitionGetNumInstances
+                ),
                 SUComponentDefinitionIsInternal: load_sym!(lib, SUComponentDefinitionIsInternal),
                 SUComponentDefinitionIsManifold: load_sym!(lib, SUComponentDefinitionIsManifold),
 
@@ -729,14 +757,19 @@ impl SketchUpApi {
                 SUSectionPlaneToDrawingElement: load_sym!(lib, SUSectionPlaneToDrawingElement),
                 SUSectionPlaneGetName: load_sym!(lib, SUSectionPlaneGetName),
                 SUSectionPlaneIsActive: load_sym!(lib, SUSectionPlaneIsActive),
+                SUSectionPlaneGetPlane: load_sym!(lib, SUSectionPlaneGetPlane),
 
                 SULayerGetName: load_sym!(lib, SULayerGetName),
                 SULayerGetDisplayName: load_sym!(lib, SULayerGetDisplayName),
                 SULayerGetVisibility: load_sym!(lib, SULayerGetVisibility),
+                SULayerGetSceneBehavior: load_opt_sym!(lib, SULayerGetSceneBehavior),
                 SULayerGetParentLayerFolder: load_sym!(lib, SULayerGetParentLayerFolder),
                 SULayerFolderGetName: load_sym!(lib, SULayerFolderGetName),
                 SULayerFolderGetVisibility: load_sym!(lib, SULayerFolderGetVisibility),
-                SULayerFolderGetParentLayerFolder: load_sym!(lib, SULayerFolderGetParentLayerFolder),
+                SULayerFolderGetParentLayerFolder: load_sym!(
+                    lib,
+                    SULayerFolderGetParentLayerFolder
+                ),
 
                 SUMaterialGetName: load_sym!(lib, SUMaterialGetName),
                 SUMaterialGetColor: load_sym!(lib, SUMaterialGetColor),
@@ -759,12 +792,15 @@ impl SketchUpApi {
                 SUSceneGetUseCamera: load_sym!(lib, SUSceneGetUseCamera),
                 SUSceneGetUseHiddenLayers: load_sym!(lib, SUSceneGetUseHiddenLayers),
                 SUSceneGetUseHiddenObjects: load_sym!(lib, SUSceneGetUseHiddenObjects),
+                SUSceneGetUseHiddenGeometry: load_opt_sym!(lib, SUSceneGetUseHiddenGeometry),
                 SUSceneGetUseShadowInfo: load_sym!(lib, SUSceneGetUseShadowInfo),
                 SUSceneGetUseSectionPlanes: load_sym!(lib, SUSceneGetUseSectionPlanes),
                 SUSceneGetUseRenderingOptions: load_sym!(lib, SUSceneGetUseRenderingOptions),
                 SUSceneGetUseAxes: load_sym!(lib, SUSceneGetUseAxes),
                 SUSceneGetNumLayers: load_sym!(lib, SUSceneGetNumLayers),
                 SUSceneGetLayers: load_sym!(lib, SUSceneGetLayers),
+                SUSceneGetNumLayerFolders: load_opt_sym!(lib, SUSceneGetNumLayerFolders),
+                SUSceneGetLayerFolders: load_opt_sym!(lib, SUSceneGetLayerFolders),
                 SUSceneGetNumHiddenEntities: load_sym!(lib, SUSceneGetNumHiddenEntities),
                 SUSceneGetHiddenEntities: load_sym!(lib, SUSceneGetHiddenEntities),
 
@@ -772,7 +808,10 @@ impl SketchUpApi {
                 SUCameraGetPerspective: load_sym!(lib, SUCameraGetPerspective),
                 SUCameraGetPerspectiveFrustumFOV: load_sym!(lib, SUCameraGetPerspectiveFrustumFOV),
                 SUCameraGetFOVIsHeight: load_sym!(lib, SUCameraGetFOVIsHeight),
-                SUCameraGetOrthographicFrustumHeight: load_sym!(lib, SUCameraGetOrthographicFrustumHeight),
+                SUCameraGetOrthographicFrustumHeight: load_sym!(
+                    lib,
+                    SUCameraGetOrthographicFrustumHeight
+                ),
                 SUCameraGetAspectRatio: load_sym!(lib, SUCameraGetAspectRatio),
                 SUCameraGet2D: load_sym!(lib, SUCameraGet2D),
 
@@ -801,7 +840,10 @@ impl SketchUpApi {
                 SUEdgeToDrawingElement: load_sym!(lib, SUEdgeToDrawingElement),
 
                 SUMeshHelperCreate: load_sym!(lib, SUMeshHelperCreate),
-                SUMeshHelperCreateWithTextureWriter: load_sym!(lib, SUMeshHelperCreateWithTextureWriter),
+                SUMeshHelperCreateWithTextureWriter: load_sym!(
+                    lib,
+                    SUMeshHelperCreateWithTextureWriter
+                ),
                 SUMeshHelperRelease: load_sym!(lib, SUMeshHelperRelease),
                 SUMeshHelperGetNumTriangles: load_sym!(lib, SUMeshHelperGetNumTriangles),
                 SUMeshHelperGetNumVertices: load_sym!(lib, SUMeshHelperGetNumVertices),
