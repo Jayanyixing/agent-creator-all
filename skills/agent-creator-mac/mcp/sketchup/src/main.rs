@@ -710,6 +710,30 @@ mod tests {
     }
 
     #[test]
+    fn rollback_removes_new_destination_tree() {
+        let td = TempDir::new().unwrap();
+        let source = td.path().join("source");
+        fs::write(&source, b"file").unwrap();
+        for overwrite in [false, true] {
+            let dest = td.path().join("new/output");
+            let pairs = vec![
+                (source.clone(), dest.join("images/first")),
+                (source.clone(), dest.join("second")),
+            ];
+            let err = publish_staged_files_with_hook(&pairs, &dest, None, overwrite, |idx| {
+                if idx == 1 {
+                    Err("stop".into())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+            assert!(err.contains("rolled back"), "{err}");
+            assert!(!td.path().join("new").exists());
+        }
+    }
+
+    #[test]
     fn test_capture_views_tool_not_read_only() {
         let stock = vec![
             json!({ "name": "run_ruby", "description": "ruby", "inputSchema": { "type": "object", "properties": {} } }),

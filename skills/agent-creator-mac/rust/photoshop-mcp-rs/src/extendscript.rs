@@ -309,6 +309,9 @@ impl<'a> LiteralReader<'a> {
                     b't' => out.push('\t'),
                     b'x' => {
                         let hex = self.src.get(self.pos..self.pos + 2)?;
+                        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return None;
+                        }
                         let code = u8::from_str_radix(hex, 16).ok()?;
                         out.push(code as char);
                         self.pos += 2;
@@ -487,6 +490,15 @@ mod tests {
         });
         let v2 = extract_script_result(&res_num).unwrap();
         assert_eq!(parse_active_id(&v2), Some(0));
+    }
+
+    #[test]
+    fn hex_escape_requires_two_hex_digits() {
+        assert_eq!(
+            parse_to_source_literal(r#"({x:"\x41"})"#).unwrap()["x"],
+            "A"
+        );
+        assert!(parse_to_source_literal(r#"({x:"\x+1"})"#).is_none());
     }
 
     #[test]

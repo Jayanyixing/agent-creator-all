@@ -45,7 +45,7 @@ def default_encoding() -> str:
 
 def lisp_escape(text: str) -> str:
     """Escape a string for embedding inside an AutoLISP double-quoted literal."""
-    return text.replace("\\", "\\\\").replace('"', '\\"')
+    return text.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "\\r").replace("\n", "\\n")
 
 
 def run(argv, timeout=180, encoding=None, cwd=None, merge_stderr=False, stdin_bytes=None):
@@ -58,6 +58,8 @@ def run(argv, timeout=180, encoding=None, cwd=None, merge_stderr=False, stdin_by
     """
     enc = encoding or default_encoding()
     cmd = [str(a) for a in argv]
+    if not 0 < timeout <= 3600:
+        raise ToolError("Timeout must be positive and at most 3600 seconds")
     popen_kwargs = {
         "cwd": str(cwd) if cwd else None,
         "stdin": subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
@@ -131,7 +133,10 @@ def read_file(path) -> bytes:
 
 def atomic_write_bytes(dest_path, data: bytes) -> dict:
     """Write bytes atomically via a temp file on the destination volume."""
-    dst = Path(dest_path).resolve()
+    dst = Path(dest_path).expanduser()
+    dst = dst.parent.resolve() / dst.name
+    if dst.is_dir():
+        raise ToolError(f"Destination is a directory: {dst}")
     dst.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dst.parent, prefix=".cadmcp-") as staging:
         tmp = Path(staging) / dst.name
@@ -276,7 +281,7 @@ def cleanup(wdir) -> None:
     """Delete a job directory. Refuses to touch anything outside our root."""
     p = Path(wdir).resolve()
     root = _workroot().resolve()
-    if p != root and root not in p.parents:
+    if p == root or root not in p.parents:
         return
     shutil.rmtree(p, ignore_errors=True)
 

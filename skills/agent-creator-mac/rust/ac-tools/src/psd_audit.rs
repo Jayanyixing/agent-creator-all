@@ -1,3 +1,4 @@
+use flate2::{Decompress, FlushDecompress, Status};
 use indexmap::IndexMap;
 use regex::Regex;
 use serde::Serialize;
@@ -105,6 +106,8 @@ struct RawLayerRecord {
     bottom: i32,
     right: i32,
     opacity: u8,
+    zero_fill: bool,
+    has_effects: bool,
     visible: bool,
     pixel_data_irrelevant: bool,
     has_mask: bool,
@@ -129,6 +132,8 @@ struct LayerNode {
     width: i64,
     height: i64,
     opacity: u8,
+    zero_fill: bool,
+    has_effects: bool,
     visible: bool,
     has_mask: bool,
     type_text: Option<String>,
@@ -562,6 +567,9 @@ fn parse_layer_record<R: Read + Seek>(
     // 4. Additional Layer Information tagged blocks
     let mut lsct_divider: Option<u32> = None;
     let mut lsdk_divider: Option<u32> = None;
+    let mut zero_fill = false;
+    let mut modern_effects = None;
+    let mut legacy_effects = false;
     let mut is_type = false;
     let mut type_text: Option<String> = None;
     let mut is_smart_object = false;
@@ -621,6 +629,15 @@ fn parse_layer_record<R: Read + Seek>(
                     ]));
                 }
             }
+            b"iOpa" => zero_fill = payload.first() == Some(&0),
+            // Photoshop can leave an empty effects block after the last style is removed.
+            // Check both serialized boolean flags. A style still needs a visual recheck.
+            b"lfx2" | b"lmfx" | b"lfxs" => {
+                let enabled = |marker: &[u8]| payload.windows(marker.len()).any(|w| w == marker);
+                modern_effects =
+                    Some(enabled(b"masterFXSwitchbool\x01") && enabled(b"enabbool\x01"));
+            }
+            b"lrFX" => legacy_effects = payload.len() > 4,
             b"TySh" => {
                 is_type = true;
                 if let Some(txt) = parse_tysh_text(payload) {
@@ -677,6 +694,8 @@ fn parse_layer_record<R: Read + Seek>(
             bottom,
             right,
             opacity,
+            zero_fill,
+            has_effects: modern_effects.unwrap_or(legacy_effects),
             visible,
             pixel_data_irrelevant,
             has_mask,
@@ -751,6 +770,40 @@ struct PsdHeaderMeta {
     depth: u16,
 }
 
+// Stream into a fixed buffer. A short read alone cannot prove that zlib consumed
+// the end marker and checksum, even when the expected pixel count was reached.
+fn validate_zip<R: Read>(r: &mut R, expected: u64) -> Result<(), String> {
+    let mut decoder = Decompress::new(true);
+    let mut input = [0u8; 32 * 1024];
+    let mut output = [0u8; 32 * 1024];
+    let (mut start, mut end) = (0, 0);
+    loop {
+        if start == end {
+            end = r.read(&mut input).map_err(|e| e.to_string())?;
+            start = 0;
+        }
+        let (before_in, before_out) = (decoder.total_in(), decoder.total_out());
+        let status = decoder
+            .decompress(&input[start..end], &mut output, FlushDecompress::None)
+            .map_err(|e| format!("Invalid zlib header or ZIP Image Data stream: {e}"))?;
+        let used = (decoder.total_in() - before_in) as usize;
+        start += used;
+        let size = decoder.total_out();
+        if size > expected || status == Status::StreamEnd {
+            return if size == expected {
+                Ok(())
+            } else {
+                Err(format!(
+                    "Invalid ZIP Image Data size: {size} bytes, expected {expected}"
+                ))
+            };
+        }
+        if used == 0 && size == before_out {
+            return Err("Truncated ZIP Image Data stream".into());
+        }
+    }
+}
+
 fn validate_image_data_section<R: Read + Seek>(
     r: &mut R,
     meta: &PsdHeaderMeta,
@@ -779,20 +832,20 @@ fn validate_image_data_section<R: Read + Seek>(
     let compression = read_u16_be(r)?;
     let payload_len = remaining - 2;
 
+    let row_bits = u64::from(width)
+        .checked_mul(u64::from(depth))
+        .ok_or_else(|| "Composite row bit-width overflow".to_string())?;
+    let row_bytes = row_bits
+        .checked_add(7)
+        .ok_or_else(|| "Composite row byte-width overflow".to_string())?
+        / 8;
+    let expected_bytes = u64::from(channels)
+        .checked_mul(u64::from(height))
+        .and_then(|v| v.checked_mul(row_bytes))
+        .ok_or_else(|| "Composite image size overflow".to_string())?;
     match compression {
         // 0 = Raw uncompressed composite image data
         0 => {
-            let row_bits = u64::from(width)
-                .checked_mul(u64::from(depth))
-                .ok_or_else(|| "Composite row bit-width overflow".to_string())?;
-            let row_bytes = row_bits
-                .checked_add(7)
-                .ok_or_else(|| "Composite row byte-width overflow".to_string())?
-                / 8;
-            let expected_bytes = u64::from(channels)
-                .checked_mul(u64::from(height))
-                .and_then(|v| v.checked_mul(row_bytes))
-                .ok_or_else(|| "Composite Raw image size overflow".to_string())?;
             if payload_len < expected_bytes {
                 return Err(format!(
                     "Truncated Raw Image Data section: found {payload_len} bytes, expected at least {expected_bytes} bytes ({channels}ch x {width}x{height} @ {depth}-bit)"
@@ -855,27 +908,7 @@ fn validate_image_data_section<R: Read + Seek>(
             }
         }
         // 2 = ZIP without prediction, 3 = ZIP with prediction
-        2 | 3 => {
-            if payload_len == 0 {
-                return Err("Truncated ZIP Image Data section: empty payload".to_string());
-            }
-            if payload_len < 6 {
-                return Err(format!(
-                    "Truncated ZIP Image Data section: payload too short for zlib stream ({payload_len} bytes)"
-                ));
-            }
-            let hdr = read_exact_arr::<_, 2>(r)?;
-            let cmf = hdr[0];
-            let flg = hdr[1];
-            let cm = cmf & 0x0F;
-            let cinfo = (cmf >> 4) & 0x0F;
-            let check = (u16::from(cmf) << 8) | u16::from(flg);
-            if cm != 8 || cinfo > 7 || !check.is_multiple_of(31) {
-                return Err(format!(
-                    "Invalid zlib header in ZIP Image Data section: 0x{cmf:02x}{flg:02x}"
-                ));
-            }
-        }
+        2 | 3 => validate_zip(r, expected_bytes)?,
         other => {
             return Err(format!(
                 "Invalid PSD Image Data compression method: {other} (expected 0..=3)"
@@ -931,6 +964,8 @@ fn build_layer_tree(records: Vec<RawLayerRecord>) -> Vec<LayerNode> {
                         width: i64::from(rec.right) - i64::from(rec.left),
                         height: i64::from(rec.bottom) - i64::from(rec.top),
                         opacity: rec.opacity,
+                        zero_fill: rec.zero_fill,
+                        has_effects: rec.has_effects,
                         visible: rec.visible,
                         has_mask: rec.has_mask,
                         type_text: None,
@@ -968,6 +1003,8 @@ fn build_layer_tree(records: Vec<RawLayerRecord>) -> Vec<LayerNode> {
                     width: i64::from(rec.right) - i64::from(rec.left),
                     height: i64::from(rec.bottom) - i64::from(rec.top),
                     opacity: rec.opacity,
+                    zero_fill: rec.zero_fill,
+                    has_effects: rec.has_effects,
                     visible: rec.visible,
                     has_mask: rec.has_mask,
                     type_text: rec.type_text,
@@ -985,8 +1022,26 @@ fn build_layer_tree(records: Vec<RawLayerRecord>) -> Vec<LayerNode> {
     root_layers
 }
 
+fn open_regular(path: &Path) -> Result<File, String> {
+    if !path.is_file() {
+        return Err(format!("Not a regular file: {}", path.display()));
+    }
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|e| e.to_string())?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err(format!("Not a regular file: {}", path.display()));
+    }
+    Ok(file)
+}
+
 fn parse_psd(path: &Path) -> Result<ParsedPsd, String> {
-    let file = File::open(path).map_err(|e| e.to_string())?;
+    let file = open_regular(path)?;
     let file_len = file.metadata().map_err(|e| e.to_string())?.len();
     if file_len < 26 {
         return Err("File too small to be a valid PSD/PSB header".to_string());
@@ -1221,6 +1276,8 @@ struct WalkState {
     empty: Vec<String>,
     placeholders: Vec<String>,
     hidden_text: Vec<String>,
+    zero_fill_text: Vec<String>,
+    styled_text: Vec<String>,
     zero_bounds_text: Vec<String>,
     off_canvas_text: Vec<String>,
     empty_text: Vec<String>,
@@ -1268,6 +1325,8 @@ fn walk_layers(
                             st.empty_text.push(p.clone());
                         } else if !eff_visible || eff_zero_opacity {
                             st.hidden_text.push(p.clone());
+                        } else if node.zero_fill && !node.has_effects {
+                            st.zero_fill_text.push(p.clone());
                         } else if node.right <= node.left || node.bottom <= node.top {
                             st.zero_bounds_text.push(p.clone());
                         } else if i64::from(node.right) <= 0
@@ -1277,6 +1336,9 @@ fn walk_layers(
                         {
                             st.off_canvas_text.push(p.clone());
                         } else {
+                            if node.zero_fill {
+                                st.styled_text.push(p.clone());
+                            }
                             for line in lines {
                                 *st.available_text.entry(line).or_insert(0) += 1;
                             }
@@ -1357,6 +1419,8 @@ pub fn audit_psd(
         empty: Vec::new(),
         placeholders: Vec::new(),
         hidden_text: Vec::new(),
+        zero_fill_text: Vec::new(),
+        styled_text: Vec::new(),
         zero_bounds_text: Vec::new(),
         off_canvas_text: Vec::new(),
         empty_text: Vec::new(),
@@ -1446,6 +1510,20 @@ pub fn audit_psd(
             "文字图层或上级组已隐藏或透明度为零 {} 处：{}",
             st.hidden_text.len(),
             py_list_repr(slice)
+        ));
+    }
+    if !st.zero_fill_text.is_empty() {
+        warn.push(format!(
+            "文字填充为零且无效果 {} 处，未计入覆盖核对：{}",
+            st.zero_fill_text.len(),
+            py_list_repr(&st.zero_fill_text[..st.zero_fill_text.len().min(10)])
+        ));
+    }
+    if !st.styled_text.is_empty() {
+        warn.push(format!(
+            "文字填充为零但含图层效果，请在 Photoshop 核实可见性 {} 处：{}",
+            st.styled_text.len(),
+            py_list_repr(&st.styled_text[..st.styled_text.len().min(10)])
         ));
     }
     if !st.zero_bounds_text.is_empty() {
@@ -1546,7 +1624,10 @@ pub fn audit_psd(
 }
 
 fn read_expected_text_file(path: &Path) -> Result<IndexMap<String, usize>, String> {
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    open_regular(path)?
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
     let text = String::from_utf8(bytes).map_err(|e| format!("invalid UTF-8: {e}"))?;
     let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
     let mut counter: IndexMap<String, usize> = IndexMap::new();
@@ -2430,20 +2511,31 @@ mod tests {
             .unwrap_err()
             .contains("Truncated RLE scanline"));
 
-        // 6. ZIP (2/3): valid zlib header passes, empty/bad header fails
-        let mut zip_ok = trunc_after_lm.clone();
-        zip_ok.extend_from_slice(&2u16.to_be_bytes());
-        zip_ok.extend_from_slice(&[0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]);
-        let p_zip_ok = write_tmp(&dir, "zip_ok.psd", &zip_ok);
-        assert!(audit_psd(&p_zip_ok, None, false).unwrap().fail.is_empty());
-
-        let mut zip_bad = trunc_after_lm.clone();
-        zip_bad.extend_from_slice(&3u16.to_be_bytes());
-        zip_bad.extend_from_slice(&[0xFF, 0xFF, 0, 0, 0, 0]);
-        let p_zip_bad = write_tmp(&dir, "zip_bad.psd", &zip_bad);
-        assert!(audit_psd(&p_zip_bad, None, false)
-            .unwrap_err()
-            .contains("Invalid zlib header"));
+        // 6. ZIP needs a complete zlib stream, checksum and expected sample count.
+        for compression in [2u16, 3] {
+            let mut zip = trunc_after_lm.clone();
+            zip.extend_from_slice(&compression.to_be_bytes());
+            let prefix_len = zip.len();
+            let mut encoder = flate2::read::ZlibEncoder::new(
+                std::io::repeat(0).take(raw_len as u64),
+                flate2::Compression::fast(),
+            );
+            encoder.read_to_end(&mut zip).unwrap();
+            let check =
+                |bytes: &[u8]| audit_psd(&write_tmp(&dir, "zipped.psd", bytes), None, false);
+            assert!(check(&zip).unwrap().fail.is_empty());
+            assert!(check(&zip[..zip.len() - 1]).is_err());
+            *zip.last_mut().unwrap() ^= 1;
+            assert!(check(&zip).is_err());
+            for bad in [
+                &[0x78, 0x9c, 0xde, 0xad, 0xbe, 0xef][..],
+                &[0x78, 0x9c, 3, 0, 0, 0, 0, 1],
+            ] {
+                zip.truncate(prefix_len);
+                zip.extend_from_slice(bad);
+                assert!(check(&zip).is_err());
+            }
+        }
 
         // 7. Layer & Mask Info truncated mid-section -> error
         let lm_short = &trunc_after_lm[..trunc_after_lm.len() - 4];

@@ -22,12 +22,11 @@ def _find_ac_tools() -> Path | None:
         p = Path(env_bin)
         if p.is_file() and os.access(str(p), os.X_OK):
             return p
-    local = Path(__file__).resolve().parent.parent / "rust/ac-tools/dist/ac-tools"
-    if local.is_file() and os.access(str(local), os.X_OK):
-        return local
-    home_bin = Path.home() / ".local/bin/ac-tools"
-    if home_bin.is_file() and os.access(str(home_bin), os.X_OK):
-        return home_bin
+    # All clients share one installation. Prefer it over stale per-client builds.
+    for candidate in (Path.home() / ".local/bin/ac-tools",
+                      Path(__file__).resolve().parents[1] / "rust/ac-tools/dist/ac-tools"):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
     return None
 
 
@@ -45,12 +44,26 @@ def _dispatch_ac_tools(argv: list[str]) -> int | None:
     return proc.returncode
 
 
-def file_version(path):
-    if not stat.S_ISREG(path.stat().st_mode):
+def open_regular(path):
+    initial = path.stat()
+    if not stat.S_ISREG(initial.st_mode):
         raise ValueError(f"Expected a regular file: {path}")
+    stream = open(path, "rb", opener=lambda p, flags: os.open(p, flags | getattr(os, "O_NONBLOCK", 0)))
+    opened = os.fstat(stream.fileno())
+    if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(initial, opened):
+        stream.close()
+        raise ValueError(f"File changed while opening: {path}")
+    return stream
+
+
+def file_version(path, root=None):
     digest = hashlib.sha256()
-    with path.open("rb") as stream:
+    with open_regular(path) as stream:
         start = os.fstat(stream.fileno())
+        if root is not None:
+            resolved = path.resolve(strict=True)
+            if not resolved.is_relative_to(root) or not os.path.samestat(start, resolved.stat()):
+                raise ValueError(f"Artifact outside root or changed: {path}")
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
         end = path.stat()
@@ -62,11 +75,20 @@ def file_version(path):
 
 def record(receipt, reviews):
     files = {}
+    parent = receipt.parent.resolve(strict=True)
+    identities = set()
+    if receipt.exists():
+        meta = receipt.stat()
+        identities.add((meta.st_dev, meta.st_ino))
     for filename, scope in reviews:
-        path = Path(filename).absolute()
-        name = os.path.relpath(path, receipt.parent)
-        if not scope.strip() or name in files or path.resolve() == receipt.resolve():
+        path = Path(filename)
+        path = path.parent.resolve(strict=True) / path.name
+        name = os.path.relpath(path, parent)
+        meta = path.stat()
+        identity = (meta.st_dev, meta.st_ino)
+        if not scope.strip() or name in files or identity in identities or path.resolve() == receipt.resolve():
             raise ValueError(f"Each distinct artifact needs a review scope: {filename}")
+        identities.add(identity)
         files[name] = {"scope": scope, "sha256": file_version(path)}
     document = {"schema_version": 1, "files": files}
     text = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
@@ -86,21 +108,53 @@ def record(receipt, reviews):
     return {"status": "recorded", "receipt": str(receipt), "files": files}, 0
 
 
-def verify(receipt):
-    document = json.loads(receipt.read_text(encoding="utf-8"))
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate version record key: {key}")
+        result[key] = value
+    return result
+
+
+def verify(receipt, root=None):
+    if root is not None:
+        if not root or not Path(root).is_dir():
+            raise ValueError("Expected a directory for --root")
+        root = Path(root).resolve(strict=True)
+    with open_regular(receipt) as stream:
+        meta = os.fstat(stream.fileno())
+        identities = {(meta.st_dev, meta.st_ino)}
+        document = json.loads(stream.read().decode("utf-8"), object_pairs_hook=unique_object)
     if (not isinstance(document, dict) or type(document.get("schema_version")) is not int
             or document["schema_version"] != 1 or not isinstance(document.get("files"), dict)
             or not document["files"]):
         raise ValueError("Invalid or empty version record")
-    results = []
+    parent = receipt.parent.resolve(strict=True)
+    entries = []
     for name, entry in document["files"].items():
         if (not name or Path(name).is_absolute() or not isinstance(entry, dict)
                 or not isinstance(entry.get("scope"), str) or not entry["scope"].strip()
                 or not isinstance(entry.get("sha256"), str) or not re.fullmatch("[0-9a-f]{64}", entry["sha256"])):
             raise ValueError(f"Invalid version entry: {name}")
+        path = parent / name
+        if root is not None and not path.resolve().is_relative_to(root):
+            raise ValueError(f"Artifact outside root: {name}")
+        try:
+            meta = path.stat()
+        except OSError:
+            pass  # Report missing or unreadable files individually below.
+        else:
+            identity = (meta.st_dev, meta.st_ino)
+            if identity in identities:
+                raise ValueError(f"Duplicate artifact or receipt alias: {name}")
+            identities.add(identity)
+        entries.append((name, entry, path))
+    results = []
+    for name, entry, path in entries:
         item = {"file": name, "scope": entry["scope"], "expected_sha256": entry["sha256"]}
         try:
-            actual = file_version(receipt.parent / name)
+            actual = file_version(path, root)
             item.update(actual_sha256=actual, status="matched" if actual == entry["sha256"] else "changed")
         except FileNotFoundError:
             item["status"] = "missing"
@@ -125,13 +179,14 @@ def main():
     create.add_argument("--review", nargs=2, metavar=("FILE", "SCOPE"), action="append", required=True)
     check = commands.add_parser("verify", help="Compare current files with an existing record")
     check.add_argument("receipt", type=Path)
+    check.add_argument("--root", help="Only verify artifacts resolved within this project directory")
     args = parser.parse_args()
     try:
         if args.action == "record":
             result, code = record(args.receipt, args.review)
         else:
-            result, code = verify(args.receipt)
-    except (OSError, ValueError) as exc:
+            result, code = verify(args.receipt, args.root)
+    except (OSError, ValueError, RuntimeError) as exc:
         result, code = {"status": "pending", "reason": str(exc)}, 2
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return code

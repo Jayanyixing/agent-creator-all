@@ -82,12 +82,20 @@ pub fn find_autocad_app() -> Option<String> {
     matches.into_iter().next()
 }
 
-/// Send one newline-delimited JSON-RPC request to the live AutoCAD Desktop Unix socket.
+fn validate_timeout(seconds: f64) -> Result<(), String> {
+    if !(0.001..=crate::accore::MAX_TIMEOUT as f64).contains(&seconds) {
+        return Err("Invalid timeout".into());
+    }
+    Ok(())
+}
+
+/// Send a single request over the desktop bridge.
 pub fn rpc(
     method: &str,
     params: Option<Map<String, Value>>,
     timeout_secs: f64,
 ) -> Result<Value, String> {
+    validate_timeout(timeout_secs)?;
     let sock_file = socket_path();
     let mut payload = params.unwrap_or_default();
     payload.insert("method".into(), json!(method));
@@ -207,6 +215,7 @@ fn resolve_template(template: &str) -> String {
 }
 
 pub fn launch_autocad(path: &str, wait_timeout_secs: f64) -> Result<Value, String> {
+    validate_timeout(wait_timeout_secs)?;
     let app = find_autocad_app().ok_or_else(|| {
         "AutoCAD for Mac application bundle not found under /Applications/Autodesk/.".to_string()
     })?;
@@ -748,25 +757,34 @@ pub fn snapshot(
 ) -> Value {
     let mode_norm = mode.trim().to_ascii_lowercase();
     let out_dir = env::temp_dir().join("cadmcp_snapshots");
-    let _ = fs::create_dir_all(&out_dir);
+    if !matches!(mode_norm.as_str(), "window" | "dxf_preview") {
+        return json!({"ok":false,"error":"Unsupported snapshot mode. Use 'dxf_preview' or 'window'."});
+    }
+    if validate_timeout(timeout_secs).is_err() {
+        return json!({"ok":false,"error":"Invalid timeout"});
+    }
 
     let out_path = if output_path.trim().is_empty() {
         out_dir.join(format!("live_{:08x}.png", fastrand::u32(..)))
     } else {
         let exp = expand_path(output_path);
-        let abs = if exp.is_absolute() {
+        if exp.is_absolute() {
             exp
         } else {
             env::current_dir()
                 .unwrap_or_else(|_| PathBuf::from("."))
                 .join(exp)
-        };
-        if let Some(parent) = abs.parent() {
-            let _ = fs::create_dir_all(parent);
         }
-        abs
     };
 
+    let ext = out_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext != "png" && !(mode_norm == "dxf_preview" && ext == "svg") {
+        return json!({"ok":false,"error":"Expected .png for a window snapshot or .png/.svg for a DXF preview"});
+    }
     if mode_norm == "window" {
         let st = status(false);
         if st.get("ok").and_then(|v| v.as_bool()) != Some(true) {
@@ -780,18 +798,23 @@ pub fn snapshot(
                           Use mode='dxf_preview' for headless rendering or unminimize AutoCAD."
             });
         };
+        let Ok(staging) = Builder::new().prefix("cadwindow").tempdir() else {
+            return json!({"ok":false,"error":"Cannot create capture directory"});
+        };
+        let shot = staging.path().join("window.png");
         let proc_out = Command::new("screencapture")
-            .args([
-                "-x",
-                "-o",
-                "-l",
-                &wid.to_string(),
-                &out_path.to_string_lossy(),
-            ])
+            .args(["-x", "-o", "-l", &wid.to_string(), &shot.to_string_lossy()])
             .output();
         match proc_out {
-            Ok(out) if out.status.success() && out_path.is_file() => {
-                let bytes = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+            Ok(out) if out.status.success() && shot.is_file() => {
+                let data = match fs::read(shot) {
+                    Ok(data) if data.starts_with(b"\x89PNG\r\n\x1a\n") => data,
+                    _ => return json!({"ok":false,"error":"Window snapshot was not a PNG"}),
+                };
+                if let Err(e) = crate::accore::atomic_write_bytes_raw(&out_path, &data) {
+                    return json!({"ok":false,"error":e});
+                }
+                let bytes = data.len();
                 return json!({
                     "ok": true,
                     "mode": "window",
@@ -862,6 +885,7 @@ pub fn snapshot(
             &out_path.to_string_lossy(),
             &opts,
         );
+        crate::dxf::summary::invalidate_cache(&tmp_dxf);
         if let Some(obj) = rendered.as_object_mut() {
             obj.insert("mode".into(), json!("dxf_preview"));
         }

@@ -11,6 +11,8 @@ def main():
         raise RuntimeError("Use --background in a separate Blender process")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lab-root", required=True, type=Path, help="Trusted Blender Lab source checkout")
+    if "--" not in sys.argv:
+        parser.error("Pass Blender Lab arguments after --, for example -- --lab-root /path/to/lab")
     args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
     addon = args.lab_root.resolve() / "addon"
     if not (addon / "blender_mcp_addon/cli.py").is_file():

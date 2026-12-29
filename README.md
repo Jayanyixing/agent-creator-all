@@ -212,8 +212,10 @@ agent-creator-mac/
 运行全套自动化测试（无需人工交互，覆盖 Rust 单测、安装迁移、AutoCAD MCP、SketchUp 双引擎、SKP/DXF/PSD 审计、Photoshop 视觉层与交付校验）：
 
 ```bash
-python3 -m unittest discover -s tests -v
+CARGO_BUILD_JOBS=2 python3 -B -m unittest discover -s tests -v
 ```
+
+安装了 Cargo 后，该命令按当前检出构建并测试四个 Rust 工程，使用锁定依赖。离线测试可设置 `CARGO_NET_OFFLINE=true`。检查每个跳过项，模拟桥接不代表真实桌面已验收。详见[测试说明](tests/smoke-test.md)。
 
 - 本仓库为 **私有（Private / 闭源）工程套件**，针对 macOS Apple Silicon + Rust + 本机 `SketchUpAPI.framework` 深度定制，不做无 Rust 兼容回退。
 - 致谢与上游开源组件：

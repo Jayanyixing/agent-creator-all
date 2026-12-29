@@ -30,6 +30,7 @@ pub const ACCORE_ENV: &str = "CAD_ACCORECONSOLE";
 pub const ACCORE_ENV_ALT: &str = "ACCORECONSOLE_BIN";
 pub const WORKDIR_ENV: &str = "CAD_WORKDIR";
 pub const SENTINEL: &str = "CADMCP|";
+pub const MAX_TIMEOUT: u64 = 3600;
 pub const DXF_PRECISION: &str = "16";
 pub const DWG_VERSIONS: &[&str] = &["R14", "2000", "2004", "2007", "2010", "2013", "2018"];
 
@@ -89,7 +90,10 @@ pub fn default_encoding() -> &'static str {
 }
 
 pub fn lisp_escape(text: &str) -> String {
-    text.replace('\\', "\\\\").replace('"', "\\\"")
+    text.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\r', "\\r")
+        .replace('\n', "\\n")
 }
 
 pub fn expand_path(raw: &str) -> PathBuf {
@@ -182,7 +186,7 @@ pub fn cleanup(wdir: &Path) {
     let Ok(root) = fs::canonicalize(workroot()) else {
         return;
     };
-    if p != root && !p.starts_with(&root) {
+    if p == root || !p.starts_with(&root) {
         return;
     }
     let _ = fs::remove_dir_all(&p);
@@ -281,6 +285,9 @@ pub fn run_command(
     merge_stderr: bool,
     stdin_bytes: Option<&[u8]>,
 ) -> Result<(i32, String, String), String> {
+    if !(1..=MAX_TIMEOUT).contains(&timeout_secs) {
+        return Err(format!("Invalid timeout: {timeout_secs}"));
+    }
     let mut cmd = Command::new(program);
     cmd.args(args);
     if let Some(dir) = cwd {
@@ -394,6 +401,10 @@ pub fn run_command(
 
 fn validate_output_extension(output_path: &str, dwg_version: &str) -> Result<(), String> {
     if output_path.is_empty() {
+        let ver = dwg_version.trim().to_ascii_uppercase();
+        if ver != "DXF" && !DWG_VERSIONS.contains(&ver.as_str()) {
+            return Err("Unsupported dwg_version".into());
+        }
         return Ok(());
     }
     let ver = dwg_version.trim().to_ascii_uppercase();
@@ -436,6 +447,8 @@ fn tail_chars(s: &str, max_chars: usize) -> String {
 }
 
 fn parse_readback(output: &str) -> Result<Value, String> {
+    let normalized = output.replace("\r\n", "\n");
+    let output = normalized.as_str();
     let mut insunits = 0i64;
     let mut total_entities = 0i64;
     let mut model_entities = 0i64;
@@ -609,6 +622,21 @@ impl Default for RunLispOptions {
 
 /// `autocad_run_lisp` MCP tool implementation.
 pub fn autocad_run_lisp(code: &str, opts: &RunLispOptions) -> Value {
+    if !(1..=MAX_TIMEOUT).contains(&opts.timeout) {
+        return json!({"ok":false,"error":"Invalid timeout"});
+    }
+    if !opts.input_dwg.is_empty()
+        && !matches!(
+            Path::new(&opts.input_dwg)
+                .extension()
+                .and_then(|x| x.to_str())
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("dwg" | "dxf")
+        )
+    {
+        return json!({"ok":false,"error":"Input must be a .dwg or .dxf file"});
+    }
     if let Err(e) = validate_output_extension(&opts.output_dwg, &opts.dwg_version) {
         return json!({ "ok": false, "error": e });
     }
@@ -790,7 +818,16 @@ fn run_lisp_in_workdir(accore_bin: &str, code: &str, opts: &RunLispOptions, wdir
             }
             let data = fs::read(&out_local)
                 .map_err(|e| format!("cannot read {}: {e}", out_local.display()))?;
-            if ver_upper != "DXF" {
+            if ver_upper == "DXF" {
+                let drawing = crate::dxf::parser::parse_bytes(&data, "staged output.dxf")
+                    .map_err(|e| format!("Cannot validate staged DXF: {e}"))?;
+                if drawing.header.acadver != "AC1032" {
+                    return Err(format!(
+                        "Expected R2018 DXF (AC1032), got {}",
+                        drawing.header.acadver
+                    ));
+                }
+            } else {
                 let expected = expected_dwg_magic(&ver_upper)
                     .ok_or_else(|| format!("Unsupported dwg_version '{ver_upper}'"))?;
                 let magic_slice = &data[..data.len().min(6)];
@@ -958,10 +995,16 @@ pub fn autocad_convert(
     }
 
     if dst_ext == ".dxf" {
-        let target_dxf_ver = version.trim().to_ascii_uppercase();
-        let need_retarget =
-            DXF_VERSIONS.contains(&target_dxf_ver.as_str()) && target_dxf_ver != "R2018";
-        if need_retarget {
+        let raw = version.trim().to_ascii_uppercase();
+        let target_dxf_ver = match raw.as_str() {
+            "DXF" => "R2018".to_owned(),
+            v if v.starts_with('R') => raw,
+            _ => format!("R{raw}"),
+        };
+        if !DXF_VERSIONS.contains(&target_dxf_ver.as_str()) {
+            return json!({"ok":false,"error":format!("Unsupported DXF version '{version}'")});
+        }
+        if target_dxf_ver != "R2018" {
             let Ok(td) = Builder::new().prefix("cadmcp_conv_").tempdir() else {
                 return json!({ "ok": false, "error": "Failed to create conversion temp dir" });
             };
@@ -982,31 +1025,27 @@ pub fn autocad_convert(
             if res.get("ok").and_then(|v| v.as_bool()) != Some(true) {
                 return res;
             }
-            let rt_code = format!("doc.dxfversion = '{target_dxf_ver}'\nemit(doc.dxfversion)");
-            let rt = worker::drawing_run(
-                &rt_code,
-                &tmp_dxf.to_string_lossy(),
-                &dst.to_string_lossy(),
-                "R2010",
-                timeout.min(90),
-            );
-            if rt.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-                let err = rt
-                    .get("error")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown error");
-                return json!({ "ok": false, "error": format!("DXF re-target failed: {err}") });
+            // Never publish an intermediate or rely on its readback for the final format.
+            let staged = td.path().join("retargeted.dxf");
+            let rt = worker::retarget(&tmp_dxf, &staged, &target_dxf_ver, verify, timeout);
+            if rt.get("ok").and_then(Value::as_bool) != Some(true) {
+                return rt;
             }
-            let bytes = fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
-            if let Some(obj) = res.as_object_mut() {
-                obj.insert(
-                    "saved".into(),
-                    json!({
-                        "path": dst.to_string_lossy(),
-                        "bytes": bytes,
-                        "dxfversion": target_dxf_ver,
-                    }),
-                );
+            if verify {
+                res["intermediate_verification"] = res["verification"].take();
+                res["verification"] = rt["verification"].clone();
+            }
+            let data = match fs::read(&staged) {
+                Ok(data) if !data.is_empty() => data,
+                _ => return json!({"ok":false,"error":"Final DXF staging file missing or empty"}),
+            };
+            match atomic_write_bytes(&dst, &data) {
+                Ok(mut saved) => {
+                    saved["dxfversion"] = json!(target_dxf_ver);
+                    res["saved"] = saved;
+                    crate::dxf::summary::invalidate_cache(&dst);
+                }
+                Err(e) => return json!({"ok":false,"error":e}),
             }
             return res;
         }

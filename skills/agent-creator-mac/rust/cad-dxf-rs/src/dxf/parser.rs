@@ -5,10 +5,11 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-use crate::dxf::geom::{Point2, Point3};
+use crate::dxf::geom::{decode_unicode_escapes, Point2, Point3};
 use crate::dxf::model::{
     Block, BlockRecord, CommonEntity, DxfDocument, DxfLoadError, Entity, EntityKind, HatchBoundary,
-    HatchEdge, Header, Layer, LayoutObject, LwVertex, ParseErrorItem, TextData, ViewportData,
+    HatchEdge, Header, Layer, LayoutObject, LwVertex, MeshTopology, ParseErrorItem, TextData,
+    ViewportData,
 };
 
 const BINARY_DXF_SENTINEL: &[u8] = b"AutoCAD Binary DXF";
@@ -25,6 +26,12 @@ pub fn parse_file(path: &Path) -> Result<DxfDocument, DxfLoadError> {
             "ezdxf/cad-dxf-rs cannot read DWG directly. Use `autocad_convert` (DWG -> DXF) \
              or `autocad_run_lisp` / `autocad_live_*` to work directly with DWG.",
         ));
+    }
+    if !path.is_file() {
+        return Err(DxfLoadError::simple(format!(
+            "Expected a regular DXF file: {}",
+            path.display()
+        )));
     }
     let bytes = fs::read(path)
         .map_err(|e| DxfLoadError::simple(format!("cannot read {}: {e}", path.display())))?;
@@ -45,26 +52,75 @@ fn decode_dxf_bytes(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>, DxfLoadEr
         ));
     }
 
-    let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    if let Ok(s) = std::str::from_utf8(slice) {
-        return Ok(std::borrow::Cow::Borrowed(s));
-    }
-
-    // Detect legacy codepage in the first 32 KiB
-    let head = String::from_utf8_lossy(&slice[..slice.len().min(32768)]);
-    let enc = if head.contains("ANSI_936") || head.contains("GB2312") || head.contains("GBK") {
-        encoding_rs::GB18030
-    } else if head.contains("ANSI_950") {
-        encoding_rs::BIG5
-    } else if head.contains("ANSI_932") {
-        encoding_rs::SHIFT_JIS
-    } else if head.contains("ANSI_949") {
-        encoding_rs::EUC_KR
-    } else {
-        encoding_rs::WINDOWS_1252
+    let raw = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    // Keep the fast borrowed path for LF/CRLF. A bare CR must also separate
+    // HEADER tags when sniffing the encoding, before the full DXF is decoded.
+    let mut version: &[u8] = b"";
+    let mut codepage: &[u8] = b"";
+    let mut header = false;
+    // Blank values matter. Consume the LF in a CRLF pair as part of the CR.
+    let mut remaining = raw;
+    let mut next_line = || {
+        if remaining.is_empty() {
+            return None;
+        }
+        let idx = remaining
+            .iter()
+            .position(|b| matches!(b, b'\n' | b'\r'))
+            .unwrap_or(remaining.len());
+        let line = remaining[..idx].trim_ascii();
+        remaining = &remaining[idx..];
+        let n = if remaining.starts_with(b"\r\n") {
+            2
+        } else {
+            remaining.len().min(1)
+        };
+        remaining = &remaining[n..];
+        Some(line)
     };
-    let (decoded, _, _) = enc.decode(slice);
-    Ok(decoded)
+    let mut var: &[u8] = b"";
+    while let (Some(code), Some(value)) = (next_line(), next_line()) {
+        match (code, value) {
+            (b"2", b"HEADER") => header = true,
+            (b"0", b"ENDSEC" | b"EOF") => break,
+            (b"9", _) if header => var = value,
+            (b"1", _) if var == b"$ACADVER" => version = value,
+            (b"3", _) if var == b"$DWGCODEPAGE" => codepage = value,
+            _ => {}
+        }
+    }
+    // A pre-2007 ANSI_936 drawing can also be byte-valid UTF-8.
+    let cp = String::from_utf8_lossy(codepage).to_ascii_uppercase();
+    let enc = if version >= b"AC1021" || raw.len() != bytes.len() {
+        encoding_rs::UTF_8
+    } else {
+        match cp.as_str() {
+            "ANSI_936" | "GB2312" | "GBK" | "CP936" => encoding_rs::GB18030,
+            "ANSI_950" | "BIG5" | "CP950" => encoding_rs::BIG5,
+            "ANSI_932" | "SHIFT_JIS" | "CP932" => encoding_rs::SHIFT_JIS,
+            "ANSI_949" | "CP949" | "EUC_KR" => encoding_rs::EUC_KR,
+            "" if std::str::from_utf8(raw).is_ok() => encoding_rs::UTF_8,
+            _ => encoding_rs::Encoding::for_label(cp.replace("ANSI_", "windows-").as_bytes())
+                .unwrap_or(encoding_rs::WINDOWS_1252),
+        }
+    };
+    let (text, invalid) = enc.decode_without_bom_handling(raw);
+    if invalid {
+        return Err(DxfLoadError::simple(format!(
+            "Invalid DXF {} encoding; verify $DWGCODEPAGE",
+            enc.name()
+        )));
+    }
+    if text
+        .as_bytes()
+        .windows(2)
+        .any(|w| w[0] == b'\r' && w[1] != b'\n')
+    {
+        return Ok(std::borrow::Cow::Owned(
+            text.replace("\r\n", "\n").replace('\r', "\n"),
+        ));
+    }
+    Ok(text)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -785,7 +841,7 @@ fn build_layer(rec: &[Tag<'_>]) -> Option<Layer> {
         let vt = tag.value.trim();
         match tag.code {
             5 => handle = vt.to_string(),
-            2 => name = vt.to_string(),
+            2 => name = decode_unicode_escapes(vt),
             6 => {
                 if !vt.is_empty() {
                     linetype = vt.to_string();
@@ -838,7 +894,7 @@ fn build_block_record(rec: &[Tag<'_>]) -> Option<BlockRecord> {
         let vt = tag.value.trim();
         match tag.code {
             5 => handle = vt.to_string(),
-            2 => name = vt.to_string(),
+            2 => name = decode_unicode_escapes(vt),
             340 => layout_handle = vt.to_string(),
             _ => {}
         }
@@ -1009,8 +1065,8 @@ fn build_block_header(rec: &[Tag<'_>]) -> Block {
         let vt = tag.value.trim();
         match tag.code {
             1 => xref_path = vt.to_string(),
-            2 => name = vt.to_string(),
-            3 if name.is_empty() => name = vt.to_string(),
+            2 => name = decode_unicode_escapes(vt),
+            3 if name.is_empty() => name = decode_unicode_escapes(vt),
             5 => handle = vt.to_string(),
             330 => owner_handle = vt.to_string(),
             70 => {
@@ -1134,8 +1190,12 @@ fn parse_entity_sequence(
                         let mut pt = Point3::ZERO;
                         let mut bulge = 0.0;
                         let mut vflags = 0;
+                        let mut face = [0; 4];
                         for &vtg in &vrec {
                             match vtg.code {
+                                71..=74 => {
+                                    face[(vtg.code - 71) as usize] = try_i32(vtg.value).unwrap_or(0)
+                                }
                                 10 => {
                                     if let Some(v) = try_f64(vtg.value) {
                                         pt.x = v;
@@ -1167,6 +1227,12 @@ fn parse_entity_sequence(
                         // Skip polyface mesh face-index pseudo-vertices (128 without 64)
                         if (vflags & 128) == 0 || (vflags & 64) != 0 {
                             verts.push((pt, bulge));
+                        } else if let EntityKind::Polyline {
+                            mesh: Some(MeshTopology::Polyface(faces)),
+                            ..
+                        } = &mut ent.kind
+                        {
+                            faces.push(face);
                         }
                     } else if svt == "SEQEND" {
                         stream.next();
@@ -1282,8 +1348,20 @@ fn parse_entity_sequence(
 fn parse_common(etype: &str, rec: &[Tag<'_>]) -> CommonEntity {
     let mut common = CommonEntity::new(etype.to_string());
     let mut in_entity_subclass = true;
+    let mut app_depth = 0usize;
     for &tag in rec {
         let vt = tag.value.trim();
+        if tag.code == 102 {
+            if vt.starts_with('{') {
+                app_depth += 1;
+            } else if vt.ends_with('}') {
+                app_depth = app_depth.saturating_sub(1);
+            }
+            continue;
+        }
+        if app_depth != 0 {
+            continue;
+        }
         if tag.code == 100 {
             // Stop parsing generic entity codes once inside a specialized subclass where codes collide
             in_entity_subclass = vt == "AcDbEntity";
@@ -1293,7 +1371,7 @@ fn parse_common(etype: &str, rec: &[Tag<'_>]) -> CommonEntity {
             330 if common.owner_handle.is_empty() => common.owner_handle = vt.to_string(),
             8 => {
                 if !vt.is_empty() {
-                    common.layer = vt.to_string();
+                    common.layer = decode_unicode_escapes(vt);
                 }
             }
             6 if in_entity_subclass || common.linetype.is_none() => {
@@ -1342,7 +1420,7 @@ fn parse_common(etype: &str, rec: &[Tag<'_>]) -> CommonEntity {
 }
 
 fn build_entity(etype: &str, rec: &[Tag<'_>]) -> Entity {
-    let common = parse_common(etype, rec);
+    let mut common = parse_common(etype, rec);
     let kind = match etype {
         "LINE" => {
             let mut s = Point3::ZERO;
@@ -1542,10 +1620,33 @@ fn build_entity(etype: &str, rec: &[Tag<'_>]) -> Entity {
                     }
                 }
             }
+            let dim = |code| {
+                rec.iter()
+                    .find(|t| t.code == code)
+                    .and_then(|t| try_i32(t.value))
+                    .unwrap_or(0)
+                    .max(0) as usize
+            };
+            let mesh = if flags & 64 != 0 {
+                Some(MeshTopology::Polyface(Vec::new()))
+            } else if flags & 16 != 0 {
+                Some(MeshTopology::Grid {
+                    m: dim(71),
+                    n: dim(72),
+                    closed_n: flags & 32 != 0,
+                })
+            } else {
+                None
+            };
             EntityKind::Polyline {
                 vertices: Vec::new(),
                 closed: (flags & 1) != 0,
-                is_3d: (flags & 8) != 0,
+                is_3d: (flags & (8 | 16 | 64)) != 0,
+                elevation: rec
+                    .iter()
+                    .find(|t| t.code == 30)
+                    .and_then(|t| try_f64(t.value)),
+                mesh,
             }
         }
         "ELLIPSE" => {
@@ -1785,7 +1886,7 @@ fn build_entity(etype: &str, rec: &[Tag<'_>]) -> Entity {
             let mut row_spacing = 0.0;
             for &tag in rec {
                 match tag.code {
-                    2 => block_name = tag.value.trim().to_string(),
+                    2 => block_name = decode_unicode_escapes(tag.value.trim()),
                     10 => {
                         if let Some(v) = try_f64(tag.value) {
                             insert.x = v;
@@ -1868,7 +1969,7 @@ fn build_entity(etype: &str, rec: &[Tag<'_>]) -> Entity {
             let mut measurement = None;
             for &tag in rec {
                 match tag.code {
-                    2 => block_name = tag.value.trim().to_string(),
+                    2 => block_name = decode_unicode_escapes(tag.value.trim()),
                     1 => text_override = tag.value.to_string(),
                     42 => measurement = try_f64(tag.value),
                     10 => {
@@ -2025,6 +2126,7 @@ fn build_entity(etype: &str, rec: &[Tag<'_>]) -> Entity {
                 }
             }
             if attrib_tag_hidden {
+                common.invisible = true;
                 EntityKind::Other
             } else {
                 EntityKind::Text(TextData {
@@ -2116,6 +2218,7 @@ fn build_entity(etype: &str, rec: &[Tag<'_>]) -> Entity {
                 attachment,
             }
         }
+        "MULTILEADER" | "MLEADER" => parse_multileader(rec),
         "LEADER" => {
             let mut vertices: Vec<Point3> = Vec::new();
             for &tag in rec {
@@ -2322,6 +2425,66 @@ fn build_entity(etype: &str, rec: &[Tag<'_>]) -> Entity {
     Entity { common, kind }
 }
 
+// Only context geometry is in WCS. Other 10/11 groups include direction
+// vectors, block transforms and landing data which must not become vertices.
+fn parse_multileader(rec: &[Tag<'_>]) -> EntityKind {
+    let mut lines: Vec<Vec<Point3>> = Vec::new();
+    let mut text = String::new();
+    let mut height = 0.0;
+    let mut anchor = None;
+    let mut in_context = false;
+    let mut in_leader = false;
+    let mut in_line = false;
+    let mut landing = None;
+    for (i, tag) in rec.iter().enumerate() {
+        let point = || {
+            let coord = |offset: usize| {
+                rec.get(i + offset)
+                    .filter(|t| t.code == tag.code + 10 * offset as i32)
+                    .and_then(|t| try_f64(t.value))
+                    .unwrap_or(0.0)
+            };
+            Point3::new(coord(0), coord(1), coord(2))
+        };
+        match (tag.code, tag.value.trim()) {
+            (300, "CONTEXT_DATA{") => in_context = true,
+            (301, "}") => break,
+            _ if !in_context => continue,
+            (302, "LEADER{") => {
+                in_leader = true;
+                landing = None;
+            }
+            (303, "}") => in_leader = false,
+            (304, "LEADER_LINE{") if in_leader => {
+                lines.push(Vec::new());
+                in_line = true;
+            }
+            (305, "}") if in_line => {
+                if let (Some(p), Some(line)) = (landing, lines.last_mut()) {
+                    line.push(p);
+                }
+                in_line = false;
+            }
+            (10, _) if in_line => {
+                if let Some(line) = lines.last_mut() {
+                    line.push(point());
+                }
+            }
+            (10, _) if in_leader && landing.is_none() => landing = Some(point()),
+            (12, _) if !in_leader => anchor = Some(point()),
+            (41, _) if !in_leader => height = try_f64(tag.value).unwrap_or(0.0),
+            (304, _) if !in_leader => text = tag.value.to_owned(),
+            _ => {}
+        }
+    }
+    EntityKind::MultiLeader {
+        lines,
+        text,
+        anchor,
+        height,
+    }
+}
+
 fn parse_hatch(rec: &[Tag<'_>]) -> EntityKind {
     let mut pattern_name = String::new();
     let mut solid_fill = false;
@@ -2452,7 +2615,7 @@ fn parse_hatch(rec: &[Tag<'_>]) -> EntityKind {
                             num_edges = try_i32(rec[i].value).unwrap_or(0).max(0) as usize;
                             i += 1;
                         }
-                        let mut edges = Vec::with_capacity(num_edges);
+                        let mut edges = Vec::with_capacity(num_edges.min(n - i));
                         for _ in 0..num_edges {
                             if i >= n || rec[i].code != 72 {
                                 break;
@@ -2542,8 +2705,8 @@ fn parse_hatch(rec: &[Tag<'_>]) -> EntityKind {
                                     edges.push(HatchEdge::Arc {
                                         center: Point2::new(cx, cy),
                                         radius: r,
-                                        start_deg: sa,
-                                        end_deg: ea,
+                                        start_deg: if ccw { sa } else { 360.0 - sa },
+                                        end_deg: if ccw { ea } else { 360.0 - ea },
                                         ccw,
                                     });
                                 }
@@ -2606,8 +2769,8 @@ fn parse_hatch(rec: &[Tag<'_>]) -> EntityKind {
                                         center: Point2::new(cx, cy),
                                         major: Point2::new(mx, my),
                                         ratio,
-                                        start_deg: sa,
-                                        end_deg: ea,
+                                        start_deg: if ccw { sa } else { 360.0 - sa },
+                                        end_deg: if ccw { ea } else { 360.0 - ea },
                                         ccw,
                                     });
                                 }
@@ -2697,6 +2860,12 @@ fn parse_hatch(rec: &[Tag<'_>]) -> EntityKind {
     }
 
     EntityKind::Hatch {
+        elevation: rec
+            .iter()
+            .take_while(|t| t.code != 91)
+            .find(|t| t.code == 30)
+            .and_then(|t| try_f64(t.value))
+            .unwrap_or(0.0),
         pattern_name,
         solid_fill,
         pattern_angle,
@@ -2785,7 +2954,7 @@ fn build_layout_object(rec: &[Tag<'_>]) -> Option<LayoutObject> {
                     paper_height = v;
                 }
             }
-            1 if subclass == "AcDbLayout" => name = vt.to_string(),
+            1 if subclass == "AcDbLayout" => name = decode_unicode_escapes(vt),
             71 if subclass == "AcDbLayout" => {
                 if let Some(v) = try_i32(vt) {
                     taborder = v;

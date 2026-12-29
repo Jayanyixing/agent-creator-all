@@ -417,7 +417,7 @@ pub fn decorate_stock_tools(stock_tools: Vec<Value>) -> Vec<Value> {
             if name == "save_model" {
                 if let Some(desc) = t.get("description").and_then(|v| v.as_str()).map(String::from) {
                     t["description"] = json!(format!(
-                        "{desc} Enhanced: auto-creates parent folder, verifies written size/header, and supports optional SketchUp format version (e.g. '2021', '2020', '2018')."
+                        "{desc} Enhanced: auto-creates parent folder, verifies written size/header, and supports optional SketchUp format version (e.g. '2021', '2020', '2018'). For legacy formats (2020 and earlier), provide a new path or set overwrite=true to convert the current file in place."
                     ));
                 }
                 if let Some(props) = t.pointer_mut("/inputSchema/properties").and_then(|v| v.as_object_mut()) {

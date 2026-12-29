@@ -29,8 +29,8 @@ struct WorkerProcess {
 
 impl WorkerProcess {
     fn spawn() -> Result<Self, String> {
-        let python = resolve_python()?;
         let drawings_py = resolve_drawings_py()?;
+        let python = resolve_python()?;
 
         let mut cmd = Command::new(&python);
         cmd.arg(&drawings_py)
@@ -173,13 +173,16 @@ pub fn resolve_python() -> Result<PathBuf, String> {
             if p.is_file() {
                 return Ok(p);
             }
-            return Err(format!(
-                "CAD_DRAWING_PYTHON={trimmed} is not an existing file"
-            ));
+            eprintln!("CAD_DRAWING_PYTHON unavailable, checking the installed skill environment");
         }
     }
 
     let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(worker) = resolve_drawings_py() {
+        if let Some(parent) = worker.parent() {
+            candidates.push(parent.join(".venv/bin/python"));
+        }
+    }
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
             for up in [
@@ -251,10 +254,10 @@ pub fn resolve_drawings_py() -> Result<PathBuf, String> {
 
     if let Ok(home) = env::var("HOME") {
         let h = PathBuf::from(home);
-        candidates.push(h.join(".local/share/autocad-mcp/drawings.py"));
-        candidates
-            .push(h.join(".gemini/antigravity/skills/agent-creator-mac/mcp/autocad/drawings.py"));
+
+        candidates.push(h.join(".gemini/config/skills/agent-creator-mac/mcp/autocad/drawings.py"));
         candidates.push(h.join(".codex/skills/agent-creator-mac/mcp/autocad/drawings.py"));
+        candidates.push(h.join(".local/share/autocad-mcp/drawings.py"));
     }
 
     for cand in candidates {
@@ -273,6 +276,31 @@ pub fn drawing_run(
     dxfversion: &str,
     timeout_secs: u64,
 ) -> Value {
+    let payload = json!({
+        "op": "run",
+        "kwargs": {
+            "code": code,
+            "path": path,
+            "save_as": save_as,
+            "dxfversion": dxfversion,
+        }
+    });
+    call_worker(payload, save_as, timeout_secs)
+}
+
+pub fn retarget(path: &Path, save_as: &Path, version: &str, verify: bool, timeout: u64) -> Value {
+    let dst = save_as.to_string_lossy();
+    call_worker(
+        json!({"op":"retarget","kwargs":{"path":path.to_string_lossy(),"save_as":dst,"version":version,"verify":verify}}),
+        &dst,
+        timeout,
+    )
+}
+
+fn call_worker(payload: Value, save_as: &str, timeout_secs: u64) -> Value {
+    if !(1..=crate::accore::MAX_TIMEOUT).contains(&timeout_secs) {
+        return json!({"ok":false,"error":"Invalid worker timeout"});
+    }
     let mut guard = match worker_slot().lock() {
         Ok(g) => g,
         Err(e) => return json!({ "ok": false, "error": format!("worker lock poisoned: {e}") }),
@@ -291,42 +319,17 @@ pub fn drawing_run(
         }
     }
 
-    let payload = json!({
-        "op": "run",
-        "kwargs": {
-            "code": code,
-            "path": path,
-            "save_as": save_as,
-            "dxfversion": dxfversion,
-        }
-    });
     let line = format!("{payload}\n");
 
-    // Write request (retry once on broken pipe by respawning)
-    let write_ok = {
-        let w = guard.as_mut().unwrap();
-        w.stdin
-            .write_all(line.as_bytes())
-            .and_then(|()| w.stdin.flush())
-            .is_ok()
-    };
-    if !write_ok {
+    let w = guard.as_mut().unwrap();
+    if let Err(e) = w
+        .stdin
+        .write_all(line.as_bytes())
+        .and_then(|()| w.stdin.flush())
+    {
         *guard = None;
-        match WorkerProcess::spawn() {
-            Ok(mut w) => {
-                if let Err(e) = w
-                    .stdin
-                    .write_all(line.as_bytes())
-                    .and_then(|()| w.stdin.flush())
-                {
-                    return json!({ "ok": false, "error": format!("drawing worker write failed: {e}") });
-                }
-                *guard = Some(w);
-            }
-            Err(e) => return json!({ "ok": false, "error": e }),
-        }
+        return json!({"ok":false,"error":format!("Drawing worker write failed ({e}); verify output before retrying")});
     }
-
     let dur = Duration::from_secs(timeout_secs.max(1));
     let recv_res = {
         let w = guard.as_ref().unwrap();

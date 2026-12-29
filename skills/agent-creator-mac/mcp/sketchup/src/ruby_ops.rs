@@ -103,7 +103,7 @@ walk = lambda do |ents, defn, tr, depth|
   out = []
   get_kids.call(ents, defn).each do |e|
     next if !inc_hidden && (e.hidden? || !e.layer.visible?)
-    if count >= max_nodes
+    if depth > max_depth || count >= max_nodes
       truncated = true
       break
     end
@@ -122,8 +122,9 @@ walk = lambda do |ents, defn, tr, depth|
     node['definition'] = __utf8.call(e.definition.name) if e.is_a?(Sketchup::ComponentInstance)
     bb = world_bb.call(e, wt)
     node['bounds_mm'] = bb if bb
-    if depth < max_depth && !kids.empty? && count < max_nodes
-      node['children'] = walk.call(e.definition.entities, e.definition, wt, depth + 1)
+    unless kids.empty?
+      child_nodes = walk.call(e.definition.entities, e.definition, wt, depth + 1)
+      node['children'] = child_nodes unless child_nodes.empty?
     end
     out << node
   end
@@ -763,6 +764,17 @@ std_dirs = {
   'right'  => [[1.0, 0.0, 0.0], Z_AXIS, false]
 }
 
+reveal_folders = lambda do |tag|
+  folder = tag.respond_to?(:folder) ? tag.folder : nil
+  while folder
+    if folder.respond_to?(:visible=) && !folder.visible?
+      snap_folders[folder] = false unless snap_folders.key?(folder)
+      folder.visible = true
+    end
+    folder = folder.respond_to?(:folder) ? folder.folder : nil
+  end
+end
+
 restore_layers = lambda do
   snap_layers.each { |l, v| l.visible = v if l.valid? && l.visible? != v }
   snap_folders.each { |f, v| f.visible = v if f.valid? && f.respond_to?(:visible=) && f.visible? != v }
@@ -891,10 +903,17 @@ begin
     if spec['solo_tags'].is_a?(Array) && !spec['solo_tags'].empty?
       keep = { __m.layers[0] => true }
       spec['solo_tags'].each { |tn| t = __find_tag.call(tn); keep[t] = true if t }
-      __m.layers.each { |l| l.visible = keep[l] ? true : false }
       layers_dirty = true
+      keep.each_key { |tag| reveal_folders.call(tag) }
+      __m.layers.each { |l| l.visible = keep[l] ? true : false }
     end
-    Array(spec['show_tags']).each { |tn| t = __find_tag.call(tn); if t && !t.visible?; t.visible = true; layers_dirty = true; end }
+    Array(spec['show_tags']).each do |tn|
+      tag = __find_tag.call(tn)
+      next unless tag
+      layers_dirty = true
+      reveal_folders.call(tag)
+      tag.visible = true unless tag.visible?
+    end
     Array(spec['hide_tags']).each { |tn| t = __find_tag.call(tn); if t && t != __m.layers[0] && t.visible?; t.visible = false; layers_dirty = true; end }
 
     if spec.key?('display_shadows')
@@ -1223,7 +1242,7 @@ else
   raise ArgumentError, 'Unsaved model requires an explicit path when saving to a specific version' if target.to_s.empty?
   __m.save(target, Sketchup::Model.const_get(const_name))
 end
-actual = fp.empty? ? __utf8.call(__m.path) : fp
+actual = __utf8.call(__m.path)
 raise IOError, "SketchUp failed to save #{actual}" unless ok && !actual.empty? && File.exist?(actual)
 __res = {
   'ok' => true,

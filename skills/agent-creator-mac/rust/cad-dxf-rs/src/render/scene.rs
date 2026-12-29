@@ -7,11 +7,12 @@ use std::collections::HashSet;
 use crate::dxf::colors::{aci_to_rgb, paper_color, true_color_to_rgb};
 use crate::dxf::expansion::{Expansion, Grid, PREVIEW_WORK};
 use crate::dxf::geom::{
-    clean_mtext, decode_dxf_text, ocs_point_to_wcs_2d, tessellate_arc, tessellate_bulge_segment,
+    clean_mtext, decode_dxf_text, hatch_parameter, tessellate_arc, tessellate_bulge_segment,
     tessellate_circle, tessellate_ellipse, tessellate_spline, Point2, Point3, Transform2D,
 };
 use crate::dxf::model::{
-    DxfDocument, Entity, EntityKind, HatchBoundary, HatchEdge, Layer, TextData, ViewportData,
+    DxfDocument, Entity, EntityKind, HatchBoundary, HatchEdge, Layer, MeshTopology, TextData,
+    ViewportData,
 };
 use crate::dxf::summary::BBox2D;
 
@@ -44,6 +45,36 @@ impl ClipRect {
             && min_x <= self.max_x + margin
             && max_y >= self.min_y - margin
             && min_y <= self.max_y + margin
+    }
+
+    // Liang-Barsky clipping in f64 before either backend converts to
+    // pixel coordinates. Preserve a small overhang for masks/stroke caps.
+    fn trim_segment(self, p: Point2, q: Point2) -> Option<[Point2; 2]> {
+        let (dx, dy) = (q.x - p.x, q.y - p.y);
+        let (mut enter, mut exit) = (0f64, 1f64);
+        for (dir, distance) in [
+            (-dx, p.x - self.min_x),
+            (dx, self.max_x - p.x),
+            (-dy, p.y - self.min_y),
+            (dy, self.max_y - p.y),
+        ] {
+            if dir == 0.0 {
+                if distance < 0.0 {
+                    return None;
+                }
+                continue;
+            }
+            if dir < 0.0 {
+                enter = enter.max(distance / dir);
+            } else {
+                exit = exit.min(distance / dir);
+            }
+            if enter > exit {
+                return None;
+            }
+        }
+        let at = |t: f64| Point2::new(dx.mul_add(t, p.x), dy.mul_add(t, p.y));
+        Some([at(enter), at(exit)])
     }
 
     fn overlaps_points(&self, pts: &[Point2], margin: f64) -> bool {
@@ -136,6 +167,33 @@ impl PrimTarget<'_> {
         }
         if let Some(clip) = self.clip_cull {
             if !clip.overlaps_points(&pl.points, 0.5) {
+                return;
+            }
+            let pad = (clip.max_x - clip.min_x)
+                .max(clip.max_y - clip.min_y)
+                .max(1e-6);
+            let outer = ClipRect {
+                min_x: clip.min_x - pad,
+                max_x: clip.max_x + pad,
+                min_y: clip.min_y - pad,
+                max_y: clip.max_y + pad,
+            };
+            if pl
+                .points
+                .iter()
+                .any(|p| !outer.overlaps_bounds(p.x, p.y, p.x, p.y, 0.0))
+            {
+                let n = pl.points.len();
+                for i in 0..(n - 1 + usize::from(pl.closed)) {
+                    if let Some(seg) = outer.trim_segment(pl.points[i], pl.points[(i + 1) % n]) {
+                        self.polylines.push(PolylinePrim {
+                            points: seg.to_vec(),
+                            closed: false,
+                            color: pl.color,
+                            lineweight_mm: pl.lineweight_mm,
+                        });
+                    }
+                }
                 return;
             }
         }
@@ -316,12 +374,12 @@ fn build_frozen_layer_set(doc: &DxfDocument, vp: &ViewportData) -> HashSet<Strin
             continue;
         }
         // Match both direct layer names and soft-pointer layer table handles (331/341)
-        frozen.insert(trimmed.to_ascii_uppercase());
-        for layer in doc.layers.values() {
-            if !layer.handle.is_empty() && layer.handle.eq_ignore_ascii_case(trimmed) {
-                frozen.insert(layer.name.to_ascii_uppercase());
-            }
-        }
+        let name = doc
+            .layers
+            .values()
+            .find(|l| l.handle.eq_ignore_ascii_case(trimmed))
+            .map_or(trimmed, |l| l.name.as_str());
+        frozen.insert(name.to_ascii_uppercase());
     }
     frozen
 }
@@ -623,7 +681,7 @@ fn emit_entity(
     let color = paper_color(raw_rgb, mono);
     let lw_mm = resolve_lineweight_mm(ent, layer, inherited);
     let ext = ent.common.extrusion;
-    let ocs_tf = xform.compose(Transform2D::from_ocs_extrusion(ext));
+    let (ocs_tf, ocs_z) = xform.project_ocs(z_vec, ext);
 
     match &ent.kind {
         EntityKind::Line { start, end } => {
@@ -646,14 +704,10 @@ fn emit_entity(
         }
         EntityKind::Circle { center, radius } => {
             if *radius > 0.0 && radius.is_finite() {
-                let c = ocs_point_to_wcs_2d(*center, ext);
-                let z_shift = Point2::new(z_vec.x * center.z, z_vec.y * center.z);
-                let pts: Vec<Point2> = tessellate_circle(c, *radius, 48)
+                let plane = ocs_tf.at_height(ocs_z, center.z);
+                let pts: Vec<Point2> = tessellate_circle(center.xy(), *radius, 48)
                     .into_iter()
-                    .map(|p| {
-                        let q = xform.apply(p);
-                        Point2::new(q.x + z_shift.x, q.y + z_shift.y)
-                    })
+                    .map(|p| plane.apply(p))
                     .filter(|p| p.is_finite())
                     .collect();
                 if pts.len() >= 2 {
@@ -673,14 +727,11 @@ fn emit_entity(
             end_deg,
         } => {
             if *radius > 0.0 && radius.is_finite() {
-                let z_shift = Point2::new(z_vec.x * center.z, z_vec.y * center.z);
+                let plane = ocs_tf.at_height(ocs_z, center.z);
                 let pts: Vec<Point2> =
                     tessellate_arc(center.xy(), *radius, *start_deg, *end_deg, true)
                         .into_iter()
-                        .map(|p| {
-                            let q = ocs_tf.apply(p);
-                            Point2::new(q.x + z_shift.x, q.y + z_shift.y)
-                        })
+                        .map(|p| plane.apply(p))
                         .filter(|p| p.is_finite())
                         .collect();
                 if pts.len() >= 2 {
@@ -715,13 +766,10 @@ fn emit_entity(
                     &mut local,
                 );
             }
-            let z_shift = Point2::new(z_vec.x * elevation, z_vec.y * elevation);
+            let plane = ocs_tf.at_height(ocs_z, *elevation);
             let pts: Vec<Point2> = local
                 .into_iter()
-                .map(|p| {
-                    let q = ocs_tf.apply(p);
-                    Point2::new(q.x + z_shift.x, q.y + z_shift.y)
-                })
+                .map(|p| plane.apply(p))
                 .filter(|p| p.is_finite())
                 .collect();
             if pts.len() >= 2 {
@@ -737,7 +785,66 @@ fn emit_entity(
             vertices,
             closed,
             is_3d,
+            elevation,
+            mesh,
         } => {
+            if mesh.as_ref().is_some_and(|m| !m.valid(vertices.len())) {
+                expansion.partial(ent, "invalid mesh topology, skipped");
+                return;
+            }
+            if let Some(&MeshTopology::Grid { m, n, closed_n }) = mesh.as_ref() {
+                // Render each grid line exactly once. The first dimension
+                // advances by n vertices, the second by one.
+                let project =
+                    |i: usize, j: usize| xform.project_point(z_vec, vertices[i * n + j].0);
+                for i in 0..m {
+                    target.push_polyline(PolylinePrim {
+                        points: (0..n).map(|j| project(i, j)).collect(),
+                        closed: closed_n,
+                        color,
+                        lineweight_mm: lw_mm,
+                    });
+                }
+                for j in 0..n {
+                    target.push_polyline(PolylinePrim {
+                        points: (0..m).map(|i| project(i, j)).collect(),
+                        closed: *closed,
+                        color,
+                        lineweight_mm: lw_mm,
+                    });
+                }
+                return;
+            }
+            if let Some(MeshTopology::Polyface(faces)) = mesh {
+                for face in faces {
+                    let count = face.iter().take_while(|&&v| v != 0).count();
+                    if count < 3 {
+                        expansion.partial(ent, "invalid polyface indices");
+                        continue;
+                    }
+                    let lookup = |id: i32| {
+                        vertices
+                            .get((id.unsigned_abs() as usize).saturating_sub(1))
+                            .map(|(p, _)| xform.project_point(z_vec, *p))
+                    };
+                    for i in 0..count {
+                        if face[i] < 0 {
+                            continue;
+                        }
+                        match (lookup(face[i]), lookup(face[(i + 1) % count])) {
+                            (Some(p), Some(q)) if p.is_finite() && q.is_finite() => target
+                                .push_polyline(PolylinePrim {
+                                    points: vec![p, q],
+                                    closed: false,
+                                    color,
+                                    lineweight_mm: lw_mm,
+                                }),
+                            _ => expansion.partial(ent, "invalid polyface index"),
+                        }
+                    }
+                }
+                return;
+            }
             if vertices.len() < 2 {
                 return;
             }
@@ -760,14 +867,10 @@ fn emit_entity(
                     let (p2, _) = vertices[(i + 1) % n];
                     tessellate_bulge_segment(p1.xy(), p2.xy(), b1, &mut local);
                 }
-                let elev = vertices[0].0.z;
-                let z_shift = Point2::new(z_vec.x * elev, z_vec.y * elev);
+                let plane = ocs_tf.at_height(ocs_z, elevation.unwrap_or(vertices[0].0.z));
                 local
                     .into_iter()
-                    .map(|p| {
-                        let q = ocs_tf.apply(p);
-                        Point2::new(q.x + z_shift.x, q.y + z_shift.y)
-                    })
+                    .map(|p| plane.apply(p))
                     .filter(|p| p.is_finite())
                     .collect()
             };
@@ -787,20 +890,20 @@ fn emit_entity(
             start_param,
             end_param,
         } => {
-            let z_shift = Point2::new(z_vec.x * center.z, z_vec.y * center.z);
+            let mut plane = xform.project_plane(z_vec, *major, ext);
+            let c = xform.project_point(z_vec, *center);
+            plane.tx = c.x;
+            plane.ty = c.y;
             let pts: Vec<Point2> = tessellate_ellipse(
-                center.xy(),
-                major.xy(),
+                Point2::new(0.0, 0.0),
+                Point2::new(major.x.hypot(major.y).hypot(major.z), 0.0),
                 *ratio,
                 *start_param,
                 *end_param,
                 true,
             )
             .into_iter()
-            .map(|p| {
-                let q = xform.apply(p);
-                Point2::new(q.x + z_shift.x, q.y + z_shift.y)
-            })
+            .map(|p| plane.apply(p))
             .filter(|p| p.is_finite())
             .collect();
             if pts.len() >= 2 {
@@ -851,8 +954,7 @@ fn emit_entity(
                 if *is_3dface {
                     apply_pt3(xform, z_vec, p)
                 } else {
-                    let q = ocs_tf.apply(p.xy());
-                    Point2::new(q.x + z_vec.x * p.z, q.y + z_vec.y * p.z)
+                    ocs_tf.project_point(ocs_z, p)
                 }
             };
             let ordered: Vec<Point2> = if !is_3dface && points.len() >= 4 {
@@ -887,8 +989,16 @@ fn emit_entity(
         EntityKind::Hatch {
             solid_fill,
             boundaries,
+            elevation,
             ..
         } => {
+            let ocs_tf = ocs_tf.at_height(ocs_z, *elevation);
+            if !solid_fill {
+                expansion.partial(ent, "pattern represented by its outline and tint");
+            }
+            if boundaries.is_empty() {
+                expansion.partial(ent, "no renderable boundary");
+            }
             let mut loops: Vec<Vec<Point2>> = Vec::new();
             for b in boundaries {
                 let mut pts = Vec::new();
@@ -950,8 +1060,8 @@ fn emit_entity(
                                         *center,
                                         *major,
                                         *ratio,
-                                        start_deg.to_radians(),
-                                        end_deg.to_radians(),
+                                        hatch_parameter(*start_deg, *ratio),
+                                        hatch_parameter(*end_deg, *ratio),
                                         *ccw,
                                     );
                                     for p in el {
@@ -1024,6 +1134,9 @@ fn emit_entity(
             attribs,
         } => {
             let blk = doc.find_block(block_name);
+            if blk.is_none_or(|b| b.is_xref()) {
+                expansion.partial(ent, &format!("unresolved or external block '{block_name}'"));
+            }
             let children = blk.map_or(&[][..], |b| b.entities.as_slice());
             if (children.is_empty() && attribs.is_empty()) || !expansion.enter(block_name) {
                 return;
@@ -1047,9 +1160,9 @@ fn emit_entity(
             let mut first = frame
                 .compose(Transform2D::scale(*xscale, *yscale))
                 .compose(Transform2D::translate(-base.x, -base.y));
-            first.tx += z_vec.x * (insert.z - base.z * zscale);
-            first.ty += z_vec.y * (insert.z - base.z * zscale);
-            let child_z_vec = Point2::new(z_vec.x * zscale, z_vec.y * zscale);
+            first.tx += ocs_z.x * (insert.z - base.z * zscale);
+            first.ty += ocs_z.y * (insert.z - base.z * zscale);
+            let child_z_vec = Point2::new(ocs_z.x * zscale, ocs_z.y * zscale);
             'cells: for r in 0..rows {
                 for c in 0..cols {
                     let d = grid.offset(c, r);
@@ -1160,7 +1273,9 @@ fn emit_entity(
             }
         }
         EntityKind::Text(td) => {
-            emit_text_entity(td, ocs_tf, z_vec, color, target);
+            let plane = ocs_tf.compose(Transform2D::rotate_deg(td.rotation_deg));
+            let (rotation, height, wf) = text_metrics(plane, td.height, ent, expansion);
+            emit_text_entity(td, ocs_tf, ocs_z, color, target, (rotation, height, wf));
         }
         EntityKind::MText {
             text,
@@ -1179,17 +1294,13 @@ fn emit_entity(
             if !pos.is_finite() {
                 return;
             }
-            let base_rot = if let Some(xd) = x_dir {
-                if xd.x.hypot(xd.y) > 1e-9 {
-                    xd.y.atan2(xd.x)
-                } else {
-                    rotation_deg.to_radians()
+            let plane = match x_dir {
+                Some(xd) if xd.x.hypot(xd.y).hypot(xd.z) > 1e-9 => {
+                    xform.project_plane(z_vec, *xd, ext)
                 }
-            } else {
-                rotation_deg.to_radians()
+                _ => ocs_tf.compose(Transform2D::rotate_deg(*rotation_deg)),
             };
-            let rot = base_rot + xform.rotation_rad();
-            let h = height.abs().max(0.1) * xform.scale_approx().max(1e-6);
+            let (rot, h, wf) = text_metrics(plane, *height, ent, expansion);
             let (halign, valign) = match attachment {
                 1 => (TextHAlign::Left, TextVAlign::Top),
                 2 => (TextHAlign::Center, TextVAlign::Top),
@@ -1207,13 +1318,52 @@ fn emit_entity(
                 pos,
                 height: h,
                 rotation_rad: rot,
-                width_factor: 1.0,
+                width_factor: wf,
                 halign,
                 valign,
                 color,
             });
         }
+        EntityKind::MultiLeader {
+            lines,
+            text,
+            anchor,
+            height,
+        } => {
+            expansion.partial(
+                ent,
+                "approximate leader paths and text only, arrowheads and styles omitted",
+            );
+            for line in lines {
+                let points = line
+                    .iter()
+                    .map(|p| xform.project_point(z_vec, *p))
+                    .filter(|p| p.is_finite())
+                    .collect();
+                target.push_polyline(PolylinePrim {
+                    points,
+                    closed: false,
+                    color,
+                    lineweight_mm: lw_mm,
+                });
+            }
+            if let Some(p) = anchor.filter(|_| !text.is_empty() && *height > 0.0) {
+                target.push_text(TextPrim {
+                    lines: clean_mtext(text),
+                    pos: xform.project_point(z_vec, p),
+                    height: height * xform.scale_approx(),
+                    rotation_rad: xform.rotation_rad(),
+                    width_factor: 1.0,
+                    halign: TextHAlign::Left,
+                    valign: TextVAlign::Top,
+                    color,
+                });
+            }
+        }
         EntityKind::Leader { vertices } => {
+            if ent.common.dxftype == "MLINE" {
+                expansion.partial(ent, "centerline only, style offsets omitted");
+            }
             let pts: Vec<Point2> = vertices
                 .iter()
                 .map(|p| apply_pt3(xform, z_vec, *p))
@@ -1228,8 +1378,35 @@ fn emit_entity(
                 });
             }
         }
-        EntityKind::Viewport(_) | EntityKind::Other => {}
+        EntityKind::Viewport(_) => {}
+        EntityKind::Other => expansion.partial(ent, "unsupported entity skipped"),
     }
+}
+
+// Split an orthogonal text basis into rotation, height and signed width.
+// Keeping its handedness avoids a 180 degree rotation on a reflected INSERT.
+fn text_metrics(
+    tf: Transform2D,
+    height: f64,
+    ent: &Entity,
+    expansion: &mut Expansion,
+) -> (f64, f64, f64) {
+    let sx = tf.a.hypot(tf.c);
+    let sy = tf.b.hypot(tf.d);
+    let det = tf.a * tf.d - tf.b * tf.c;
+    if sx < 1e-12 || sy < 1e-12 || det.abs() < 1e-9 * sx * sy {
+        expansion.partial(ent, "edge-on text shown at approximate height");
+        return (tf.rotation_rad(), height.abs() * sx.max(sy), 1.0);
+    }
+    if (tf.a * tf.b + tf.c * tf.d).abs() > 1e-7 * sx * sy {
+        expansion.partial(ent, "oblique text projection approximated");
+    }
+    let sign = det.signum();
+    (
+        (tf.c * sign).atan2(tf.a * sign),
+        height.abs() * sy,
+        sign * sx / sy,
+    )
 }
 
 fn emit_text_entity(
@@ -1238,6 +1415,7 @@ fn emit_text_entity(
     z_vec: Point2,
     color: [u8; 3],
     target: &mut PrimTarget<'_>,
+    metrics: (f64, f64, f64),
 ) {
     let cleaned = decode_dxf_text(&td.text);
     if cleaned.trim().is_empty() {
@@ -1252,8 +1430,7 @@ fn emit_text_entity(
     if !pos.is_finite() {
         return;
     }
-    let h = td.height.abs().max(0.1) * ocs_tf.scale_approx().max(1e-6);
-    let rot = td.rotation_deg.to_radians() + ocs_tf.rotation_rad();
+    let (rot, h, wscale) = metrics;
     let halign = match td.halign {
         1 | 4 => TextHAlign::Center,
         2 => TextHAlign::Right,
@@ -1280,7 +1457,7 @@ fn emit_text_entity(
         pos,
         height: h,
         rotation_rad: rot,
-        width_factor: wf,
+        width_factor: wf * wscale,
         halign,
         valign,
         color,
@@ -1306,7 +1483,7 @@ fn text_bbox_corners(
         })
         .fold(0.0f64, f64::max);
     let total_w = max_cols * height * width_factor;
-    let total_h = (lines.len().max(1) as f64) * height * 1.25;
+    let total_h = height * (1.0 + 1.35 * lines.len().saturating_sub(1) as f64);
 
     let x0 = match halign {
         TextHAlign::Left => 0.0,

@@ -1,9 +1,12 @@
 //! Native Rust MCP stdio server with visual feedback queue, lazy upstream proxying, and offline PSD audit.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc, Mutex,
+};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -69,7 +72,11 @@ fn normalize_init_params(raw: Option<Value>) -> Value {
     Value::Object(obj)
 }
 
+// Keep a separate token per request. A late cancellation for a finished ID
+// must not poison a later request, including after an upstream restart.
+type Pending = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
 struct IncomingMsg {
+    cancelled: Arc<AtomicBool>,
     msg: Value,
     enqueued_at: Instant,
 }
@@ -83,6 +90,7 @@ pub struct McpServer {
     upstream_has_inspect: bool,
     native_inspect_enabled: bool,
     renderer: FrameRenderer,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl McpServer {
@@ -100,6 +108,7 @@ impl McpServer {
             upstream_has_inspect: false,
             native_inspect_enabled: false,
             renderer: FrameRenderer::new(),
+            cancelled: Arc::default(),
         }
     }
 
@@ -153,10 +162,11 @@ impl McpServer {
         raw_passthrough_init: bool,
     ) -> Result<Value, UpstreamErr> {
         let res = {
+            let cancelled = self.cancelled.clone();
             let up = self
                 .ensure_upstream(raw_passthrough_init)
                 .map_err(UpstreamErr::Transport)?;
-            up.request_with_timeout(method, params, timeout)
+            up.request_with_timeout(method, params, timeout, &cancelled)
         };
         match res {
             Ok(v) => Ok(v),
@@ -601,24 +611,95 @@ impl McpServer {
     }
 }
 
-pub fn run_mcp_stdio(cfg: McpConfig) -> Result<(), String> {
-    let (tx, rx) = mpsc::channel::<IncomingMsg>();
+// Keep one complete JSON-RPC line per lock across the reader and both workers.
+fn write_response(response: &Value) -> Result<(), String> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "{response}").map_err(|e| format!("stdout write error: {e}"))?;
+    out.flush().map_err(|e| format!("stdout flush error: {e}"))
+}
 
-    // Dedicated stdin reader thread stamps arrival times accurately for the 30s canvas queue guard.
-    let reader_handle = thread::spawn(move || -> Result<(), String> {
-        let stdin = io::stdin();
-        for line_res in stdin.lock().lines() {
+fn serve_queue(
+    cfg: McpConfig,
+    rx: mpsc::Receiver<IncomingMsg>,
+    pending: Pending,
+) -> Result<(), String> {
+    let mut server = McpServer::new(cfg);
+    for incoming in rx {
+        let Some(id) = incoming.msg.get("id") else {
+            server.handle_notification(&incoming.msg);
+            continue;
+        };
+        let key = id.to_string();
+        server.cancelled = incoming.cancelled;
+        let response = if server.cancelled.load(Ordering::Acquire) {
+            None
+        } else {
+            server.handle_request(incoming.msg, incoming.enqueued_at)
+        };
+        let mut requests = pending.lock().unwrap();
+        if requests
+            .get(&key)
+            .is_some_and(|flag| Arc::ptr_eq(flag, &server.cancelled))
+        {
+            requests.remove(&key);
+        }
+        drop(requests);
+        if server.cancelled.load(Ordering::Acquire) {
+            server.renderer.clear();
+            continue;
+        }
+        if let Some(resp) = response {
+            write_response(&resp)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn run_mcp_stdio(cfg: McpConfig) -> Result<(), String> {
+    let (canvas_tx, canvas_rx) = mpsc::channel::<IncomingMsg>();
+    let (audit_tx, audit_rx) = mpsc::channel::<IncomingMsg>();
+    let pending = Pending::default();
+    let requests = pending.clone();
+    let enhanced = cfg.visual_enabled;
+    let reader = thread::spawn(move || -> Result<(), String> {
+        for line_res in io::stdin().lock().lines() {
             let line = line_res.map_err(|e| format!("stdin read error: {e}"))?;
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+            let Ok(msg) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
+            let method = msg.get("method").and_then(Value::as_str);
+            if method == Some("notifications/cancelled") && msg.get("id").is_none() {
+                if let Some(id) = msg.pointer("/params/requestId") {
+                    if let Some(flag) = requests.lock().unwrap().get(&id.to_string()) {
+                        flag.store(true, Ordering::Release);
+                    }
+                }
+                continue;
+            }
+            let cancelled = Arc::new(AtomicBool::new(false));
+            if let Some(id) = msg.get("id") {
+                let mut pending = requests.lock().unwrap();
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    pending.entry(id.to_string())
+                {
+                    entry.insert(cancelled.clone());
+                } else {
+                    drop(pending);
+                    write_response(&json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "error": {"code": -32600, "message": "Duplicate pending request ID"}
+                    }))?;
+                    continue;
+                }
+            }
+            let offline = enhanced
+                && method == Some("tools/call")
+                && msg.pointer("/params/name").and_then(Value::as_str) == Some(AUDIT_PSD_TOOL);
+            let tx = if offline { &audit_tx } else { &canvas_tx };
             if tx
                 .send(IncomingMsg {
                     msg,
+                    cancelled,
                     enqueued_at: Instant::now(),
                 })
                 .is_err()
@@ -628,26 +709,11 @@ pub fn run_mcp_stdio(cfg: McpConfig) -> Result<(), String> {
         }
         Ok(())
     });
-
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
-    let mut server = McpServer::new(cfg);
-
-    for incoming in rx {
-        if incoming.msg.get("id").is_none() {
-            server.handle_notification(&incoming.msg);
-            continue;
-        }
-        if let Some(resp) = server.handle_request(incoming.msg, incoming.enqueued_at) {
-            writeln!(out, "{resp}").map_err(|e| format!("stdout write error: {e}"))?;
-            out.flush()
-                .map_err(|e| format!("stdout flush error: {e}"))?;
-        }
-    }
-
-    // Ensure reader thread cleanly finished.
-    match reader_handle.join() {
-        Ok(res) => res,
-        Err(_) => Err("stdin reader thread panicked".into()),
-    }
+    // Serialize disk audits separately. They never touch the upstream or the canvas cache.
+    let audit_cfg = cfg.clone();
+    let audit_pending = pending.clone();
+    let audit = thread::spawn(move || serve_queue(audit_cfg, audit_rx, audit_pending));
+    serve_queue(cfg, canvas_rx, pending)?;
+    audit.join().map_err(|_| "audit thread panicked")??;
+    reader.join().map_err(|_| "stdin reader thread panicked")?
 }

@@ -9,10 +9,15 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from importlib.util import find_spec, module_from_spec, spec_from_file_location
 from pathlib import Path
 from unittest.mock import patch
+
+from rust_checks import AC_MODES, AC_NATIVE, bind_ac_tools
+
+setUpModule = bind_ac_tools
 
 CLI = Path(__file__).resolve().parents[1] / "skills/agent-creator-mac/scripts/psd_audit.py"
 
@@ -44,6 +49,57 @@ class PsdAuditTest(unittest.TestCase):
                                 capture_output=True, text=True,
                                 env={**os.environ, "AC_TOOLS_DISABLE": "1"})
         return result.returncode, json.loads(result.stdout)
+
+    def test_real_artboard_and_zero_fill_with_and_without_stroke(self):
+        from psd_tools import PSDImage
+        from psd_tools.constants import Tag
+        from psd_tools.psd.descriptor import Bool, Descriptor, DescriptorBlock, Double, String
+
+        for style, expected_code in ((None, 1), (False, 1), (True, 0)):
+            path = self.build("画板.psd", {"内容": ["标题", "图纸"]})
+            psd = PSDImage.open(path)
+            rect = Descriptor(classID=b"Rct1")
+            for side, n in zip((b"Left", b"Top ", b"Rght", b"Btom"), (0, 0, 200, 300)):
+                rect[side] = Double(n)
+            psd[0].tagged_blocks.set_data(Tag.ARTBOARD_DATA1, items={b"artboardRect":rect}, classID=b"artb")
+            tagged = psd[0][0].tagged_blocks
+            text = DescriptorBlock(items={b"Txt ":String("主入口")}, classID=b"TxLr")
+            tagged.set_data(Tag.TYPE_TOOL_OBJECT_SETTING, text_version=50, text_data=text, right=20, bottom=20)
+            tagged.set_data(Tag.BLEND_FILL_OPACITY, 0)
+            if style is not None:
+                fx = Descriptor(items={b"enab": Bool(style), b"present":Bool(True)}, classID=b"FrFX")
+                tagged.set_data(Tag.OBJECT_BASED_EFFECTS_LAYER_INFO,
+                                items={b"masterFXSwitch":Bool(True), b"FrFX":fx})
+            with path.open("wb") as stream:
+                psd._record.write(stream)
+            self.assertEqual(PSDImage.open(path)[0].kind, "artboard")
+            for disabled in AC_MODES:
+                result = subprocess.run(
+                    [sys.executable, str(CLI), str(path), "--expected-text", str(self.checklist("主入口")), "--json"],
+                    capture_output=True, text=True, env=dict(os.environ, AC_TOOLS_DISABLE=disabled))
+                self.assertEqual(result.returncode, expected_code, (style, disabled, result))
+                report = json.loads(result.stdout)
+                self.assertEqual(report["counts"]["adjustments"], 0)
+                self.assertEqual(report["audit_scope"], "layer_inventory_and_min_container")
+                self.assertTrue(report["photoshop_reopen_required"])
+                self.assertTrue(any("填充为零" in w for w in report["warn"]))
+
+    def test_fallback_checks_composite_truncation_and_zip_stream_end(self):
+        from psd_tools import PSDImage
+        path = self.build("合成图.psd", {"内容": ["图纸", "标题"]})
+        psd = PSDImage.open(path)
+        raw = psd._record.image_data.data
+        self.assertEqual(int(psd._record.image_data.compression), 0)
+        prefix = path.read_bytes()[:-len(raw)-2]
+        valid = zlib.compress(raw)
+        for method, payload, expected in (
+            (0, raw[:-1], 2), (1, _build_rle_image_data(1, 3, 200, 300)[2:-1], 2),
+            (2, valid[:-1], 2), (3, zlib.compress(b"x"), 2), (2, valid, 1),
+        ):
+            path.write_bytes(prefix + struct.pack(">H", method) + payload)
+            result = subprocess.run([sys.executable, str(CLI), str(path)], text=True, capture_output=True,
+                                    env=dict(os.environ, AC_TOOLS_DISABLE="1"))
+            self.assertEqual(result.returncode, expected, result)
 
     def test_flattened_psd_fails(self):
         from PIL import Image
@@ -374,6 +430,7 @@ def _build_binary_psd(
     return header + color_data + img_res + layer_section + composite
 
 
+@unittest.skipUnless(AC_NATIVE, "requires current ac-tools build")
 class NativePsdAuditTest(unittest.TestCase):
     """Run real binary PSD (v1) and PSB (v2) audits via ac-tools with zero psd-tools dependency."""
 
@@ -429,6 +486,16 @@ class NativePsdAuditTest(unittest.TestCase):
             {"name": "平面线稿"},
             {"name": "技术图纸", "divider": 1, "bounds": (0, 0, 0, 0)},
         ]
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires FIFO support")
+    def test_nonregular_psd_and_checklist_do_not_block(self):
+        fifo = self.root / "pipe"
+        os.mkfifo(fifo)
+        for disabled in AC_MODES:
+            for args in ([fifo], [self.root / "board", "--expected-text", fifo]):
+                result = subprocess.run([sys.executable, str(CLI), *args], capture_output=True,
+                                        env=dict(os.environ, AC_TOOLS_DISABLE=disabled), timeout=5)
+                self.assertEqual(result.returncode, 2)
 
     def test_flattened_psd_fails_without_psd_tools(self):
         path = self.root / "展板_拼合.psd"

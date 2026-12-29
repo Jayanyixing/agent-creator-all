@@ -7,7 +7,7 @@ pub mod svg;
 
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde_json::{json, Map, Value};
 
@@ -60,7 +60,8 @@ fn preview_inner(
     output_path: &str,
     opts: &PreviewOptions,
 ) -> Result<Value, DxfLoadError> {
-    let src = Path::new(dxf_path);
+    let expanded = crate::accore::expand_path(dxf_path);
+    let src = expanded.as_path();
     if !src.is_file() {
         return Err(DxfLoadError::simple(format!(
             "DXF file not found: {dxf_path}"

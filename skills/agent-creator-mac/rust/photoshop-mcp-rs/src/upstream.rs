@@ -4,6 +4,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -143,7 +144,12 @@ impl UpstreamClient {
     ) -> Result<Self, String> {
         let mut client = Self::spawn_raw(upstream_path, node_override)?;
         client
-            .request_with_timeout("initialize", Some(init_params.clone()), handshake_timeout)
+            .request_with_timeout(
+                "initialize",
+                Some(init_params.clone()),
+                handshake_timeout,
+                &AtomicBool::new(false),
+            )
             .map_err(|e| e.message().to_string())?;
         client
             .notify("notifications/initialized", None)
@@ -169,6 +175,7 @@ impl UpstreamClient {
         method: &str,
         params: Option<Value>,
         timeout: Duration,
+        cancelled: &AtomicBool,
     ) -> Result<Value, UpstreamErr> {
         let id = format!("ps_rs_{}", self.next_id);
         self.next_id += 1;
@@ -177,14 +184,29 @@ impl UpstreamClient {
         } else {
             json!({ "jsonrpc": "2.0", "id": id, "method": method })
         };
+        if cancelled.load(Ordering::Acquire) {
+            return Err(UpstreamErr::Rpc {
+                code: -32800,
+                message: "Cancelled before dispatch".into(),
+            });
+        }
         writeln!(self.stdin, "{msg}")
             .map_err(|e| UpstreamErr::Transport(format!("Upstream write failed: {e}")))?;
         self.stdin
             .flush()
             .map_err(|e| UpstreamErr::Transport(format!("Upstream flush failed: {e}")))?;
 
-        let deadline = Instant::now() + timeout;
+        let mut deadline = Instant::now() + timeout;
+        let mut notified = false;
         loop {
+            if !notified && cancelled.load(Ordering::Acquire) && method != "initialize" {
+                // This is the active subrequest's wire ID, not the caller's ID.
+                self.notify("notifications/cancelled", Some(json!({"requestId":id})))?;
+                notified = true;
+                // A cancelled server need not send a reply. If it stays silent,
+                // discard the uncertain child without replaying anything.
+                deadline = deadline.min(Instant::now() + Duration::from_millis(500));
+            }
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 return Err(UpstreamErr::Transport(format!(
@@ -192,15 +214,10 @@ impl UpstreamClient {
                     timeout.as_millis()
                 )));
             }
-            let raw = match self.rx.recv_timeout(rem) {
+            let raw = match self.rx.recv_timeout(rem.min(Duration::from_millis(20))) {
                 Ok(Ok(line)) => line,
                 Ok(Err(e)) => return Err(UpstreamErr::Transport(e)),
-                Err(RecvTimeoutError::Timeout) => {
-                    return Err(UpstreamErr::Transport(format!(
-                        "Upstream photoshop-mcp timed out after {}ms on '{method}'",
-                        timeout.as_millis()
-                    )));
-                }
+                Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => {
                     return Err(UpstreamErr::Transport(
                         "Upstream photoshop-mcp process exited unexpectedly".into(),

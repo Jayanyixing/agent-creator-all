@@ -1,11 +1,11 @@
 use indexmap::IndexMap;
-use serde::Serialize;
+use serde::{de, Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use tempfile::NamedTempFile;
 
@@ -21,6 +21,68 @@ struct FileEntry {
 struct ReceiptDocument {
     schema_version: i64,
     files: IndexMap<String, FileEntry>,
+}
+
+// serde_json::Value normally keeps only the last occurrence of an object key.
+// Check decoded keys (including Unicode escapes) before any insertion.
+struct UniqueJson(Value);
+
+impl<'de> Deserialize<'de> for UniqueJson {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> de::Visitor<'de> for Visitor {
+            type Value = UniqueJson;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON value with unique object keys")
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(
+                self,
+                mut input: A,
+            ) -> Result<UniqueJson, A::Error> {
+                let mut object = Map::new();
+                while let Some(key) = input.next_key::<String>()? {
+                    if object.contains_key(&key) {
+                        return Err(de::Error::custom(format!(
+                            "Duplicate version record key: {key}"
+                        )));
+                    }
+                    object.insert(key, input.next_value::<UniqueJson>()?.0);
+                }
+                Ok(UniqueJson(Value::Object(object)))
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(
+                self,
+                mut input: A,
+            ) -> Result<UniqueJson, A::Error> {
+                let mut array = Vec::new();
+                while let Some(item) = input.next_element::<UniqueJson>()? {
+                    array.push(item.0);
+                }
+                Ok(UniqueJson(Value::Array(array)))
+            }
+            fn visit_str<E>(self, value: &str) -> Result<UniqueJson, E> {
+                Ok(UniqueJson(value.into()))
+            }
+            fn visit_bool<E>(self, value: bool) -> Result<UniqueJson, E> {
+                Ok(UniqueJson(value.into()))
+            }
+            fn visit_i64<E>(self, value: i64) -> Result<UniqueJson, E> {
+                Ok(UniqueJson(value.into()))
+            }
+            fn visit_u64<E>(self, value: u64) -> Result<UniqueJson, E> {
+                Ok(UniqueJson(value.into()))
+            }
+            fn visit_f64<E>(self, value: f64) -> Result<UniqueJson, E> {
+                Ok(UniqueJson(value.into()))
+            }
+            fn visit_unit<E>(self) -> Result<UniqueJson, E> {
+                Ok(UniqueJson(Value::Null))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
 }
 
 #[derive(Debug)]
@@ -134,22 +196,45 @@ fn same_stat(a: &fs::Metadata, b: &fs::Metadata) -> bool {
         && a.ctime_nsec() == b.ctime_nsec()
 }
 
-fn hash_regular_file(path: &Path) -> Result<String, HashError> {
-    let meta = fs::metadata(path).map_err(|e| {
-        if e.kind() == ErrorKind::NotFound {
-            HashError::NotFound
-        } else {
-            HashError::Other(e.to_string())
-        }
-    })?;
-    if (meta.mode() & u32::from(libc::S_IFMT)) != u32::from(libc::S_IFREG) {
-        return Err(HashError::Other(format!(
+// Resolve directory aliases (including /tmp -> /private/tmp) before computing
+// relative names, while preserving the reviewed leaf if it is a symlink.
+fn physical_parent_path(path: &Path) -> Result<PathBuf, String> {
+    let leaf = path
+        .file_name()
+        .ok_or_else(|| format!("Invalid path: {}", path.display()))?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    Ok(fs::canonicalize(parent)
+        .map_err(|e| e.to_string())?
+        .join(leaf))
+}
+
+fn open_regular(path: &Path) -> std::io::Result<File> {
+    let initial = fs::metadata(path)?;
+    if !initial.is_file() {
+        return Err(std::io::Error::other(format!(
             "Expected a regular file: {}",
             path.display()
         )));
     }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let opened = file.metadata()?;
+    if !opened.is_file() || !same_stat(&initial, &opened) {
+        return Err(std::io::Error::other(format!(
+            "File changed while opening: {}",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
 
-    let mut file = File::open(path).map_err(|e| {
+fn hash_regular_file(path: &Path, root: Option<&Path>) -> Result<String, HashError> {
+    let mut file = open_regular(path).map_err(|e| {
         if e.kind() == ErrorKind::NotFound {
             HashError::NotFound
         } else {
@@ -159,11 +244,15 @@ fn hash_regular_file(path: &Path) -> Result<String, HashError> {
     let start = file
         .metadata()
         .map_err(|e| HashError::Other(e.to_string()))?;
-    if (start.mode() & u32::from(libc::S_IFMT)) != u32::from(libc::S_IFREG) {
-        return Err(HashError::Other(format!(
-            "Expected a regular file: {}",
-            path.display()
-        )));
+    if let Some(root) = root {
+        let resolved = fs::canonicalize(path).map_err(|e| HashError::Other(e.to_string()))?;
+        let current = fs::metadata(&resolved).map_err(|e| HashError::Other(e.to_string()))?;
+        if !resolved.starts_with(root) || !same_stat(&start, &current) {
+            return Err(HashError::Other(format!(
+                "Artifact outside root or changed: {}",
+                path.display()
+            )));
+        }
     }
 
     let mut hasher = Sha256::new();
@@ -189,9 +278,9 @@ fn hash_regular_file(path: &Path) -> Result<String, HashError> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-fn hash_many_parallel(paths: &[PathBuf]) -> Vec<Result<String, HashError>> {
+fn hash_many_parallel(paths: &[PathBuf], root: Option<&Path>) -> Vec<Result<String, HashError>> {
     if paths.len() <= 1 {
-        return paths.iter().map(|p| hash_regular_file(p)).collect();
+        return paths.iter().map(|p| hash_regular_file(p, root)).collect();
     }
     let max_threads = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -211,7 +300,7 @@ fn hash_many_parallel(paths: &[PathBuf]) -> Vec<Result<String, HashError>> {
                 chunk
                     .iter()
                     .enumerate()
-                    .map(|(offset, p)| (start_idx + offset, hash_regular_file(p)))
+                    .map(|(offset, p)| (start_idx + offset, hash_regular_file(p, root)))
                     .collect::<Vec<_>>()
             }));
         }
@@ -243,7 +332,7 @@ fn record_cmd(receipt_str: &str, reviews: &[(String, String)]) -> (Value, u8) {
 
 fn record_impl(receipt_str: &str, reviews: &[(String, String)]) -> Result<Value, String> {
     let receipt_path = Path::new(receipt_str);
-    let receipt_abs = absolute_lexical(receipt_path)?;
+    let receipt_abs = physical_parent_path(receipt_path)?;
     let receipt_parent = receipt_abs
         .parent()
         .ok_or_else(|| format!("Invalid receipt path: {receipt_str}"))?;
@@ -252,19 +341,22 @@ fn record_impl(receipt_str: &str, reviews: &[(String, String)]) -> Result<Value,
 
     let mut planned: Vec<(String, String, PathBuf)> = Vec::with_capacity(reviews.len());
     let mut seen_names: HashSet<String> = HashSet::new();
+    let mut identities = HashSet::new();
 
     for (filename, scope) in reviews {
-        let path_abs = absolute_lexical(Path::new(filename))?;
+        let path_abs = physical_parent_path(Path::new(filename))?;
         let name = relpath(&path_abs, receipt_parent);
         let path_resolved = resolve_best_effort(&path_abs);
-        let same_inode = match (&receipt_meta, fs::metadata(&path_abs).ok()) {
-            (Some(rm), Some(pm)) => rm.dev() == pm.dev() && rm.ino() == pm.ino(),
-            _ => false,
-        };
+        let meta = fs::metadata(&path_abs).map_err(|e| e.to_string())?;
+        let identity = (meta.dev(), meta.ino());
+        let same_inode = receipt_meta
+            .as_ref()
+            .is_some_and(|r| (r.dev(), r.ino()) == identity);
         if scope.trim().is_empty()
             || seen_names.contains(&name)
             || path_resolved == receipt_resolved
             || same_inode
+            || !identities.insert(identity)
         {
             return Err(format!(
                 "Each distinct artifact needs a review scope: {filename}"
@@ -275,7 +367,7 @@ fn record_impl(receipt_str: &str, reviews: &[(String, String)]) -> Result<Value,
     }
 
     let hash_paths: Vec<PathBuf> = planned.iter().map(|(_, _, p)| p.clone()).collect();
-    let hashes = hash_many_parallel(&hash_paths);
+    let hashes = hash_many_parallel(&hash_paths, None);
 
     let mut files: IndexMap<String, FileEntry> = IndexMap::with_capacity(planned.len());
     for ((name, scope, path_abs), res) in planned.into_iter().zip(hashes) {
@@ -336,8 +428,8 @@ fn record_impl(receipt_str: &str, reviews: &[(String, String)]) -> Result<Value,
     Ok(Value::Object(out))
 }
 
-fn verify_cmd(receipt_str: &str) -> (Value, u8) {
-    match verify_impl(receipt_str) {
+fn verify_cmd(receipt_str: &str, root: Option<&Path>) -> (Value, u8) {
+    match verify_impl(receipt_str, root) {
         Ok((val, code)) => (val, code),
         Err(reason) => {
             let mut m = Map::new();
@@ -348,15 +440,28 @@ fn verify_cmd(receipt_str: &str) -> (Value, u8) {
     }
 }
 
-fn verify_impl(receipt_str: &str) -> Result<(Value, u8), String> {
+fn verify_impl(receipt_str: &str, root: Option<&Path>) -> Result<(Value, u8), String> {
     let receipt_path = Path::new(receipt_str);
-    let receipt_abs = absolute_lexical(receipt_path)?;
+    let receipt_abs = physical_parent_path(receipt_path)?;
     let receipt_parent = receipt_abs
         .parent()
         .ok_or_else(|| format!("Invalid receipt path: {receipt_str}"))?;
 
-    let raw = fs::read_to_string(&receipt_abs).map_err(|e| e.to_string())?;
-    let document: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let root = root
+        .map(fs::canonicalize)
+        .transpose()
+        .map_err(|e| format!("Invalid root: {e}"))?;
+    if root.as_ref().is_some_and(|p| !p.is_dir()) {
+        return Err("Expected a directory for --root".into());
+    }
+    let mut receipt = open_regular(&receipt_abs).map_err(|e| e.to_string())?;
+    let receipt_meta = receipt.metadata().map_err(|e| e.to_string())?;
+    let mut identities = HashSet::from([(receipt_meta.dev(), receipt_meta.ino())]);
+    let mut raw = String::new();
+    receipt
+        .read_to_string(&mut raw)
+        .map_err(|e| e.to_string())?;
+    let UniqueJson(document) = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
 
     let obj = document
         .as_object()
@@ -387,16 +492,34 @@ fn verify_impl(receipt_str: &str) -> Result<(Value, u8), String> {
         {
             return Err(format!("Invalid version entry: {name}"));
         }
+        let candidate = receipt_parent.join(name);
+        // Trusted project receipts can refer to sibling directories. With an explicit
+        // boundary, preflight every resolved artifact before reading any of them.
+        if let Some(root) = &root {
+            let resolved = match fs::canonicalize(&candidate) {
+                Ok(real) => real,
+                Err(e) if e.kind() == ErrorKind::NotFound => resolve_best_effort(&candidate),
+                Err(e) => return Err(e.to_string()),
+            };
+            if !resolved.starts_with(root) {
+                return Err(format!("Artifact outside root: {name}"));
+            }
+        }
+        if let Ok(meta) = fs::metadata(&candidate) {
+            if !identities.insert((meta.dev(), meta.ino())) {
+                return Err(format!("Duplicate artifact or receipt alias: {name}"));
+            }
+        }
         entries.push((
             name.clone(),
             scope.unwrap().to_string(),
             sha256.unwrap().to_string(),
-            receipt_parent.join(name),
+            candidate,
         ));
     }
 
     let hash_paths: Vec<PathBuf> = entries.iter().map(|(_, _, _, p)| p.clone()).collect();
-    let hashes = hash_many_parallel(&hash_paths);
+    let hashes = hash_many_parallel(&hash_paths, root.as_deref());
 
     let mut results = Vec::with_capacity(entries.len());
     let mut states = HashSet::new();
@@ -523,6 +646,7 @@ pub fn run(args: &[String]) -> u8 {
             code
         }
         "verify" => {
+            let mut root = None;
             let mut receipt: Option<String> = None;
             let mut i = 1;
             let mut positional_only = false;
@@ -535,8 +659,25 @@ pub fn run(args: &[String]) -> u8 {
                         continue;
                     }
                     if a == "-h" || a == "--help" {
-                        println!("usage: ac-tools delivery-version verify receipt");
+                        println!(
+                            "usage: ac-tools delivery-version verify receipt [--root PROJECT_DIR]"
+                        );
                         return 0;
+                    }
+                    if a == "--root" || a.starts_with("--root=") {
+                        let value = if let Some(value) = a.strip_prefix("--root=") {
+                            value
+                        } else {
+                            i += 1;
+                            let Some(value) = args.get(i).filter(|v| !v.starts_with('-')) else {
+                                eprintln!("delivery-version verify: --root requires a directory");
+                                return 2;
+                            };
+                            value.as_str()
+                        };
+                        root = Some(Path::new(value));
+                        i += 1;
+                        continue;
                     }
                     if a.starts_with('-') {
                         eprintln!("delivery-version verify: error: unrecognized arguments: {a}");
@@ -557,7 +698,7 @@ pub fn run(args: &[String]) -> u8 {
                 );
                 return 2;
             };
-            let (val, code) = verify_cmd(&receipt);
+            let (val, code) = verify_cmd(&receipt, root);
             println!("{}", serde_json::to_string_pretty(&val).unwrap());
             code
         }
@@ -618,18 +759,29 @@ mod tests {
         let moved = dir.path().join("moved");
         fs::rename(&proj, &moved).unwrap();
         let moved_receipt = moved.join("复核.json");
-        let (v1, c1) = verify_cmd(moved_receipt.to_str().unwrap());
+        let (v1, c1) = verify_cmd(moved_receipt.to_str().unwrap(), None);
         assert_eq!(c1, 0);
         assert_eq!(v1["status"], "matched");
 
         // Modify + delete detection
         fs::write(moved.join("平面.pdf"), b"replotted").unwrap();
         fs::remove_file(moved.join("平面.dwg")).unwrap();
-        let (v2, c2) = verify_cmd(moved_receipt.to_str().unwrap());
+        let (v2, c2) = verify_cmd(moved_receipt.to_str().unwrap(), None);
         assert_eq!(c2, 1);
         assert_eq!(v2["status"], "mismatch");
         assert_eq!(v2["files"][0]["status"], "missing");
         assert_eq!(v2["files"][1]["status"], "changed");
+    }
+
+    #[test]
+    fn duplicate_json_keys_are_rejected_before_mapping() {
+        for raw in [
+            r#"{"files":{}, "files":{}}"#,
+            r#"{"files":{"a.pdf":{}, "\u0061.pdf":{}}}"#,
+            r#"{"files":{"a.pdf":{"scope":"first","scope":"last"}}}"#,
+        ] {
+            assert!(serde_json::from_str::<UniqueJson>(raw).is_err());
+        }
     }
 
     #[test]
@@ -648,7 +800,7 @@ mod tests {
         assert!(!receipt.exists());
 
         fs::write(&receipt, r#"{"schema_version": 1.0, "files": {"a": {"scope":"x","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}}}"#).unwrap();
-        let (v2, c2) = verify_cmd(receipt.to_str().unwrap());
+        let (v2, c2) = verify_cmd(receipt.to_str().unwrap(), None);
         assert_eq!(c2, 2);
         assert_eq!(v2["status"], "pending");
     }

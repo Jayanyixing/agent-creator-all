@@ -136,39 +136,65 @@ impl Transform2D {
         self.c.atan2(self.a)
     }
 
-    /// Build a 2D OCS->WCS projection transform using the DXF Arbitrary Axis Algorithm.
-    pub fn from_ocs_extrusion(ext: Point3) -> Self {
-        let len = (ext.x * ext.x + ext.y * ext.y + ext.z * ext.z).sqrt();
-        if len < 1e-12 {
-            return Self::IDENTITY;
+    /// Compose the full object-coordinate basis with the parent projection.
+    /// Projecting to the XY plane first loses the vertical axis in elevations.
+    pub fn project_ocs(self, z: Point2, ext: Point3) -> (Self, Point2) {
+        if ext.x == 0.0 && ext.y == 0.0 && ext.z >= 0.0 {
+            return (self, z);
         }
-        let az = [ext.x / len, ext.y / len, ext.z / len];
-        // Fast path for standard +Z extrusion
-        if (az[2] - 1.0).abs() < 1e-9 && az[0].abs() < 1e-9 && az[1].abs() < 1e-9 {
-            return Self::IDENTITY;
-        }
-        // Fast path for mirrored -Z extrusion
-        if (az[2] + 1.0).abs() < 1e-9 && az[0].abs() < 1e-9 && az[1].abs() < 1e-9 {
-            return Self::scale(-1.0, 1.0);
-        }
-        const THRESHOLD: f64 = 1.0 / 64.0;
-        let wy = [0.0, 1.0, 0.0];
-        let wz = [0.0, 0.0, 1.0];
-        let ref_axis = if az[0].abs() < THRESHOLD && az[1].abs() < THRESHOLD {
-            wy
+        let normal = normalize3([ext.x, ext.y, ext.z]);
+        let reference = if normal[0].abs() < 1.0 / 64.0 && normal[1].abs() < 1.0 / 64.0 {
+            [0.0, 1.0, 0.0]
         } else {
-            wz
+            [0.0, 0.0, 1.0]
         };
-        let ax = normalize3(cross3(ref_axis, az));
-        let ay = normalize3(cross3(az, ax));
+        let x = normalize3(cross3(reference, normal));
+        let y = cross3(normal, x);
+        self.project_axes(z, x, y, normal)
+    }
+
+    fn project_axes(self, z: Point2, x: [f64; 3], y: [f64; 3], normal: [f64; 3]) -> (Self, Point2) {
+        let project = |v: [f64; 3]| {
+            Point2::new(
+                self.a * v[0] + self.b * v[1] + z.x * v[2],
+                self.c * v[0] + self.d * v[1] + z.y * v[2],
+            )
+        };
+        let x = project(x);
+        let y = project(y);
+        (
+            Self {
+                a: x.x,
+                b: y.x,
+                c: x.y,
+                d: y.y,
+                ..self
+            },
+            project(normal),
+        )
+    }
+
+    pub fn project_plane(self, z: Point2, major: Point3, ext: Point3) -> Self {
+        let normal = normalize3([ext.x, ext.y, ext.z]);
+        let x = normalize3([major.x, major.y, major.z]);
+        self.project_axes(z, x, normalize3(cross3(normal, x)), normal)
+            .0
+    }
+
+    pub fn at_height(self, z: Point2, h: f64) -> Self {
         Self {
-            a: ax[0],
-            b: ay[0],
-            c: ax[1],
-            d: ay[1],
-            tx: 0.0,
-            ty: 0.0,
+            tx: self.tx + z.x * h,
+            ty: self.ty + z.y * h,
+            ..self
         }
+    }
+
+    pub fn project_point(self, z: Point2, p: Point3) -> Point2 {
+        self.at_height(z, p.z).apply(p.xy())
+    }
+
+    pub fn from_ocs_extrusion(ext: Point3) -> Self {
+        Self::IDENTITY.project_ocs(Point2::new(0.0, 0.0), ext).0
     }
 }
 
@@ -191,27 +217,14 @@ fn normalize3(v: [f64; 3]) -> [f64; 3] {
 
 /// Convert a 3D point in OCS to WCS XY using DXF Arbitrary Axis Algorithm.
 pub fn ocs_point_to_wcs_2d(p: Point3, ext: Point3) -> Point2 {
-    let len = (ext.x * ext.x + ext.y * ext.y + ext.z * ext.z).sqrt();
-    if len < 1e-12 || ((ext.z / len - 1.0).abs() < 1e-9 && ext.x.abs() < 1e-9 && ext.y.abs() < 1e-9)
-    {
-        return Point2::new(p.x, p.y);
-    }
-    let az = [ext.x / len, ext.y / len, ext.z / len];
-    if (az[2] + 1.0).abs() < 1e-9 && az[0].abs() < 1e-9 && az[1].abs() < 1e-9 {
-        return Point2::new(-p.x, p.y);
-    }
-    const THRESHOLD: f64 = 1.0 / 64.0;
-    let ref_axis = if az[0].abs() < THRESHOLD && az[1].abs() < THRESHOLD {
-        [0.0, 1.0, 0.0]
-    } else {
-        [0.0, 0.0, 1.0]
-    };
-    let ax = normalize3(cross3(ref_axis, az));
-    let ay = normalize3(cross3(az, ax));
-    Point2::new(
-        ax[0] * p.x + ay[0] * p.y + az[0] * p.z,
-        ax[1] * p.x + ay[1] * p.y + az[1] * p.z,
-    )
+    let (tf, z) = Transform2D::IDENTITY.project_ocs(Point2::new(0.0, 0.0), ext);
+    tf.project_point(z, p)
+}
+
+/// HATCH elliptical edges carry geometric angles, not ellipse parameters.
+pub fn hatch_parameter(angle_deg: f64, ratio: f64) -> f64 {
+    let angle = angle_deg.to_radians();
+    angle.sin().atan2(ratio * angle.cos())
 }
 
 /// Tessellate a single bulge segment from `p1` to `p2` (appending points AFTER `p1`, ending at `p2`).
@@ -512,7 +525,7 @@ pub fn decode_dxf_text(raw: &str) -> String {
 }
 
 /// Decode `\U+XXXX` DXF Unicode escapes.
-fn decode_unicode_escapes(raw: &str) -> String {
+pub(crate) fn decode_unicode_escapes(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let bytes = raw.as_bytes();
     let mut i = 0;

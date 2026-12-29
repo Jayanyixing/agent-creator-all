@@ -14,6 +14,10 @@ try:
 except ImportError:
     ezdxf = None
 
+from rust_checks import AC_NATIVE, bind_ac_tools
+
+setUpModule = bind_ac_tools
+
 CLI = Path(__file__).resolve().parents[1] / "skills/agent-creator-mac/scripts/dxf_qa.py"
 
 
@@ -59,6 +63,33 @@ class DxfQaTest(unittest.TestCase):
         p = self.root / "rules.json"
         p.write_text(json.dumps(self.rules, ensure_ascii=False), encoding="utf-8")
         return p
+
+    def test_chinese_names_text_and_encoding_controls(self):
+        # R2000 with an ANSI_1252 codepage exports Chinese as DXF Unicode escapes.
+        for version, encoding, layer, eol, bom in [
+                ("R2000", "cp1252", "轴线", b"\n", b""),
+                ("R2004", "gbk", "墙图楼平一", b"\r", b""),
+                ("R2018", "utf-8", "墙线", b"\r\n", b"\xef\xbb\xbf")]:
+            with self.subTest(version=version):
+                doc = ezdxf.new(version, units=4)
+                doc.encoding = encoding
+                doc.layers.add(layer)
+                msp = doc.modelspace()
+                msp.add_line((0, 0), (10, 10), dxfattribs={"layer": layer})
+                text = msp.add_text("主卧")
+                mtext = msp.add_mtext(r"图\P楼")
+                doc.saveas(self.after)
+                raw = bom + self.after.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", eol)
+                self.after.write_bytes(raw)
+                count = {"kind": "count", "type": "LINE", "layer": layer, "expected": 1}
+                self.rules["checks"] = [count,
+                    {"kind": "text", "handle": text.dxf.handle, "expected": "主卧"},
+                    {"kind": "text", "handle": mtext.dxf.handle, "expected": "图\n楼"}]
+                self.cli("passed", "check", self.after, "--rules", self.rules_file())
+                count["expected"] = 0
+                r = self.cli("failed", "check", self.after, "--rules", self.rules_file())
+                self.assertEqual(r["findings"][0]["actual"], 1)
+                self.assertEqual(self.after.read_bytes(), raw)
 
     def test_dimension_override_catches_wrong_display(self):
         self.doc.entitydb[self.dim].dxf.text = "2980"
@@ -137,6 +168,7 @@ class DxfQaTest(unittest.TestCase):
         after.entitydb[self.wall].dxf.end = (3050, 0)
         after.saveas(self.after)
         result = self.diff("passed", (self.wall, "modified"))
+        self.assertIn("layer_tables", result["coverage"]["excluded"])
         self.assertEqual([x["handle"] for x in result["findings"]], [self.wall])
 
     def test_diff_flags_add_remove_and_block_change(self):
@@ -266,6 +298,7 @@ def _synthetic_dxf(
     )
 
 
+@unittest.skipUnless(AC_NATIVE, "requires current ac-tools build")
 class NativeDxfQaTest(unittest.TestCase):
     """Run DXF QA check and diff via ac-tools with zero ezdxf dependency."""
 

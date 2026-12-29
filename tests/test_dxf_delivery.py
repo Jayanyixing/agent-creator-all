@@ -10,6 +10,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from rust_checks import AC_MODES, bind_ac_tools
+
+setUpModule = bind_ac_tools
+
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills/agent-creator-mac/scripts"
 sys.path.insert(0, str(SCRIPTS))
 import dxf_to_dwg as converter
@@ -116,6 +120,32 @@ class CommandLineTest(unittest.TestCase):
                                 env={**os.environ, "ACCORECONSOLE_BIN": str(self.console), **env},
                                 capture_output=True, text=True)
         return result.returncode, json.loads(result.stdout)
+
+    def test_output_link_does_not_overwrite_its_target(self):
+        for fallback in AC_MODES:
+            link = self.folder / f"export{fallback}.dwg"
+            link.symlink_to(self.dst)
+            code, report = self.cli(self.src, link, AC_TOOLS_DISABLE=fallback)
+            self.assertEqual(code, 0, report)
+            self.assertFalse(link.is_symlink())
+            self.assertEqual(link.read_bytes(), b"AC1032fake dwg")
+            self.assertEqual(self.dst.read_bytes(), b"previous delivery")
+
+    def test_fallback_rejects_wrong_version_before_publish(self):
+        code, report = self.cli(self.src, self.dst, "--version", "2000", AC_TOOLS_DISABLE="1")
+        self.assertEqual(code, 1, report)
+        self.assertEqual(report["expected_magic"], "AC1015")
+        self.assertEqual(self.dst.read_bytes(), b"previous delivery")
+
+    def test_timeout_must_be_bounded_before_launch(self):
+        for fallback in AC_MODES:
+            p = subprocess.run([sys.executable, str(SCRIPTS / "dxf_to_dwg.py"),
+                                str(self.src), str(self.dst), "--timeout", str(2**64-1)],
+                               env={**os.environ, "AC_TOOLS_DISABLE": fallback,
+                                    "ACCORECONSOLE_BIN": str(self.console)},
+                               capture_output=True, timeout=5)
+            self.assertEqual(p.returncode, 2, p.stderr)
+            self.assertEqual(self.dst.read_bytes(), b"previous delivery")
 
     def test_json_report_and_exit_codes(self):
         code, report = self.cli(self.src, self.dst)

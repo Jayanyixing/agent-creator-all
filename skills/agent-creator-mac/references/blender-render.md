@@ -57,6 +57,10 @@ python3 "$skill_dir/scripts/blender_render.py" "/path/to/scene.blend" \
 - 常用参数：`--info`、`--camera <名称|auto|birdseye>`、`--sun <sun.json>`、`--engine CYCLES|BLENDER_EEVEE`、`--samples`、`--width` / `--height`、`--exposure`、`--sky-strength`、`--no-sky`。显式传入 `--sun-elevation` / `--sun-rotation` 时覆盖 `_sun.json`。
 - 若需桌面人工继续调整，运行 `open -a Blender /path/to/scene.blend`；启动后用 `get_addon_status` 核对协议与端口，再用 `get_scene_info` 确认场景。
 
+另存的场景用 `.blend`，渲染图用 `.png`，两者与原件分开。用户要求原位更新已有 Blender 工程时，明确指定同一 `--save-blend` 目标并加 `--allow-in-place`，Live 对应 `allow_in_place=True`。不要用此参数覆盖导入的模型文件。`--info` 仅用于查询。
+
+`--width` 和 `--height` 指最终像素。新导入的相机按导出清单排序，遇到同名相机时优先使用本次导入的机位。Live 追加默认保留当前场景设置，显式指定 `sun` 或日光角度时才调整天空，原 World 保留以便恢复。
+
 ## 5. 验收核对与全套子技能路由
 
 - 自检：`python3 "$skill_dir/scripts/blender_render.py" --self-test` 返回 `SELF_TEST_OK`。Blender 不在默认位置时，设 `BLENDER_BIN` 为其可执行文件。

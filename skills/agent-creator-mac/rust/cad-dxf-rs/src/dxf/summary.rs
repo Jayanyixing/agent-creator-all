@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -11,7 +11,7 @@ use serde_json::{json, Map, Value};
 
 use crate::dxf::expansion::{Expansion, Grid, EXTENTS_WORK};
 use crate::dxf::geom::{
-    ocs_point_to_wcs_2d, tessellate_arc, tessellate_bulge_segment, tessellate_ellipse,
+    hatch_parameter, tessellate_arc, tessellate_bulge_segment, tessellate_ellipse,
     tessellate_spline, Point2, Transform2D,
 };
 use crate::dxf::model::{
@@ -136,6 +136,12 @@ fn file_signature(path: &Path) -> Result<CacheKey, DxfLoadError> {
         .map_err(|e| DxfLoadError::simple(format!("cannot read {}: {e}", path.display())))?;
     let meta = fs::metadata(&canonical)
         .map_err(|e| DxfLoadError::simple(format!("cannot stat {}: {e}", path.display())))?;
+    if !meta.is_file() {
+        return Err(DxfLoadError::simple(format!(
+            "Expected a regular DXF file: {}",
+            path.display()
+        )));
+    }
     Ok(CacheKey::new(canonical, FileMetaSig::from_metadata(&meta)))
 }
 
@@ -152,11 +158,17 @@ where
     for attempt in 0..2 {
         let canonical = fs::canonicalize(path)
             .map_err(|e| DxfLoadError::simple(format!("cannot read {}: {e}", path.display())))?;
-        let mut file = fs::File::open(&canonical)
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&canonical)
             .map_err(|e| DxfLoadError::simple(format!("cannot read {}: {e}", path.display())))?;
         let pre_meta = file
             .metadata()
             .map_err(|e| DxfLoadError::simple(format!("cannot fstat {}: {e}", path.display())))?;
+        if !pre_meta.is_file() {
+            return Err(DxfLoadError::simple("Expected a regular DXF file"));
+        }
         let pre_sig = FileMetaSig::from_metadata(&pre_meta);
 
         let mut bytes = Vec::with_capacity(pre_sig.size.min(64 * 1024 * 1024) as usize);
@@ -194,6 +206,11 @@ where
 /// Load a DXF document using the in-memory LRU cache keyed by
 /// `(canonical_path, dev, ino, size, mtime_ns, ctime_ns)` with post-read verification.
 pub fn load_cached(path: &Path) -> Result<Arc<DxfDocument>, DxfLoadError> {
+    let expanded = path
+        .to_str()
+        .filter(|s| s.starts_with("~/"))
+        .map(crate::accore::expand_path);
+    let path = expanded.as_deref().unwrap_or(path);
     if path
         .extension()
         .and_then(|s| s.to_str())
@@ -225,6 +242,11 @@ pub fn load_cached(path: &Path) -> Result<Arc<DxfDocument>, DxfLoadError> {
 
 /// Explicitly invalidate any cached document for `path` (e.g., after `drawing_run` saves).
 pub fn invalidate_cache(path: &Path) {
+    let expanded = path
+        .to_str()
+        .filter(|s| s.starts_with("~/"))
+        .map(crate::accore::expand_path);
+    let path = expanded.as_deref().unwrap_or(path);
     if let Ok(canonical) = fs::canonicalize(path) {
         if let Ok(mut guard) = cache().lock() {
             guard.invalidate_path(&canonical);
@@ -289,7 +311,14 @@ pub fn compute_entities_extents_checked(
     let mut bbox = BBox2D::default();
     let mut expansion = Expansion::new(EXTENTS_WORK);
     for e in entities {
-        accumulate_entity_bbox(doc, e, Transform2D::IDENTITY, &mut bbox, &mut expansion);
+        accumulate_entity_bbox(
+            doc,
+            e,
+            Transform2D::IDENTITY,
+            Point2::new(0.0, 0.0),
+            &mut bbox,
+            &mut expansion,
+        );
     }
     (bbox, expansion.warnings.into_iter().collect())
 }
@@ -298,6 +327,7 @@ fn accumulate_entity_bbox(
     doc: &DxfDocument,
     ent: &Entity,
     xform: Transform2D,
+    z_vec: Point2,
     bbox: &mut BBox2D,
     expansion: &mut Expansion,
 ) {
@@ -305,21 +335,21 @@ fn accumulate_entity_bbox(
         return;
     }
     let ext = ent.common.extrusion;
-    let ocs_tf = xform.compose(Transform2D::from_ocs_extrusion(ext));
+    let (ocs_tf, ocs_z) = xform.project_ocs(z_vec, ext);
 
     match &ent.kind {
         EntityKind::Line { start, end } => {
-            bbox.expand(xform.apply(start.xy()));
-            bbox.expand(xform.apply(end.xy()));
+            bbox.expand(xform.project_point(z_vec, *start));
+            bbox.expand(xform.project_point(z_vec, *end));
         }
         EntityKind::Point { location } => {
-            bbox.expand(xform.apply(location.xy()));
+            bbox.expand(xform.project_point(z_vec, *location));
         }
         EntityKind::Circle { center, radius } => {
             if *radius > 0.0 && radius.is_finite() {
                 // A rotated, nonuniformly scaled circle has axis extrema
                 // between tessellation samples. Use the affine row norms.
-                let c = xform.apply(ocs_point_to_wcs_2d(*center, ext));
+                let c = ocs_tf.project_point(ocs_z, *center);
                 let rx = radius * ocs_tf.a.hypot(ocs_tf.b);
                 let ry = radius * ocs_tf.c.hypot(ocs_tf.d);
                 bbox.expand(Point2::new(c.x - rx, c.y - ry));
@@ -333,6 +363,7 @@ fn accumulate_entity_bbox(
             end_deg,
         } => {
             if *radius > 0.0 && radius.is_finite() {
+                let ocs_tf = ocs_tf.at_height(ocs_z, center.z);
                 let pts = tessellate_arc(center.xy(), *radius, *start_deg, *end_deg, true);
                 for p in pts {
                     bbox.expand(ocs_tf.apply(p));
@@ -340,8 +371,11 @@ fn accumulate_entity_bbox(
             }
         }
         EntityKind::LwPolyline {
-            vertices, closed, ..
+            vertices,
+            closed,
+            elevation,
         } => {
+            let ocs_tf = ocs_tf.at_height(ocs_z, *elevation);
             if vertices.is_empty() {
                 return;
             }
@@ -371,11 +405,20 @@ fn accumulate_entity_bbox(
             vertices,
             closed,
             is_3d,
+            elevation,
+            mesh,
         } => {
+            if mesh.as_ref().is_some_and(|m| !m.valid(vertices.len())) {
+                expansion.partial(ent, "mesh vertex bounds only, invalid topology");
+            }
             if vertices.is_empty() {
                 return;
             }
-            let tf = if *is_3d { xform } else { ocs_tf };
+            if *is_3d {
+                bbox.expand_iter(vertices.iter().map(|(v, _)| xform.project_point(z_vec, *v)));
+                return;
+            }
+            let tf = ocs_tf.at_height(ocs_z, elevation.unwrap_or(vertices[0].0.z));
             let n = vertices.len();
             let seg_count = if *closed && n > 1 {
                 n
@@ -400,16 +443,20 @@ fn accumulate_entity_bbox(
             start_param,
             end_param,
         } => {
+            let mut plane = xform.project_plane(z_vec, *major, ext);
+            let c = xform.project_point(z_vec, *center);
+            plane.tx = c.x;
+            plane.ty = c.y;
             let pts = tessellate_ellipse(
-                center.xy(),
-                major.xy(),
+                Point2::new(0.0, 0.0),
+                Point2::new(major.x.hypot(major.y).hypot(major.z), 0.0),
                 *ratio,
                 *start_param,
                 *end_param,
                 true,
             );
             for p in pts {
-                bbox.expand(xform.apply(p));
+                bbox.expand(plane.apply(p));
             }
         }
         EntityKind::Spline {
@@ -420,20 +467,38 @@ fn accumulate_entity_bbox(
             weights,
             fit_points,
         } => {
-            let c2: Vec<Point2> = control_points.iter().map(|p| p.xy()).collect();
-            let f2: Vec<Point2> = fit_points.iter().map(|p| p.xy()).collect();
+            let c2: Vec<Point2> = control_points
+                .iter()
+                .map(|p| xform.project_point(z_vec, *p))
+                .collect();
+            let f2: Vec<Point2> = fit_points
+                .iter()
+                .map(|p| xform.project_point(z_vec, *p))
+                .collect();
             let pts = tessellate_spline(*degree, knots, &c2, weights, &f2, (flags & 1) != 0);
             for p in pts {
-                bbox.expand(xform.apply(p));
+                bbox.expand(p);
             }
         }
         EntityKind::Solid { points, is_3dface } => {
-            let tf = if *is_3dface { xform } else { ocs_tf };
+            let (tf, z) = if *is_3dface {
+                (xform, z_vec)
+            } else {
+                (ocs_tf, ocs_z)
+            };
             for p in points {
-                bbox.expand(tf.apply(p.xy()));
+                bbox.expand(tf.project_point(z, *p));
             }
         }
-        EntityKind::Hatch { boundaries, .. } => {
+        EntityKind::Hatch {
+            boundaries,
+            elevation,
+            ..
+        } => {
+            let ocs_tf = ocs_tf.at_height(ocs_z, *elevation);
+            if boundaries.is_empty() {
+                expansion.partial(ent, "no renderable boundary");
+            }
             for b in boundaries {
                 match b {
                     HatchBoundary::Polyline { vertices, closed } => {
@@ -493,8 +558,8 @@ fn accumulate_entity_bbox(
                                         *center,
                                         *major,
                                         *ratio,
-                                        start_deg.to_radians(),
-                                        end_deg.to_radians(),
+                                        hatch_parameter(*start_deg, *ratio),
+                                        hatch_parameter(*end_deg, *ratio),
                                         *ccw,
                                     ) {
                                         bbox.expand(ocs_tf.apply(p));
@@ -529,6 +594,7 @@ fn accumulate_entity_bbox(
             insert,
             xscale,
             yscale,
+            zscale,
             rotation_deg,
             col_count,
             row_count,
@@ -538,6 +604,9 @@ fn accumulate_entity_bbox(
             ..
         } => {
             let blk = doc.find_block(block_name);
+            if blk.is_none_or(|b| b.is_xref()) {
+                expansion.partial(ent, &format!("unresolved or external block '{block_name}'"));
+            }
             let children = blk.map_or(&[][..], |b| b.entities.as_slice());
             if (children.is_empty() && attribs.is_empty()) || !expansion.enter(block_name) {
                 return;
@@ -547,6 +616,7 @@ fn accumulate_entity_bbox(
                 .compose(Transform2D::rotate_deg(*rotation_deg));
             let child_tf = blk.map_or(frame, |b| {
                 frame
+                    .at_height(ocs_z, insert.z - b.base_point.z * zscale)
                     .compose(Transform2D::scale(*xscale, *yscale))
                     .compose(Transform2D::translate(-b.base_point.x, -b.base_point.y))
             });
@@ -554,15 +624,16 @@ fn accumulate_entity_bbox(
             // Bound actual geometry in world axes once. All other instances
             // differ only by translation, even for nested, skewed arrays.
             let mut cell = BBox2D::default();
-            for (child, tf) in children
+            let child_z = Point2::new(ocs_z.x * zscale, ocs_z.y * zscale);
+            for (child, tf, z) in children
                 .iter()
-                .map(|e| (e, child_tf))
-                .chain(attribs.iter().map(|e| (e, xform)))
+                .map(|e| (e, child_tf, child_z))
+                .chain(attribs.iter().map(|e| (e, xform, z_vec)))
             {
                 if !expansion.take(child) {
                     break;
                 }
-                accumulate_entity_bbox(doc, child, tf, &mut cell, expansion);
+                accumulate_entity_bbox(doc, child, tf, z, &mut cell, expansion);
             }
             expansion.leave();
             if cell.has_data {
@@ -591,7 +662,7 @@ fn accumulate_entity_bbox(
                             if !expansion.take(child) {
                                 break;
                             }
-                            accumulate_entity_bbox(doc, child, xform, bbox, expansion);
+                            accumulate_entity_bbox(doc, child, xform, z_vec, bbox, expansion);
                         }
                         expansion.leave();
                     }
@@ -609,10 +680,11 @@ fn accumulate_entity_bbox(
         }
         EntityKind::Text(td) => {
             let pt = match td.align {
-                Some(a) if td.halign != 0 || td.valign != 0 => a.xy(),
-                _ => td.insert.xy(),
+                Some(a) if td.halign != 0 || td.valign != 0 => a,
+                _ => td.insert,
             };
-            let p0 = ocs_tf.apply(pt);
+            let ocs_tf = ocs_tf.at_height(ocs_z, pt.z);
+            let p0 = ocs_tf.apply(pt.xy());
             bbox.expand(p0);
             let h = td.height.abs().max(0.0);
             let approx_w = (td.text.chars().count() as f64) * h * 0.65 * td.width_factor.abs();
@@ -631,6 +703,7 @@ fn accumulate_entity_bbox(
             ref_width,
             ..
         } => {
+            let xform = xform.at_height(z_vec, insert.z);
             let p0 = xform.apply(insert.xy());
             bbox.expand(p0);
             let h = height.abs().max(0.0);
@@ -641,9 +714,42 @@ fn accumulate_entity_bbox(
             };
             bbox.expand(xform.apply(Point2::new(insert.x + w, insert.y - h)));
         }
+        EntityKind::MultiLeader {
+            lines,
+            anchor,
+            height,
+            text,
+        } => {
+            expansion.partial(
+                ent,
+                "approximate leader paths and text only, arrowheads and styles omitted",
+            );
+            bbox.expand_iter(
+                lines
+                    .iter()
+                    .flatten()
+                    .map(|v| xform.project_point(z_vec, *v)),
+            );
+            if let Some(p) = anchor {
+                bbox.expand(xform.project_point(z_vec, *p));
+                let lines = super::geom::clean_mtext(text);
+                let w = lines.iter().map(|s| s.chars().count()).max().unwrap_or(0) as f64
+                    * height.abs()
+                    * 0.75;
+                let h = height.abs() * lines.len() as f64 * 1.35;
+                bbox.expand(
+                    xform
+                        .at_height(z_vec, p.z)
+                        .apply(Point2::new(p.x + w, p.y - h)),
+                );
+            }
+        }
         EntityKind::Leader { vertices } => {
+            if ent.common.dxftype == "MLINE" {
+                expansion.partial(ent, "centerline bounds only, style offsets omitted");
+            }
             for v in vertices {
-                bbox.expand(xform.apply(v.xy()));
+                bbox.expand(xform.project_point(z_vec, *v));
             }
         }
         EntityKind::Viewport(vp) => {
@@ -654,7 +760,7 @@ fn accumulate_entity_bbox(
                 bbox.expand(xform.apply(Point2::new(vp.center.x + hw, vp.center.y + hh)));
             }
         }
-        EntityKind::Other => {}
+        EntityKind::Other => expansion.partial(ent, "unsupported entity skipped"),
     }
 }
 
@@ -875,7 +981,7 @@ pub fn summary(
             let mut vp_count: usize = 0;
             for e in ents {
                 *l_counts.entry(e.common.dxftype.clone()).or_insert(0) += 1;
-                if e.common.dxftype == "VIEWPORT" {
+                if matches!(&e.kind, EntityKind::Viewport(vp) if vp.id!=1) {
                     vp_count += 1;
                 }
                 if e.common.dxftype == "ACAD_PROXY_ENTITY" {
@@ -886,7 +992,7 @@ pub fn summary(
             layouts_info.push(json!({
                 "name": lname,
                 "entity_count": ent_count,
-                "viewport_count": vp_count.saturating_sub(1),
+                "viewport_count": vp_count,
                 "entity_counts": sorted_counts_map(l_counts),
                 "paper_size": paper_size,
             }));

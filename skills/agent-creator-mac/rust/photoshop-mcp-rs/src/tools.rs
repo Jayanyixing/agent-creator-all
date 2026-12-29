@@ -341,7 +341,12 @@ pub fn run_audit_psd(args: &Map<String, Value>) -> Value {
         Some(s) if !s.is_empty() => s,
         _ => return audit_error("'path' must be a non-empty string", None),
     };
-    let psd_path = PathBuf::from(path_str);
+    // A relative filename such as "-h" must not become a CLI option.
+    let psd_path = if path_str.starts_with('-') {
+        Path::new(".").join(path_str)
+    } else {
+        PathBuf::from(path_str)
+    };
     if let Err(e) = validate_regular_file(&psd_path, "PSD/PSB file") {
         return audit_error(e, None);
     }

@@ -63,6 +63,8 @@ def find_autocad_app() -> str | None:
 
 def rpc(method: str, params: dict | None = None, timeout: float = 30.0) -> dict:
     """Send one JSON-RPC request to the live AutoCAD Desktop bridge."""
+    if not 0 < timeout <= 3600:
+        raise ValueError("Invalid live bridge timeout")
     sock_file = socket_path()
     payload = dict(params or {})
     payload["method"] = method
@@ -518,12 +520,15 @@ def snapshot(
     """
     mode_norm = mode.strip().lower()
     out_dir = Path(tempfile.gettempdir()) / "cadmcp_snapshots"
-    out_dir.mkdir(parents=True, exist_ok=True)
     if not output_path:
         out_path = str(out_dir / f"live_{uuid.uuid4().hex[:8]}.png")
     else:
-        out_path = str(Path(output_path).expanduser().resolve())
-        Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+        out_path = str(Path(output_path).expanduser().absolute())
+    if mode_norm not in ("window", "dxf_preview"):
+        return {"ok": False, "error": f"Unsupported snapshot mode {mode!r}"}
+    allowed = (".png",) if mode_norm == "window" else (".png", ".svg")
+    if Path(out_path).suffix.lower() not in allowed:
+        return {"ok": False, "error": f"Expected a snapshot format in {allowed}"}
 
     if mode_norm == "window":
         st = status(auto_launch=False)
@@ -539,21 +544,17 @@ def snapshot(
                     "Use mode='dxf_preview' for headless rendering or unminimize AutoCAD."
                 ),
             }
-        proc = subprocess.run(
-            ["screencapture", "-x", "-o", "-l", str(wid), out_path],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=15,
-        )
-        if proc.returncode != 0 or not Path(out_path).is_file():
-            return {
-                "ok": False,
-                "error": (
-                    f"screencapture failed (rc={proc.returncode}): {proc.stderr.strip()}. "
-                    "Check macOS Screen Recording permission or use mode='dxf_preview'."
-                ),
-            }
+        from accore import atomic_write_bytes
+        with tempfile.TemporaryDirectory(prefix="cadwindow") as td:
+            frame = Path(td) / "snapshot.png"
+            proc = subprocess.run(
+                ["screencapture", "-x", "-o", "-l", str(wid), str(frame)],
+                capture_output=True, text=True, timeout=15,
+            )
+            data = frame.read_bytes() if frame.is_file() else b""
+            if proc.returncode or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+                return {"ok": False, "error": f"Window capture failed: {proc.stderr.strip()}"}
+            atomic_write_bytes(out_path, data)
         return {
             "ok": True,
             "mode": "window",

@@ -18,15 +18,14 @@ import unittest
 import zipfile
 import zlib
 
+from rust_checks import CARGO, build_binary
+
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = Path("skills/agent-creator-mac")
-SU = SKILL / "mcp/sketchup"
-CARGO = shutil.which("cargo") or str(Path.home() / ".cargo/bin/cargo")
 NODE = shutil.which("node") or next(
     (
         p
         for p in (
-            "/Users/yixing/nodejs/bin/node",
             "/opt/homebrew/bin/node",
             "/usr/local/bin/node",
             "/Applications/ChatGPT.app/Contents/Resources/node",
@@ -63,9 +62,9 @@ def _png_chunk(ctype: bytes, data: bytes) -> bytes:
     return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
 
 
-def _make_valid_png(width: int = 1, height: int = 1) -> bytes:
+def _make_valid_png(width: int = 1, height: int = 1, rgba: bytes = b"\x11\x88\xff\xff") -> bytes:
     ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
-    raw_rows = b"".join(b"\x00" + b"\x11\x88\xff\xff" * width for _ in range(height))
+    raw_rows = b"".join(b"\x00" + rgba * width for _ in range(height))
     idat = zlib.compress(raw_rows)
     return (
         b"\x89PNG\r\n\x1a\n"
@@ -77,9 +76,9 @@ def _make_valid_png(width: int = 1, height: int = 1) -> bytes:
 
 # Minimal valid 1x1 baseline JPEG (decodable by jpeg-decoder)
 VALID_1X1_JPEG = base64.b64decode(
-    "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////"
-    "////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAA"
-    "AAAAAAAAAAAAAP/aAAgBAQABPxA="
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsj"
+    "HBYWICwgIyYnKSopGR8tMC0oMCUoKSj/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAAP/EABQQAQAA"
+    "AAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AP//Z"
 )
 
 
@@ -315,6 +314,96 @@ def _build_scene_and_section_fixture(skp_path: Path, *, nesting: int = 0, copies
         lib.SUTerminate()
 
 
+def _build_visibility_fixture(path: Path) -> dict[str, int]:
+    """Three faces, two distinct textures and a rotated LT fixture. Query native scene truth."""
+    lib = ctypes.CDLL(str(SKETCHUP_FW))
+    ref, pointer, real = ctypes.c_void_p, ctypes.byref, ctypes.c_double
+
+    def call(name, *args):
+        code = getattr(lib, name)(*args)
+        assert code == 0, (name, code)
+
+    def read(name, *args):
+        value = ref()
+        call(name, *args, pointer(value))
+        return value
+
+    def element(kind, value):
+        convert = getattr(lib, f"SU{kind}ToDrawingElement")
+        convert.restype = ref
+        return ref(convert(value))
+
+    def group(entities):
+        item = read("SUGroupCreate")
+        call("SUEntitiesAddGroup", entities, item)
+        return item, read("SUGroupGetEntities", item)
+
+    def face(entities):
+        coords = (real * 12)(0, 0, 0, 40, 0, 0, 40, 5, 0, 0, 5, 0)
+        item = ref()
+        call("SUFaceCreateSimple", pointer(item), coords, 4)
+        call("SUEntitiesAddFaces", entities, 1, pointer(item))
+        return item
+
+    lib.SUInitialize()
+    model = read("SUModelCreate")
+    try:
+        root = read("SUModelGetEntities", model)
+        top = face(root)
+        light, light_entities = group(root)
+        panel = face(light_entities)
+        _, parent = group(root)
+        nested, children = group(parent)
+        face(children)
+        tag = read("SULayerCreate")
+        call("SULayerSetName", tag, b"LT-01")
+        call("SUModelAddLayers", model, 1, pointer(tag))
+        call("SUDrawingElementSetLayer", element("Group", light), tag)
+        transform = (real * 16)(0, 2, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
+        call("SUGroupSetTransform", light, pointer(transform))
+
+        for i, (item, name) in enumerate([(top, b"Wood A"), (panel, b"wood_a")]):
+            image = path.parent / f"color{i}.png"
+            image.write_bytes(_make_valid_png(2, 2, bytes([255 * (1 - i), 0, 255 * i, 255])))
+            mat = read("SUMaterialCreate")
+            call("SUMaterialSetName", mat, name)
+            texture = ref()
+            call("SUTextureCreateFromFile", pointer(texture), os.fsencode(image), real(1), real(1))
+            call("SUMaterialSetTexture", mat, texture)
+            call("SUMaterialSetType", mat, 1)
+            call("SUModelAddMaterials", model, 1, pointer(mat))
+            call("SUFaceSetFrontMaterial", item, mat)
+
+        elements = [element("Face", top), element("Group", light), element("Group", nested)]
+        truth = {}
+        for name, geometry, objects in [("[1]", True, False), ("Objects", False, True),
+                                        ("Both", True, True), ("Show", False, True)]:
+            scene = read("SUSceneCreate")
+            call("SUSceneSetName", scene, name.encode())
+            call("SUModelAddScenes", model, 1, pointer(scene))
+            call("SUSceneSetUseHiddenGeometry", scene, geometry)
+            call("SUSceneSetUseHiddenObjects", scene, objects)
+            for item in elements:
+                call("SUSceneSetDrawingElementHidden", scene, item, name != "Show")
+                call("SUDrawingElementSetHidden", item, False)
+            call("SUSceneActivate", scene)
+            visible = 0
+            for item in elements:
+                hidden = ctypes.c_bool()
+                call("SUDrawingElementGetHidden", item, pointer(hidden))
+                visible += not hidden.value
+            truth[name] = visible
+        for item in elements:
+            call("SUDrawingElementSetHidden", item, False)
+        call("SUModelSaveToFileWithVersion", model, os.fsencode(path), 14)
+        call("SUDrawingElementSetHidden", elements[-1], True)
+        call("SUModelSaveToFileWithVersion", model, os.fsencode(path.with_name("nested.skp")), 14)
+        return truth
+    finally:
+        lib.SUModelRelease(pointer(model))
+        lib.SUTerminate()
+
+
 class _McpSession:
     """Interactive stdio JSON-RPC MCP client with dedicated stdout/stderr reader threads.
 
@@ -475,45 +564,13 @@ def _run_mcp_session(
     return responses
 
 
-@unittest.skipUnless(Path(CARGO).is_file(), "requires Rust cargo toolchain")
+@unittest.skipUnless(CARGO, "requires cargo on PATH")
 class SketchUpRustMCPTest(unittest.TestCase):
-    bin_path: Path = ROOT / SU / "target/debug/sketchup-mcp-rs"
-
     @classmethod
     def setUpClass(cls):
-        cls.cargo_env = dict(os.environ, PATH=f"{Path.home() / '.cargo/bin'}:{os.environ.get('PATH', '')}")
-        # Always build from the current checkout so tests never bind to a stale global binary.
-        proc = subprocess.run(
-            [CARGO, "build", "--manifest-path", str(ROOT / SU / "Cargo.toml")],
-            env=cls.cargo_env,
-            capture_output=True,
-            text=True,
-            timeout=180,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(f"cargo build failed:\n{proc.stdout}\n{proc.stderr}")
-        if not cls.bin_path.is_file():
-            raise RuntimeError(f"Expected built binary at {cls.bin_path}")
+        cls.bin_path = build_binary("sketchup-mcp-rs")
 
-    def test_rust_unit_tests_and_fmt(self):
-        proc = subprocess.run(
-            [CARGO, "test", "--manifest-path", str(ROOT / SU / "Cargo.toml")],
-            env=self.cargo_env,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
-
-        fmt = subprocess.run(
-            [CARGO, "fmt", "--manifest-path", str(ROOT / SU / "Cargo.toml"), "--", "--check"],
-            env=self.cargo_env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        self.assertEqual(fmt.returncode, 0, f"cargo fmt --check failed:\n{fmt.stdout}\n{fmt.stderr}")
-
+    def test_version_matches_server_info(self):
         # P2-E: --version and MCP serverInfo.version embed git short SHA
         ver_proc = subprocess.run(
             [str(self.bin_path), "--version"],
@@ -617,11 +674,76 @@ class SketchUpRustMCPTest(unittest.TestCase):
         self.assertEqual(proc.returncode, status, proc.stdout + proc.stderr)
         return json.loads(proc.stdout)
 
+    def _tool_calls(self, env, *calls):
+        requests = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}]
+        requests.extend({"jsonrpc": "2.0", "id": i, "method": "tools/call",
+                         "params": {"name": name, "arguments": args}}
+                        for i, (name, args) in enumerate(calls, 2))
+        return [reply["result"] for reply in _run_mcp_session(self.bin_path, requests, env=env)[1:]]
+
+    @unittest.skipUnless(SKETCHUP_FW is not None, "requires SketchUpAPI.framework on macOS")
+    def test_material_case_scene_flags_rotated_lights_and_literal_names(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            skp = root / "visibility.skp"
+            truth = _build_visibility_fixture(skp)
+            self.assertEqual(truth, {"[1]": 2, "Objects": 1, "Both": 0, "Show": 3})
+            for scene, count in truth.items():
+                folder = root / scene
+                result = self._cli_json("export-obj", skp, "--folder", folder, "--scene", scene)
+                self.assertEqual(result["faces_exported"], count, scene)
+                textures = list((folder / "visibility_textures").glob("*.png"))
+                self.assertEqual(result["textures_written"], 2)
+                self.assertEqual(len({p.name.lower() for p in textures}), 2)
+                self.assertEqual(len({p.read_bytes() for p in textures}), 2)
+            lights = json.loads((root / "Show/visibility_lights.json").read_text())
+            self.assertEqual(lights[0]["plan_size"], [2032, 127])
+            self.assertEqual(lights[0]["yaw"], 90)
+            nested = root / "nested.skp"
+            self.assertEqual(self._cli_json("export-obj", nested, "--folder", root / "raw")["faces_exported"], 2)
+            self.assertEqual(self._cli_json("export-obj", nested, "--folder", root / "shown",
+                                            "--scene", "Show")["faces_exported"], 3)
+            env = dict(os.environ, SKETCHUP_MCP_UPSTREAM=str(root / "missing.mjs"), SKETCHUP_MCP_ENHANCED="1")
+            args = dict(path=str(skp), folder=str(root / "[1]"), scene="[1]", overwrite=True)
+            result, invalid, regex = self._tool_calls(env,
+                ("skp_headless_export_obj", args), ("skp_headless_export_obj", dict(args, scene=[1])),
+                ("skp_headless_find", dict(path=str(skp), tag="[6789]")))
+            payload = json.loads(result["content"][0]["text"])
+            self.assertEqual((payload["scene_filter"], payload["faces_exported"]), ("[1]", 2))
+            self.assertTrue(invalid.get("isError"))
+            self.assertEqual(json.loads(regex["content"][0]["text"])["returned"], 0)
+            self.assertEqual((root / "[1]/visibility.obj").read_text().count("\nf "), 4)
+
+    def test_invalid_bounds_and_directory_links_are_rejected_before_io(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            skp = root / "input.skp"
+            _make_synthetic_skp(skp, "26.0.428")
+            dest = root / "dest"
+            dest.symlink_to(root, target_is_directory=True)
+            env = dict(os.environ, SKETCHUP_MCP_UPSTREAM=str(root / "missing.mjs"), SKETCHUP_MCP_ENHANCED="1")
+            args = dict(path=str(skp), output_path=str(dest), overwrite=True)
+            results = self._tool_calls(env,
+                ("skp_headless_extract_thumbnail", args),
+                ("skp_headless_save_version", dict(args, version="2020")),
+                *((tool, dict(path=str(skp), within_bounds_mm=bounds))
+                  for tool in ("skp_headless_find", "find_entities")
+                  for bounds in ([1, 2], [1, 1, 1, 0, 3, 3], [0, 0, 0, 1, 2, "3"])))
+            for idx, reply in enumerate(results):
+                self.assertTrue(reply.get("isError"), reply)
+                self.assertIn("directory" if idx < 2 else "within_bounds_mm", reply["content"][0]["text"])
+            self.assertTrue(dest.is_symlink())
+
     @unittest.skipUnless(SKETCHUP_FW is not None, "requires SketchUpAPI.framework on macOS")
     def test_find_pages_and_depth_across_mcp_and_cli(self):
         with tempfile.TemporaryDirectory() as temp:
             skp = Path(temp) / "pages.skp"
             _build_scene_and_section_fixture(skp, nesting=2, copies=2)
+            for flag, reason in [("--max-nodes", "max_nodes"), ("--max-depth", "max_depth")]:
+                tree = self._cli_json("hierarchy", skp, flag, "1")
+                self.assertTrue(tree["truncated"])
+                self.assertIn(reason, tree["truncation_reasons"])
+            self.assertFalse(self._cli_json("hierarchy", skp, "--max-nodes", "7")["truncated"])
             args = ("find", skp, "--type", "Edge")
             whole = self._cli_json(*args)
             self.assertEqual(whole["returned"], 4 * 4 + 10)
@@ -917,6 +1039,118 @@ class SketchUpRustMCPTest(unittest.TestCase):
                 self.assertTrue(payload["ok"] and payload["version_verified"], payload)
                 self.assertTrue((root / fname).is_file())
 
+    @unittest.skipUnless(NODE, "requires a simulated Node.js desktop upstream")
+    def test_desktop_receipts_and_passthrough_reconnect(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            good = root / "active.skp"
+            stale = root / "stale.skp"
+            _make_synthetic_skp(good, "26.0.428")
+            _make_synthetic_skp(stale, "20.2.172", include_zip=False, fill_byte=b"x")
+            stub = root / "desktop.mjs"
+            stub.write_text(r"""
+import fs from 'node:fs';
+import readline from 'node:readline';
+const base = process.env.FIXTURE_DIR;
+let initialized = false, notified = false;
+for await (const line of readline.createInterface({ input: process.stdin })) {
+  const {id, method, params} = JSON.parse(line);
+  if (method === "notifications/initialized") notified = true;
+  if (id === undefined) continue;
+  let result = {};
+  if (method === "initialize") {
+    initialized = true;
+    fs.appendFileSync(base + "/handshakes", JSON.stringify(params) + "\n");
+    result = {protocolVersion:"2025-03-26", serverInfo:{name:"mock",version:"1"}, capabilities:{tools:{}}};
+  } else if (method === "tools/call") {
+    const {name, arguments:a} = params;
+    let reply = {};
+    if (name === "crash") {
+      fs.appendFileSync(base + "/calls", "1");
+      process.exit(1);
+    }
+    if (name === "probe") reply = {initialized, notified};
+    if (name === "model_info") reply = {path:base + "/active.skp"};
+    if (name === "run_ruby") {
+      if (a.code === '{"a": 1}') reply = {literal:a.code};
+      else {
+        const match = a.code.match(/decode64\("([^"]+)"\)/);
+        const p = JSON.parse(Buffer.from(match[1], "base64").toString());
+        const target = p.path || (base + "/active.skp");
+        if (!p.path) fs.copyFileSync(base + "/stale.skp", target);
+        reply = {stdout:"__SU_ENH_JSON__" + JSON.stringify({ok:true, path:target})};
+      }
+    }
+    if (name === "save_model") {
+      const path = a.path || (base + "/active.skp");
+      if (path.endsWith("/empty.skp")) fs.writeFileSync(path, "");
+      if (path.endsWith("/fresh.skp")) fs.copyFileSync(base + "/active.skp", path);
+      reply = {ok:true, path:path.endsWith("/wrong.skp") ? base + "/active.skp" : path};
+    }
+    if (name === "export_for_render") {
+      const files = {obj:a.folder + "/out.obj", mtl:a.folder + "/out.mtl",
+                     cameras:a.folder + "/cameras.json", lights:a.folder + "/lights.json"};
+      fs.writeFileSync(files.cameras, "[]");
+      fs.writeFileSync(files.lights, "[]");
+      reply = {files};
+    }
+    result = {content:[{type:"text",text:JSON.stringify(reply)}]};
+  }
+  console.log(JSON.stringify({jsonrpc:"2.0",id,result}));
+}
+""", encoding="utf-8")
+            env = dict(os.environ, SKETCHUP_MCP_NODE=NODE, SKETCHUP_MCP_UPSTREAM=str(stub),
+                       FIXTURE_DIR=str(root), SKETCHUP_MCP_ENHANCED="1")
+            before = good.read_bytes()
+            protected = self._tool_calls(env,
+                ("save_model", dict(version="2020", overwrite=False)),
+                ("save_model", dict(path="", version="20")),
+                ("save_model", dict(path=None, version="v2020")),
+            )
+            for reply in protected:
+                self.assertTrue(reply.get("isError"), reply)
+                self.assertIn("overwrite=true", reply["content"][0]["text"])
+            self.assertEqual(good.read_bytes(), before)
+            unchanged = dict(path=str(stale), overwrite=True)
+            calls = [
+                ("save_model", unchanged),
+                ("save_model", dict(unchanged, version="2020")),
+                ("save_model", dict(path=str(root / "empty.skp"))),
+                ("save_model", dict(path=str(root / "wrong.skp"))),
+                ("save_model", dict(path=str(root / "bad/model.skp"), version="invalid")),
+                ("save_model", dict(path="relative.skp", version="2020")),
+                ("export_for_render", dict(folder=str(root / "missing"), export_sun=False)),
+                ("save_model", dict(path=str(root / "fresh.skp"))),
+                ("save_model", dict(version="2020", overwrite=True)),
+                ("run_ruby", dict(code='{"a": 1}', undo_step=False)),
+            ]
+            replies = self._tool_calls(env, *calls)
+            for i, reply in enumerate(replies):
+                self.assertEqual(reply.get("isError", False), i < 7, (calls[i], reply))
+            for idx in [0, 1]:
+                self.assertIn("No new write", replies[idx]["content"][0]["text"])
+            self.assertFalse((root / "bad").exists())
+            self.assertFalse((root / "missing").exists())
+            self.assertEqual(good.read_bytes(), stale.read_bytes())
+            self.assertEqual(json.loads(replies[7]["content"][0]["text"])["skp_header_version"], "26.0.428")
+            self.assertTrue(json.loads(replies[8]["content"][0]["text"])["version_verified"])
+            self.assertEqual(json.loads(replies[9]["content"][0]["text"])["literal"], '{"a": 1}')
+
+            env["SKETCHUP_MCP_ENHANCED"] = "0"
+            params = {"clientInfo": {"name": "reconnect", "version": "1"}, "protocolVersion": "2025-03-26"}
+            replies = _run_mcp_session(self.bin_path, [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": params},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "crash", "arguments": {}}},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "probe", "arguments": {}}},
+            ], env=env)
+            self.assertIn("error", replies[1])
+            self.assertEqual(json.loads(replies[2]["result"]["content"][0]["text"]),
+                             {"initialized": True, "notified": True})
+            handshakes = [json.loads(line) for line in (root / "handshakes").read_text().splitlines()]
+            self.assertEqual(handshakes[-2:], [params, params])
+            self.assertEqual((root / "calls").read_text(), "1")
+
     @unittest.skipUnless(NODE, "requires Node.js for mock upstream desktop protocol tests")
     def test_p1_p2_desktop_proxy_protocols_undo_ensure_sun_passthrough_and_recovery(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1202,6 +1436,10 @@ module Sketchup
     def write_image(opts)
       fp = opts[:filename]
       mode = ENV['CAPTURE_MODE'] || 'ok'
+      if mode == 'folder'
+        tag = Sketchup.active_model.layers['Fixture']
+        raise 'hidden tag during capture' unless tag.visible? && tag.folder.visible? && tag.folder.folder.visible?
+      end
       if mode == 'fail_with_stale'
         # Simulate pre-existing stale non-empty file at target while write_image returns false!
         File.binwrite(fp, Base64.decode64({json.dumps(valid_jpg_b64)}))
@@ -1223,9 +1461,18 @@ module Sketchup
     def [](name); nil; end
     def find; nil; end
   end
+  class FakeLayer
+    attr_accessor :visible, :folder, :name
+    def initialize(name, parent=nil, visible=false); @name=name; @folder=parent; @visible=visible; end
+    def visible?; @visible; end
+    def valid?; true; end
+  end
   class FakeLayers
-    def each; end
-    def [](i); nil; end
+    def initialize
+      @layers = [FakeLayer.new('Layer0', nil, true), FakeLayer.new('Fixture', FakeLayer.new('inner', FakeLayer.new('outer')))]
+    end
+    def each(&block); @layers.each(&block); end
+    def [](i); i.is_a?(Integer) ? @layers[i] : @layers.find {{ |l| l.name == i }}; end
     def folders; []; end
   end
   class FakeModel
@@ -1240,6 +1487,10 @@ module Sketchup
 end
 
 eval(File.read(ARGV[0]))
+if ENV['CAPTURE_MODE'] == 'folder'
+  tag = Sketchup.active_model.layers['Fixture']
+  raise 'folder state not restored' if tag.visible? || tag.folder.visible? || tag.folder.folder.visible?
+end
 """,
                 encoding="utf-8",
             )
@@ -1400,6 +1651,15 @@ rl.on('close', () => process.exit(0));
             self.assertEqual(existing_png.read_bytes(), b"KEEP_PNG")
             self.assertFalse(r_cap_ov[3]["result"].get("isError", False), r_cap_ov[3])
             self.assertTrue((root / "cap_clean/01_current.png").is_file())
+
+            shots = self._tool_calls(dict(base_env, CAPTURE_MODE="folder"),
+                ("capture_views", {"views": json.dumps([{"label": "East..West", "solo_tags": ["Fixture"]}]),
+                                   "output_dir": str(root / "folder")}))
+            self.assertFalse(shots[0].get("isError"), shots)
+            self.assertTrue((root / "folder/01_East..West.jpg").is_file())
+            preview = self._tool_calls(base_env, ("screenshot", {"format": "jpeg", "view": ""}))
+            self.assertFalse(preview[0].get("isError"), preview)
+            self.assertEqual(preview[0]["content"][0]["type"], "image")
 
             # 5. P2-C: ensure_sketchup warm open with EMPTY active path MUST FAIL; symlink match MUST PASS
             r_warm_empty = {

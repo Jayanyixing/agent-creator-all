@@ -6,7 +6,7 @@ Reads/writes DXF natively. DWG can be converted seamlessly via `autocad_convert`
 Key upgrades over upstream:
   - Warm persistent worker subprocess (`run_isolated` / `summary_isolated`)
     with real timeout enforcement (runaway code can never wedge the MCP server)
-    and read-only document caching keyed by `(path, mtime_ns, size)`.
+    and read-only document caching keyed by path, identity, timestamps and size.
   - Atomic DXF writes (temp file in destination dir + `os.replace`) so a failed
     save never corrupts an existing drawing.
   - Rich `summary()` covering PaperSpace layouts, viewports, layer states
@@ -15,6 +15,7 @@ Key upgrades over upstream:
 
 Self-check:  python3 drawings.py
 """
+from collections import Counter
 import contextlib
 import io
 import json
@@ -74,9 +75,9 @@ _RO_CACHE_DOC = None
 
 
 def _file_sig(path: str) -> tuple:
-    p = Path(path).resolve()
+    p = Path(path).expanduser().resolve()
     st = p.stat()
-    return (str(p), st.st_mtime_ns, st.st_size)
+    return (str(p), st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
 
 
 def _open(path: str, dxfversion: str, *, allow_cache: bool = False):
@@ -89,6 +90,9 @@ def _open(path: str, dxfversion: str, *, allow_cache: bool = False):
                 f"{', '.join(VERSIONS)}"
             )
         return ezdxf.new(version, setup=True)
+    path = os.path.expanduser(path)
+    if not Path(path).is_file():
+        raise DrawingError(f"Expected an existing regular file: {path}")
     if path.lower().endswith(".dwg"):
         raise DrawingError(
             "ezdxf cannot read DWG directly. Use `autocad_convert` (DWG -> DXF) "
@@ -116,10 +120,18 @@ def _open(path: str, dxfversion: str, *, allow_cache: bool = False):
     return doc
 
 
-def _atomic_save_dxf(doc, save_as: str) -> str:
+def _atomic_save_dxf(doc, save_as: str, source: str = "") -> str:
     """Save DXF atomically via temp file in destination directory."""
     global _RO_CACHE_KEY, _RO_CACHE_DOC
-    dst = Path(save_as).resolve()
+    requested = Path(save_as).expanduser()
+    dst = requested.parent.resolve() / requested.name
+    if dst.suffix.lower() != ".dxf" or dst.is_dir():
+        raise DrawingError("Expected a .dxf destination, not a directory")
+    # Explicit in-place saves remain supported. Never follow an alias onto the source.
+    if source and dst.exists():
+        src = Path(source).expanduser().resolve()
+        if dst != src and dst.samefile(src):
+            raise DrawingError("Destination aliases the input file")
     dst.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dst.parent, prefix=".cadmcp-") as staging:
         tmp = Path(staging) / dst.name
@@ -178,7 +190,7 @@ def run(code: str, path: str = "", save_as: str = "",
     saved = None
     if save_as and error is None:
         try:
-            saved = _atomic_save_dxf(doc, save_as)
+            saved = _atomic_save_dxf(doc, save_as, path)
         except Exception as e:
             error = f"save failed: {e}"
 
@@ -450,6 +462,52 @@ def summary_isolated(
     )
 
 
+def _retarget_inventory(doc):
+    """Independent, per-layout and block inventory of serialized entities."""
+    layouts = {layout.name: dict(Counter(e.dxftype() for e in layout)) for layout in doc.layouts}
+    blocks = {b.name: dict(Counter(e.dxftype() for e in b))
+              for b in doc.blocks if not b.is_any_layout and len(b)}
+    # Preserve explicitly assigned colours on downgrade. Older formats
+    # can discard true colour/transparency even with unchanged entity counts.
+    appearance = Counter()
+    for block in doc.blocks:
+        for e in block:
+            if e.dxf.hasattr("true_color") or e.dxf.hasattr("transparency"):
+                key = (e.dxftype(), e.dxf.get("true_color"), e.dxf.get("transparency"))
+                appearance[str(key)] += 1
+    return {"insunits": doc.units, "layouts": sorted(layouts), "appearance": dict(appearance),
+            "total_entities": sum(sum(group.values()) for group in layouts.values()),
+            "model_entities": len(doc.modelspace()), "by_layout": layouts, "by_block": blocks}
+
+
+def _retarget(path: str, save_as: str, version: str, verify: bool):
+    """Only write a private staging file. The caller publishes it after validation."""
+    if version not in VERSIONS:
+        raise DrawingError(f"Unsupported DXF version: {version}")
+    doc = _open(path, DEFAULT_VERSION)
+    source = _retarget_inventory(doc) if verify else None
+    doc.dxfversion = version
+    expected_version = doc.dxfversion
+    staged = _atomic_save_dxf(doc, save_as, path)
+    actual = _open(staged, DEFAULT_VERSION)
+    if actual.dxfversion != expected_version:
+        raise DrawingError(f"DXF version mismatch: expected {expected_version}, got {actual.dxfversion}")
+    if not verify:
+        return {"ok": True}
+    output = _retarget_inventory(actual)
+    diffs = [k for k in source if source[k] != output[k]]
+    result = {"ok": not diffs, "verification": {
+        "source": source, "output": output, "diffs": diffs}}
+    if diffs:
+        result["error"] = f"Final {version} DXF readback mismatch: {', '.join(diffs)}"
+    return result
+
+
+def retarget_isolated(path, save_as, version, verify, timeout):
+    return _WORKER.call("retarget", dict(path=str(path), save_as=str(save_as),
+                                         version=version, verify=verify), timeout=timeout)
+
+
 def _worker_main() -> int:
     # Keep stdin/stdout strictly for JSON-RPC framing
     for raw_line in sys.stdin.buffer:
@@ -462,6 +520,8 @@ def _worker_main() -> int:
             kw = req.get("kwargs") or {}
             if op == "run":
                 res = run(**kw)
+            elif op == "retarget":
+                res = _retarget(**kw)
             elif op == "summary":
                 res = summary(**kw)
             else:

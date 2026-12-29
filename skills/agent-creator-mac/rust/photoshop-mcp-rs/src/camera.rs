@@ -131,7 +131,7 @@ pub fn observe_script(code: &str, dir: &Path, automatic: bool) -> String {
     let stamp_lit = serde_json::to_string(&stamp_path.to_string_lossy().as_ref())
         .unwrap_or_else(|_| "\"stamp\"".into());
     format!(
-        "return (function () {{\n    {HISTORY_JS}\n    var first = 0, oldRevision = -1, existing = {{}}, tracked = false;\n    try {{\n      for (var i = 0; i < app.documents.length; i++) existing[app.documents[i].id] = true;\n      if (app.documents.length) {{ first = app.activeDocument.id; oldRevision = revision(); }}\n      tracked = true;\n    }} catch (e) {{}}\n    var answer = (function () {{\n{code}\n    }})();\n    try {{\n      var id = app.documents.length ? app.activeDocument.id : 0, rev = id ? revision() : -1;\n      var status = !tracked || !id || (id !== first && existing[id]) ? 'detached' :\n        ({automatic} && id === first && rev >= 0 && rev === oldRevision ? 'unchanged' : 'ready');\n      var rec = new File({stamp_lit});\n      if (rec.open(\"w\")) {{ rec.write(status + \":\" + id + \":\" + rev); rec.close(); }}\n    }} catch (e) {{}}\n    return answer;\n  }})();"
+        "return (function (runUserScript) {{\n    {HISTORY_JS}\n    var first = 0, oldRevision = -1, existing = {{}}, tracked = false;\n    try {{\n      for (var i = 0; i < app.documents.length; i++) existing[app.documents[i].id] = true;\n      if (app.documents.length) {{ first = app.activeDocument.id; oldRevision = revision(); }}\n      tracked = true;\n    }} catch (e) {{}}\n    var answer = runUserScript();\n    try {{\n      var id = app.documents.length ? app.activeDocument.id : 0, rev = id ? revision() : -1;\n      var status = !tracked || !id || (id !== first && existing[id]) ? 'detached' :\n        ({automatic} && id === first && rev >= 0 && rev === oldRevision ? 'unchanged' : 'ready');\n      var rec = new File({stamp_lit});\n      if (rec.open(\"w\")) {{ rec.write(status + \":\" + id + \":\" + rev); rec.close(); }}\n    }} catch (e) {{}}\n    return answer;\n  }})(function () {{\n{code}\n  }});"
     )
 }
 
@@ -225,12 +225,13 @@ pub fn capture_jsx(
     var src=app.activeDocument, now=revision();
     if ({rev} >= 0 && now !== {rev}) return {{skip:'newer_edit'}};
     var w=Math.round(src.width.as("px")), h=Math.round(src.height.as("px"));
+    if (!isFinite(w) || !isFinite(h) || w<=0 || h<=0) return {{skip:'invalid_canvas'}};
     var mode={mode_lit}, box={box_lit}, b=null;
     var scale=Math.min(1, 1536/Math.max(w,h)), ow=Math.max(1,Math.round(w*scale)), oh=Math.max(1,Math.round(h*scale));
     try {{
       var a=src.activeLayer.bounds;
       b=[Math.floor(a[0].as('px')),Math.floor(a[1].as('px')),Math.ceil(a[2].as('px')),Math.ceil(a[3].as('px'))];
-      if (b[2]<=b[0] || b[3]<=b[1] || b[2]<=0 || b[3]<=0 || b[0]>=w || b[1]>=h) b=null;
+      if (!isFinite(b[0]) || !isFinite(b[1]) || !isFinite(b[2]) || !isFinite(b[3]) || b[2]<=b[0] || b[3]<=b[1] || b[2]<=0 || b[3]<=0 || b[0]>=w || b[1]>=h) b=null;
     }} catch(e) {{}}
     if (!box && (mode==='detail' || mode==='both' || (mode==='auto' && scale<0.8 && b && (b[2]-b[0])*(b[3]-b[1])<w*h*0.32))) {{
       var cx=b?(b[0]+b[2])/2:w/2, cy=b?(b[1]+b[3])/2:h/2;
@@ -324,6 +325,9 @@ fn verify_jpeg_structure(bytes: &[u8]) -> Result<(), String> {
                 // EOI
                 if !saw_sos {
                     return Err("Invalid preview data: JPEG missing scan data".into());
+                }
+                if pos != bytes.len() {
+                    return Err("Invalid preview data: trailing bytes after JPEG EOI".into());
                 }
                 return Ok(());
             }
@@ -803,6 +807,10 @@ mod tests {
         fs::write(td.path().join("ok.jpg"), &jpg).unwrap();
         let res = read_and_validate_image(td.path(), "ok.jpg", ImageKind::Jpeg).unwrap();
         assert_eq!(res["mimeType"], json!("image/jpeg"));
+
+        let mut trailing = jpg.clone();
+        trailing.extend_from_slice(b"garbage");
+        assert!(verify_jpeg_structure(&trailing).is_err());
 
         // Fake 2-byte JPEG magic + garbage
         let mut fake_jpg = vec![0xFF, 0xD8, 0xFF, 0xE0];

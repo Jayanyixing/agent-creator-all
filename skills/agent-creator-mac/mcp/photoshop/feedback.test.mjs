@@ -69,8 +69,17 @@ test('JSX keeps the original return value and detects pre-existing tab switches'
  await withScratch(async dir=>{
   const a={id:33},b={id:45},app={activeDocument:a,documents:[a,b]}
   const ctx={app,File:function(path){return {open:()=>true,write:t=>writeFileSync(path,t),close(){}}}}
-  const code=observeScript('app.activeDocument=app.documents[1];return 27;',dir,true)
+  const code=observeScript('existing={};app.activeDocument=app.documents[1];return 27;',dir,true)
   assert.equal(vm.runInNewContext('(function(){'+code+'})()',ctx),27)
   assert.equal((await readStamp(dir)).status,'detached')
  })
+})
+
+test('nonfinite layer bounds never become a crop or a reported rectangle',()=>{
+ const px=n=>({as:()=>n})
+ const src={id:3,width:px(300),height:px(200),activeLayer:{bounds:[px(NaN),px(0),px(200),px(Infinity)]}}
+ const code=captureJSX({id:3},{feedback:'overview'},'/tmp')
+ const result=vm.runInNewContext('(function(){'+code+'})()',{app:{activeDocument:src,documents:[src]}})
+ assert.equal(result.layerBounds,undefined)
+ assert.equal(result.layerOverflowPx,undefined)
 })

@@ -5,6 +5,8 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -346,9 +348,24 @@ fn sniff_dxf_header_encoding(bytes: &[u8]) -> (String, String) {
     let mut acadver = "AC1009".to_string();
     let mut codepage = "ANSI_1252".to_string();
 
-    let mut lines = bytes.split(|&b| b == b'\n').map(|line| {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        String::from_utf8_lossy(line).into_owned()
+    let mut rest = bytes;
+    let mut lines = std::iter::from_fn(|| {
+        if rest.is_empty() {
+            return None;
+        }
+        let end = rest
+            .iter()
+            .position(|&b| b == b'\r' || b == b'\n')
+            .unwrap_or(rest.len());
+        let line = &rest[..end];
+        rest = &rest[end..];
+        let n = if rest.starts_with(b"\r\n") {
+            2
+        } else {
+            rest.len().min(1)
+        };
+        rest = &rest[n..];
+        Some(String::from_utf8_lossy(line))
     });
 
     let mut in_header = false;
@@ -392,18 +409,37 @@ fn sniff_dxf_header_encoding(bytes: &[u8]) -> (String, String) {
     (acadver, codepage)
 }
 
-fn decode_dxf_bytes(bytes: &[u8]) -> String {
+fn decode_dxf_bytes(bytes: &[u8]) -> Result<String, String> {
+    let has_bom = bytes.starts_with(b"\xef\xbb\xbf");
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     let (acadver, codepage) = sniff_dxf_header_encoding(bytes);
-    if acadver.as_str() >= "AC1021" {
-        match std::str::from_utf8(bytes) {
-            Ok(s) => s.to_string(),
-            Err(_) => String::from_utf8_lossy(bytes).into_owned(),
-        }
+    let enc = if has_bom || acadver.as_str() >= "AC1021" {
+        encoding_rs::UTF_8
     } else {
-        let enc = encoding_for_codepage(&codepage);
-        let (cow, _, _) = enc.decode(bytes);
-        cow.into_owned()
+        encoding_for_codepage(&codepage)
+    };
+    let (text, invalid) = enc.decode_without_bom_handling(bytes);
+    if invalid {
+        return Err(format!(
+            "Invalid DXF {} encoding; verify $DWGCODEPAGE",
+            enc.name()
+        ));
     }
+    Ok(text.into_owned())
+}
+
+// Decode only semantic values used by checks. Raw tags remain intact for diff.
+fn unescape_unicode(raw: &str) -> String {
+    static ESCAPE: OnceLock<Regex> = OnceLock::new();
+    let re = ESCAPE.get_or_init(|| Regex::new(r"\\[Uu]\+([0-9A-Fa-f]{4})").unwrap());
+    re.replace_all(raw, |c: &regex::Captures<'_>| {
+        u32::from_str_radix(&c[1], 16)
+            .ok()
+            .and_then(char::from_u32)
+            .map(|ch| ch.to_string())
+            .unwrap_or_else(|| c[0].to_owned())
+    })
+    .into_owned()
 }
 
 fn split_dxf_lines(text: &str) -> Vec<&str> {
@@ -638,13 +674,35 @@ fn split_into_entities(slice: &[RawTag]) -> Result<Vec<DxfEntity>, String> {
     Ok(grouped)
 }
 
+fn regular_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    let expanded = path
+        .strip_prefix("~")
+        .ok()
+        .and_then(|p| std::env::var_os("HOME").map(|h| Path::new(&h).join(p)));
+    let path = expanded.as_deref().unwrap_or(path);
+    if !path.is_file() {
+        return Err(format!("Expected a regular input file: {}", path.display()));
+    }
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err(format!("Expected a regular input file: {}", path.display()));
+    }
+    let mut data = Vec::new();
+    file.read_to_end(&mut data).map_err(|e| e.to_string())?;
+    Ok(data)
+}
+
 fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
-    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    let bytes = regular_bytes(path)?;
     let sha256 = hex::encode(Sha256::digest(&bytes));
     if bytes.starts_with(b"AutoCAD Binary DXF") {
         return Err("Only text DXF is supported".to_string());
     }
-    let decoded = decode_dxf_bytes(&bytes);
+    let decoded = decode_dxf_bytes(&bytes)?;
     let (tags, saw_eof, total_lines) = parse_tags(&decoded)?;
 
     let mut acadver = "AC1009".to_string();
@@ -1366,7 +1424,10 @@ fn run_rules(doc: &DxfDoc, contract: &Value, findings: &mut Vec<Value>) -> Resul
             let layer_lower = layer.to_lowercase();
             let actual = model
                 .iter()
-                .filter(|e| e.dxftype == ty_upper && e.layer().to_lowercase() == layer_lower)
+                .filter(|e| {
+                    e.dxftype == ty_upper
+                        && unescape_unicode(e.layer()).to_lowercase() == layer_lower
+                })
                 .count() as i64;
             let ok = actual == exp_count;
             item.insert(
@@ -1518,12 +1579,12 @@ fn run_rules(doc: &DxfDoc, contract: &Value, findings: &mut Vec<Value>) -> Resul
                     }
                 }
                 ("text", "TEXT") => {
-                    let actual = plain_text(entity.str_group(1).unwrap_or(""));
+                    let actual = plain_text(&unescape_unicode(entity.str_group(1).unwrap_or("")));
                     let ok = actual == exp_str;
                     (Value::String(actual), ok)
                 }
                 ("text", "MTEXT") => {
-                    let actual = plain_mtext(&entity.mtext_raw());
+                    let actual = plain_mtext(&unescape_unicode(&entity.mtext_raw()));
                     let ok = actual == exp_str;
                     (Value::String(actual), ok)
                 }
@@ -1806,7 +1867,7 @@ pub fn run(args: &[String]) -> u8 {
             let res: Result<(), String> = (|| {
                 let (doc, sha) = read_dxf(Path::new(&drawing))?;
                 inputs.insert("drawing_sha256".to_string(), sha);
-                let rule_bytes = fs::read(&rules_path).map_err(|e| e.to_string())?;
+                let rule_bytes = regular_bytes(Path::new(&rules_path))?;
                 inputs.insert(
                     "rules_sha256".to_string(),
                     hex::encode(Sha256::digest(&rule_bytes)),
@@ -1888,7 +1949,7 @@ pub fn run(args: &[String]) -> u8 {
                 inputs.insert("before_sha256".to_string(), sha_b);
                 let (after_doc, sha_a) = read_dxf(Path::new(&after_path))?;
                 inputs.insert("after_sha256".to_string(), sha_a);
-                let policy_bytes = fs::read(&policy_path).map_err(|e| e.to_string())?;
+                let policy_bytes = regular_bytes(Path::new(&policy_path))?;
                 inputs.insert(
                     "policy_sha256".to_string(),
                     hex::encode(Sha256::digest(&policy_bytes)),
@@ -1937,6 +1998,12 @@ pub fn run(args: &[String]) -> u8 {
     out.insert("mode".to_string(), Value::String(mode.to_string()));
     out.insert("status".to_string(), Value::String(status.to_string()));
     out.insert("inputs".to_string(), serde_json::to_value(&inputs).unwrap());
+    if mode == "diff" {
+        out.insert("coverage".into(), serde_json::json!({
+            "included": ["model_entities", "layout_entities", "block_entities", "INSUNITS"],
+            "excluded": ["layer_tables", "dimstyle_tables", "layout_settings", "external_references", "extension_objects"]
+        }));
+    }
     out.insert("findings".to_string(), Value::Array(findings));
 
     println!(

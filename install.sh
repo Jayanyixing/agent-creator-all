@@ -56,13 +56,13 @@ command -v rsync >/dev/null || { echo "需要 rsync" >&2; exit 2; }
 # Protect runtime dependency directories and compiled bridge/Rust build artifacts.
 pending=.migration-pending
 excludes=(
-  --exclude 'mcp/photoshop/node_modules'
-  --exclude 'mcp/autocad/.venv'
-  --exclude 'mcp/autocad/bridge/dist'
-  --exclude 'mcp/sketchup/target'
-  --exclude 'mcp/sketchup/dist'
-  --exclude 'rust/*/target'
-  --exclude 'rust/*/dist'
+  --exclude '/mcp/photoshop/node_modules'
+  --exclude '/mcp/autocad/.venv'
+  --exclude '/mcp/autocad/bridge/dist'
+  --exclude '/mcp/sketchup/target'
+  --exclude '/mcp/sketchup/dist'
+  --exclude '/rust/*/target'
+  --exclude '/rust/*/dist'
   --exclude "$pending"
   --exclude '__pycache__/'
   --exclude '.DS_Store'
@@ -129,9 +129,9 @@ for client in ${requested:-$all_clients}; do
       echo "[$client] 将完成未结束的迁移：$dst"
     fi
     if [ -d "$previous" ]; then
-      # Compare contents, not timestamps: copies made with cp -R never share the repo's mtimes.
-      echo "[$client] $previous 与仓库版本的内容差异（Only in 已安装目录 = 将删除）："
-      diff -rq -x node_modules -x .venv -x dist -x target -x "$pending" -x __pycache__ -x .DS_Store "$previous" "$src" | sed 's/^/  /' || true
+      echo "[$client] $previous 与仓库的差异（*deleting 标记将移除的项目）："
+      # Use the same path-specific filters as the actual sync, including nested dist/target.
+      rsync -an --checksum --itemize-changes --delete "${excludes[@]}" "$src/" "$previous/" | sed 's/^/  /'
     else
       echo "[$client] 将新装到 $dst"
     fi

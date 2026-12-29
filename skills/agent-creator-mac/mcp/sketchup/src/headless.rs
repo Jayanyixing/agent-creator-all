@@ -130,7 +130,7 @@ pub fn validate_export_stem(raw: &str) -> Result<String, String> {
             "Export 'name' must be a single filename without path separators: '{trimmed}'"
         ));
     }
-    if trimmed == "." || trimmed == ".." || trimmed.contains("..") {
+    if trimmed == "." || trimmed == ".." {
         return Err(format!(
             "Export 'name' must not contain relative path traversal ('..'): '{trimmed}'"
         ));
@@ -159,7 +159,7 @@ fn write_bytes_safe(
         }
     }
     if let Ok(meta) = fs::symlink_metadata(dst) {
-        if meta.is_dir() {
+        if meta.is_dir() || (meta.is_symlink() && dst.is_dir()) {
             return Err(format!(
                 "Output path '{}' is an existing directory",
                 dst.display()
@@ -475,137 +475,75 @@ where
     // Phase 3: Commit with full backup + rollback on any failure.
     let mut moved_backups: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut placed_new: Vec<PathBuf> = Vec::new();
-    let mut replaced_existing: Vec<PathBuf> = Vec::new();
-
-    let rollback = |placed_new: &[PathBuf],
-                    replaced_existing: &[PathBuf],
-                    moved_backups: &[(PathBuf, PathBuf)],
-                    created_dirs: &[PathBuf]| {
-        for p in placed_new.iter().rev() {
-            let _ = fs::remove_file(p);
-        }
-        for p in replaced_existing.iter().rev() {
-            let _ = fs::remove_file(p);
-        }
-        for (bak, orig_dst) in moved_backups.iter().rev() {
-            if fs::rename(bak, orig_dst).is_err() {
-                let _ = fs::copy(bak, orig_dst);
-                let _ = fs::remove_file(bak);
-            }
-        }
-        cleanup_dirs(created_dirs);
-    };
-
-    for (idx, (_, dst)) in staged_pairs.iter().enumerate() {
-        if let Err(e) = before_commit_idx(idx) {
-            rollback(
-                &placed_new,
-                &replaced_existing,
-                &moved_backups,
-                &created_dirs,
-            );
-            return Err(format!("{e} (destination rolled back cleanly)"));
-        }
-
-        let same_vol = stage_dir.join(format!("item_{idx}"));
-        if !overwrite {
-            let link_res = fs::hard_link(&same_vol, dst);
-            if let Err(link_err) = link_res {
-                if fs::symlink_metadata(dst).is_ok() {
-                    rollback(
-                        &placed_new,
-                        &replaced_existing,
-                        &moved_backups,
-                        &created_dirs,
-                    );
-                    return Err(format!(
-                        "{} already exists (overwrite=false; destination rolled back cleanly).",
-                        dst.display()
-                    ));
+    let commit = (|| -> Result<(), String> {
+        for (idx, (_, dst)) in staged_pairs.iter().enumerate() {
+            before_commit_idx(idx)?;
+            let same_vol = stage_dir.join(format!("item_{idx}"));
+            if overwrite {
+                match fs::symlink_metadata(dst) {
+                    Ok(_) if dst.is_dir() => {
+                        return Err(format!(
+                            "Target '{}' became a directory during publish",
+                            dst.display()
+                        ));
+                    }
+                    Ok(_) => {
+                        let backup = backup_dir.join(format!("bak_{idx}"));
+                        fs::rename(dst, &backup)
+                            .map_err(|e| format!("Failed to back up '{}': {e}", dst.display()))?;
+                        moved_backups.push((backup, dst.clone()));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("Cannot inspect '{}': {e}", dst.display())),
                 }
-                // Fallback for filesystems without hard links (e.g. exFAT): O_CREAT|O_EXCL copy.
-                let fallback_res = (|| -> std::io::Result<()> {
-                    let mut src_f = File::open(&same_vol)?;
-                    let mut dst_f = OpenOptions::new().write(true).create_new(true).open(dst)?;
-                    std::io::copy(&mut src_f, &mut dst_f)?;
-                    dst_f.sync_all()
-                })();
-                if let Err(fb_err) = fallback_res {
-                    rollback(
-                        &placed_new,
-                        &replaced_existing,
-                        &moved_backups,
-                        &created_dirs,
-                    );
-                    return Err(format!(
-                        "Failed to create '{}': {link_err}; fallback failed: {fb_err} (destination rolled back cleanly)",
-                        dst.display()
-                    ));
-                }
+                fs::rename(&same_vol, dst)
+                    .map_err(|e| format!("Failed to publish '{}': {e}", dst.display()))?;
+            } else if fs::hard_link(&same_vol, dst).is_err() {
+                // Filesystems without hard links: record ownership immediately,
+                // so a failed copy/sync cannot leave a partial file behind.
+                let mut src = File::open(&same_vol).map_err(|e| e.to_string())?;
+                let mut out = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(dst)
+                    .map_err(|e| {
+                        format!("Cannot create '{}' (overwrite=false): {e}", dst.display())
+                    })?;
+                placed_new.push(dst.clone());
+                std::io::copy(&mut src, &mut out)
+                    .and_then(|_| out.sync_all())
+                    .map_err(|e| format!("Cannot copy to '{}': {e}", dst.display()))?;
+                continue;
             }
             placed_new.push(dst.clone());
-        } else {
-            match fs::symlink_metadata(dst) {
-                Ok(m) => {
-                    if m.is_dir() {
-                        rollback(
-                            &placed_new,
-                            &replaced_existing,
-                            &moved_backups,
-                            &created_dirs,
-                        );
-                        return Err(format!(
-                            "Target path '{}' became a directory during publish (destination rolled back cleanly)",
-                            dst.display()
-                        ));
-                    }
-                    let bak = backup_dir.join(format!("bak_{idx}"));
-                    if let Err(e) = fs::rename(dst, &bak) {
-                        rollback(
-                            &placed_new,
-                            &replaced_existing,
-                            &moved_backups,
-                            &created_dirs,
-                        );
-                        return Err(format!(
-                            "Failed to back up existing '{}': {e} (destination rolled back cleanly)",
-                            dst.display()
-                        ));
-                    }
-                    moved_backups.push((bak, dst.clone()));
-                    if let Err(e) = fs::rename(&same_vol, dst) {
-                        rollback(
-                            &placed_new,
-                            &replaced_existing,
-                            &moved_backups,
-                            &created_dirs,
-                        );
-                        return Err(format!(
-                            "Failed to publish '{}': {e} (destination rolled back cleanly)",
-                            dst.display()
-                        ));
-                    }
-                    replaced_existing.push(dst.clone());
-                }
-                Err(_) => {
-                    if let Err(e) = fs::rename(&same_vol, dst) {
-                        rollback(
-                            &placed_new,
-                            &replaced_existing,
-                            &moved_backups,
-                            &created_dirs,
-                        );
-                        return Err(format!(
-                            "Failed to publish '{}': {e} (destination rolled back cleanly)",
-                            dst.display()
-                        ));
-                    }
-                    placed_new.push(dst.clone());
-                }
+        }
+        Ok(())
+    })();
+    if let Err(err) = commit {
+        let mut failures = Vec::new();
+        for path in placed_new.iter().rev() {
+            if let Err(e) = fs::remove_file(path) {
+                failures.push(format!("remove '{}': {e}", path.display()));
             }
         }
+        for (backup, original) in moved_backups.iter().rev() {
+            if let Err(e) = fs::rename(backup, original) {
+                failures.push(format!("restore '{}': {e}", original.display()));
+            }
+        }
+        if !failures.is_empty() {
+            // Never discard a backup after a failed restore.
+            let retained = tx_dir.keep();
+            return Err(format!(
+                "{err}; rollback incomplete: {}. Transaction retained at '{}'",
+                failures.join(", "),
+                retained.display()
+            ));
+        }
+        drop(tx_dir);
+        cleanup_dirs(&created_dirs);
+        return Err(format!("{err} (destination rolled back cleanly)"));
     }
-
     Ok(())
 }
 
@@ -1550,8 +1488,8 @@ struct SceneVisibility {
 /// - `SUSceneGetLayerFolders` lists folders hidden by the scene (hiding all descendant layers).
 /// - When `SUSceneGetUseHiddenLayers == false` (or `scene_opt == None`), current model
 ///   layer & folder visibility is preserved.
-/// - When `SUSceneGetUseHiddenObjects` / `SUSceneGetUseHiddenGeometry` is true, root entity
-///   hidden state comes from `SUSceneGetHiddenEntities`.
+/// - Hidden objects include nested groups and instances. Hidden geometry applies only
+///   to root faces. Each flag independently selects the scene or current model state.
 fn compute_scene_visibility(
     api: &SketchUpApi,
     model: SUModelRef,
@@ -2258,6 +2196,10 @@ pub fn headless_scenes(
             obj.insert("use_camera".into(), json!(use_cam));
             obj.insert("use_hidden_layers".into(), json!(use_layers));
             obj.insert("use_hidden_objects".into(), json!(use_hidden_obj));
+            obj.insert(
+                "use_hidden_geometry".into(),
+                json!(vis.use_scene_hidden_geometry),
+            );
             obj.insert("use_shadow_info".into(), json!(use_shadow));
             obj.insert("use_section_planes".into(), json!(use_section));
             obj.insert("use_style".into(), json!(use_style));
@@ -2574,7 +2516,8 @@ struct HierarchyCtx<'a> {
     include_hidden: bool,
     include_bounds: bool,
     count: usize,
-    truncated: bool,
+    depth_limited: bool,
+    node_limited: bool,
 }
 
 fn entity_ids(api: &SketchUpApi, ent: SUEntityRef) -> (i32, i64) {
@@ -2597,10 +2540,6 @@ fn walk_hierarchy(
     let api = ctx.api;
 
     for g in get_entities_groups(api, ents) {
-        if ctx.count >= ctx.max_nodes {
-            ctx.truncated = true;
-            return out;
-        }
         unsafe {
             let de = (api.SUGroupToDrawingElement)(g);
             let mut hidden = false;
@@ -2609,6 +2548,13 @@ fn walk_hierarchy(
             let _ = (api.SUDrawingElementGetLayer)(de, &mut layer);
             if !ctx.include_hidden && (hidden || !is_layer_effectively_visible(api, layer)) {
                 continue;
+            }
+            // Probe one eligible child beyond either limit. A hidden-only
+            // branch must not flag an otherwise complete visible tree.
+            if depth > ctx.max_depth || ctx.count >= ctx.max_nodes {
+                ctx.depth_limited |= depth > ctx.max_depth;
+                ctx.node_limited |= ctx.count >= ctx.max_nodes;
+                return out;
             }
             ctx.count += 1;
 
@@ -2651,23 +2597,17 @@ fn walk_hierarchy(
                     }
                 }
             }
-            if depth < ctx.max_depth
-                && children_count > 0
-                && ctx.count < ctx.max_nodes
-                && sub_ents.is_valid()
-            {
+            if children_count > 0 && sub_ents.is_valid() {
                 let kids = walk_hierarchy(ctx, sub_ents, &world_tr, depth + 1);
-                node.insert("children".into(), json!(kids));
+                if depth < ctx.max_depth && !kids.is_empty() {
+                    node.insert("children".into(), Value::Array(kids));
+                }
             }
             out.push(Value::Object(node));
         }
     }
 
     for inst in get_entities_instances(api, ents) {
-        if ctx.count >= ctx.max_nodes {
-            ctx.truncated = true;
-            return out;
-        }
         unsafe {
             let de = (api.SUComponentInstanceToDrawingElement)(inst);
             let mut hidden = false;
@@ -2676,6 +2616,13 @@ fn walk_hierarchy(
             let _ = (api.SUDrawingElementGetLayer)(de, &mut layer);
             if !ctx.include_hidden && (hidden || !is_layer_effectively_visible(api, layer)) {
                 continue;
+            }
+            // Probe one eligible child beyond either limit. A hidden-only
+            // branch must not flag an otherwise complete visible tree.
+            if depth > ctx.max_depth || ctx.count >= ctx.max_nodes {
+                ctx.depth_limited |= depth > ctx.max_depth;
+                ctx.node_limited |= ctx.count >= ctx.max_nodes;
+                return out;
             }
             ctx.count += 1;
 
@@ -2727,13 +2674,11 @@ fn walk_hierarchy(
                     }
                 }
             }
-            if depth < ctx.max_depth
-                && children_count > 0
-                && ctx.count < ctx.max_nodes
-                && sub_ents.is_valid()
-            {
+            if children_count > 0 && sub_ents.is_valid() {
                 let kids = walk_hierarchy(ctx, sub_ents, &world_tr, depth + 1);
-                node.insert("children".into(), json!(kids));
+                if depth < ctx.max_depth && !kids.is_empty() {
+                    node.insert("children".into(), Value::Array(kids));
+                }
             }
             out.push(Value::Object(node));
         }
@@ -2767,7 +2712,8 @@ pub fn headless_hierarchy(
             include_hidden,
             include_bounds,
             count: 0,
-            truncated: false,
+            depth_limited: false,
+            node_limited: false,
         };
 
         let nodes = if root_ents.is_valid() {
@@ -2776,12 +2722,20 @@ pub fn headless_hierarchy(
             Vec::new()
         };
 
+        let mut reasons = Vec::new();
+        if ctx.node_limited {
+            reasons.push("max_nodes");
+        }
+        if ctx.depth_limited {
+            reasons.push("max_depth");
+        }
         Ok(json!({
             "path": path.to_string_lossy(),
             "elapsed_ms": round_n(t0.elapsed().as_secs_f64() * 1000.0, 1),
             "cache_hit": cache_hit,
             "returned": ctx.count,
-            "truncated": ctx.truncated,
+            "truncated": !reasons.is_empty(),
+            "truncation_reasons": reasons,
             "nodes": nodes
         }))
     })
@@ -3510,11 +3464,11 @@ impl ObjExportCtx<'_> {
         self.vis.hidden_layers.contains(&layer.ptr)
     }
 
-    fn is_object_hidden(&self, ent: SUEntityRef, elem_hidden: bool, depth: usize) -> bool {
-        if depth == 0 && self.vis.use_scene_hidden_objects {
+    fn is_object_hidden(&self, ent: SUEntityRef, elem_hidden: bool) -> bool {
+        if self.vis.use_scene_hidden_objects {
             self.vis.scene_hidden_entities.contains(&ent.ptr)
         } else {
-            elem_hidden || self.vis.scene_hidden_entities.contains(&ent.ptr)
+            elem_hidden
         }
     }
 
@@ -3522,7 +3476,7 @@ impl ObjExportCtx<'_> {
         if depth == 0 && self.vis.use_scene_hidden_geometry {
             self.vis.scene_hidden_entities.contains(&ent.ptr)
         } else {
-            elem_hidden || self.vis.scene_hidden_entities.contains(&ent.ptr)
+            elem_hidden
         }
     }
 
@@ -3857,9 +3811,20 @@ impl ObjExportCtx<'_> {
         let cx = (wbb.min_point.x + wbb.max_point.x) * 0.5 * INCH_TO_MM;
         let cy = (wbb.min_point.y + wbb.max_point.y) * 0.5 * INCH_TO_MM;
         let cz = (wbb.min_point.z + wbb.max_point.z) * 0.5 * INCH_TO_MM;
-        let sx = (wbb.max_point.x - wbb.min_point.x) * INCH_TO_MM;
-        let sy = (wbb.max_point.y - wbb.min_point.y) * INCH_TO_MM;
-        let yaw = world_tr.values[1].atan2(world_tr.values[0]).to_degrees();
+        // The importer applies yaw. Use transformed local side lengths, not
+        // the footprint of the already rotated world-axis bounding box.
+        let o = world_tr.transform_point(lbb.min_point);
+        let x = world_tr.transform_point(SUPoint3D {
+            x: lbb.max_point.x,
+            ..lbb.min_point
+        });
+        let y = world_tr.transform_point(SUPoint3D {
+            y: lbb.max_point.y,
+            ..lbb.min_point
+        });
+        let sx = (x.x - o.x).hypot(x.y - o.y) * INCH_TO_MM;
+        let sy = (y.x - o.x).hypot(y.y - o.y) * INCH_TO_MM;
+        let yaw = (x.y - o.y).atan2(x.x - o.x).to_degrees();
         self.lights.push(json!({
             "tag": tag_name,
             "center": [round_n(cx, 2), round_n(cy, 2), round_n(cz, 2)],
@@ -3891,7 +3856,7 @@ impl ObjExportCtx<'_> {
                 let ent = (api.SUGroupToEntity)(g);
                 let mut hidden = false;
                 let _ = (api.SUDrawingElementGetHidden)(de, &mut hidden);
-                if self.is_object_hidden(ent, hidden, depth) {
+                if self.is_object_hidden(ent, hidden) {
                     continue;
                 }
                 let mut layer = SULayerRef::null();
@@ -3935,7 +3900,7 @@ impl ObjExportCtx<'_> {
                 let ent = (api.SUComponentInstanceToEntity)(inst);
                 let mut hidden = false;
                 let _ = (api.SUDrawingElementGetHidden)(de, &mut hidden);
-                if self.is_object_hidden(ent, hidden, depth) {
+                if self.is_object_hidden(ent, hidden) {
                     continue;
                 }
                 let mut layer = SULayerRef::null();
@@ -4114,7 +4079,9 @@ pub fn headless_export_obj(
 
         let mut materials_map: HashMap<*mut c_void, MatEntry> = HashMap::new();
         let mut used_mtl_names: HashSet<String> = HashSet::new();
-        used_mtl_names.insert("DefaultMaterial".into());
+        // sanitize_ident emits ASCII. Reserve file stems case-insensitively even
+        // when staging and publication volumes have different case rules.
+        used_mtl_names.insert("defaultmaterial".into());
         let mut staged_textures: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut mtl_buf = String::new();
         mtl_buf.push_str("# Exported by sketchup-mcp-rs (headless SketchUpAPI.framework)\n");
@@ -4125,7 +4092,7 @@ pub fn headless_export_obj(
             let base = sanitize_ident(&raw_name, &format!("Mat_{idx}"));
             let mut mtl_name = base.clone();
             let mut suffix = 1usize;
-            while !used_mtl_names.insert(mtl_name.clone()) {
+            while !used_mtl_names.insert(mtl_name.to_ascii_lowercase()) {
                 suffix += 1;
                 mtl_name = format!("{base}_{suffix}");
             }
@@ -4432,7 +4399,7 @@ pub fn headless_save_version(
         ));
     }
     if let Ok(meta) = fs::symlink_metadata(output_path) {
-        if meta.is_dir() {
+        if meta.is_dir() || (meta.is_symlink() && output_path.is_dir()) {
             return Err(format!(
                 "Output path '{}' is an existing directory",
                 output_path.display()

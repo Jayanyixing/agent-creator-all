@@ -58,7 +58,7 @@ pub fn apply_display_stroke(svg: &str, stroke_px: f64, display_px: f64) -> Strin
     sw_re
         .replace_all(svg, |caps: &regex::Captures<'_>| {
             let w = caps[1].parse::<f64>().unwrap_or(min_w);
-            format!("stroke-width: {:.1}", w * factor)
+            format!("stroke-width: {:.8}", (w * factor).max(1e-8))
         })
         .into_owned()
 }
@@ -159,7 +159,18 @@ fn write_svg_primitives<F>(
         };
         let rot_deg = -txt.rotation_rad.to_degrees();
         let line_step = txt.height * 1.35;
-        let tf_attr = if rot_deg.abs() > 1e-3 {
+        let block_offset = match txt.valign {
+            TextVAlign::Middle => -0.5,
+            TextVAlign::Bottom => -1.0,
+            TextVAlign::Top | TextVAlign::Baseline => 0.0,
+        } * txt.lines.len().saturating_sub(1) as f64
+            * line_step;
+        let tf_attr = if (txt.width_factor - 1.0).abs() > 1e-6 {
+            format!(
+                r#" transform="translate({x:.3} {y:.3}) rotate({rot_deg:.4}) scale({:.6} 1) translate({:.3} {:.3})""#,
+                txt.width_factor, -x, -y
+            )
+        } else if rot_deg.abs() > 1e-3 {
             format!(r#" transform="rotate({rot_deg:.2} {x:.3} {y:.3})""#)
         } else {
             String::new()
@@ -169,7 +180,7 @@ fn write_svg_primitives<F>(
             if line.is_empty() {
                 continue;
             }
-            let ly = y + (li as f64) * line_step;
+            let ly = y + block_offset + (li as f64) * line_step;
             let escaped = xml_escape(line);
             let _ = writeln!(
                 svg,

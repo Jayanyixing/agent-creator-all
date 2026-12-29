@@ -37,6 +37,8 @@
 | `skp_headless_export_obj` | `export-obj <file.skp> --folder <DIR>` | 临时目录完整暂存、全目标冲突与目录预检、`overwrite=true` 同卷备份/失败自动回滚的事务性无头三角化导出：Blender 就绪 `<name>.obj`（米、Y-up、处理镜像变换与继承材质/UV）、`<name>.mtl` + 内嵌贴图、`<name>_cameras.json`、`<name>_lights.json` 与 `<name>_sun.json` |
 | `skp_headless_save_version` | `save-version <in.skp> <out.skp> --version V` | 无需开桌面软件即可转存旧版或当前版 SKP（统一别名解析支持 `latest`/`current`/`2021+`/`versionless`/`2026`/`2020`/`v2020`/`2018`/`8` 等），写后回读校验目标版本、禁止原位覆盖输入文件，并逐项汇报已执行与跳过项（如 API 14.0 跳过未使用材质清理） |
 
+检索条件与场景名称按原字符串传递，方括号名称也不例外。数值范围须为六个有限数，三个方向的最小值均不得大于对应最大值。树形盘点若返回 `truncated=true`，按范围重新检查。需要另存时提供明确路径，省略路径表示保存当前文档。文件存在而本次写入未获证实时，先检查活动路径和文件状态。
+
 ### 大模型检索与导出
 
 `skp_headless_find` 单次默认返回 100 项，最多 500 项。用返回的 `next_cursor` 原样作为下次的 `cursor`（CLI 用 `--cursor`）。保持文件、过滤条件和深度一致，模型变化后重新查询。`max_scan`（`--max-scan`）控制单页访问量，默认上限为 200000 个节点，途经的组和组件也占用额度。
@@ -124,7 +126,7 @@ OBJ 导出检测到循环或超出深度上限时停止发布。可先在副本�
   - 复核 `mixed_orientation`、`heavy_textures`、`untagged_geometry`；正式交付前按需执行 `purge_unused` 瘦身。
   - 若为室内精装/算量任务，加跑 `check_design` 与 `interior_takeoff` 核对净高、门宽、碰撞与房面积差。
 - **L3 落盘、无头回读与版本实测**：
-  - 新文件或副本用 `save_model(path="/abs/new.skp")`（涉及旧版交付传 `version` 或用 `skp_headless_save_version`）；原位保存前先确认活动模型完整路径。
+  - 新文件或副本用 `save_model(path="/abs/new.skp")`（涉及旧版交付传 `version` 或用 `skp_headless_save_version`）；原位保存前先确认活动模型完整路径。转为 2020 及更早格式时可另存至新文件，原位转换须显式传 `overwrite=true`。普通保存不受影响。
   - 在磁盘最终路径运行无头校验（推荐原生 Rust `skp_headless_info` 或 CLI `sketchup-mcp-rs audit --verify-sdk` / `scripts/skp_audit.py --verify-sdk`）核对文件头、实际版本、ZIP 容器完整性、PNG 缩略图全帧解码与 `SketchUpAPI.framework` 真实可读性（特别是 ≤2020 旧版二进制截断检测）：
     ```bash
     sketchup-mcp-rs audit "/abs/delivery.skp" --expected-version 2021+ --require-thumbnail --verify-sdk

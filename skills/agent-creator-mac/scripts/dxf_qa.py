@@ -9,12 +9,16 @@ import json
 import math
 import os
 import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
 
 try:
     import ezdxf
+    from ezdxf.lldxf.encoding import decode_dxf_unicode
+    from ezdxf.lldxf.types import TYPE_TABLE
+    from ezdxf.tools.text import plain_mtext, plain_text
     from ezdxf.lldxf.tagwriter import TagCollector
 except ImportError:  # pragma: no cover
     ezdxf = None  # type: ignore[assignment]
@@ -29,12 +33,11 @@ def _find_ac_tools() -> Path | None:
         p = Path(env_bin)
         if p.is_file() and os.access(str(p), os.X_OK):
             return p
-    local = Path(__file__).resolve().parent.parent / "rust/ac-tools/dist/ac-tools"
-    if local.is_file() and os.access(str(local), os.X_OK):
-        return local
-    home_bin = Path.home() / ".local/bin/ac-tools"
-    if home_bin.is_file() and os.access(str(home_bin), os.X_OK):
-        return home_bin
+    # All clients share one installation. Prefer it over stale per-client builds.
+    for candidate in (Path.home() / ".local/bin/ac-tools",
+                      Path(__file__).resolve().parents[1] / "rust/ac-tools/dist/ac-tools"):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
     return None
 
 
@@ -52,14 +55,67 @@ def _dispatch_ac_tools(argv: list[str]) -> int | None:
     return proc.returncode
 
 
+def regular_bytes(path):
+    path = path.expanduser()
+    if not path.is_file():
+        raise ValueError(f"Expected a regular input file: {path}")
+    with open(path, "rb", opener=lambda name, flags: os.open(name, flags | getattr(os, "O_NONBLOCK", 0))) as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError(f"Expected a regular input file: {path}")
+        return stream.read()
+
+
+def validate_pairs(stream):
+    """Preserve raw line/handle diagnostics before ezdxf normalizes numeric tags."""
+    record = owner = ""
+    in_section = False
+    line = 0
+    for code_line in stream:
+        line += 2
+        raw = stream.readline()
+        if not raw:
+            raise ValueError(f"Unpaired DXF code at line {line - 1}")
+        code = int(code_line.strip())
+        value = raw.strip()
+        if code == 0:
+            record, owner = value, ""
+            if value == "SECTION":
+                if in_section:
+                    raise ValueError(f"Missing ENDSEC before line {line}")
+                in_section = True
+            elif value == "ENDSEC":
+                in_section = False
+            elif value == "EOF":
+                if in_section:
+                    raise ValueError("Missing ENDSEC before EOF")
+                return
+        elif code in (5, 105):
+            owner = value
+        else:
+            kind = TYPE_TABLE.get(code)
+            if kind in (float, int):
+                try:
+                    number = kind(value)
+                    if kind is float and not math.isfinite(number):
+                        raise ValueError
+                except ValueError as exc:
+                    raise ValueError(f"Invalid {record} (handle {owner}) group {code} "
+                                     f"value {value!r} at line {line}") from exc
+    raise ValueError("Missing ENDSEC and EOF" if in_section else "Missing EOF")
+
+
 def read_dxf(path):
     # Hash the same bytes the parser receives. Never save a drawing.
-    data = path.read_bytes()
+    data = regular_bytes(path)
     if data.startswith(b"AutoCAD Binary DXF"):
         raise ValueError("Only text DXF is supported")
-    info = ezdxf.lldxf.validator.dxf_info(io.TextIOWrapper(io.BytesIO(data), encoding="ascii", errors="ignore"))
-    encoding = "utf-8" if info.version >= "AC1021" else info.encoding
-    doc = ezdxf.read(io.StringIO(data.decode(encoding, errors="surrogateescape"), newline=None))
+    payload = data.removeprefix(b"\xef\xbb\xbf")
+    info = ezdxf.lldxf.validator.dxf_info(io.TextIOWrapper(io.BytesIO(payload), encoding="ascii", errors="ignore"))
+    encoding = "utf-8" if info.version >= "AC1021" or len(payload) != len(data) else info.encoding
+    stream = io.StringIO(payload.decode(encoding), newline=None)
+    validate_pairs(stream)
+    stream.seek(0)
+    doc = ezdxf.read(stream)
     return doc, hashlib.sha256(data).hexdigest()
 
 
@@ -128,7 +184,7 @@ def run_rules(doc, contract, findings):
             checked_fields(rule, ("kind", "expected", "type", "layer"))
             if not all(isinstance(rule[k], str) and rule[k] for k in ("type", "layer")) or type(expected) is not int or expected < 0:
                 raise ValueError("count requires a type, layer and nonnegative integer")
-            actual = sum(e.dxftype() == rule["type"].upper() and e.dxf.layer.casefold() == rule["layer"].casefold() for e in model)
+            actual = sum(e.dxftype() == rule["type"].upper() and decode_dxf_unicode(e.dxf.layer).casefold() == rule["layer"].casefold() for e in model)
             ok = actual == expected
         elif kind in ("length", "dimension", "closed", "endpoints", "radius", "text"):
             exact = kind in ("closed", "text")
@@ -164,7 +220,8 @@ def run_rules(doc, contract, findings):
                 elif kind == "endpoints" and dtype == "LINE":
                     actual = [[finite(c) for c in p] for p in (entity.dxf.start, entity.dxf.end)]
                 elif kind == "text" and dtype in ("TEXT", "MTEXT"):
-                    actual = entity.plain_text()
+                    decode = plain_mtext if dtype == "MTEXT" else plain_text
+                    actual = decode(decode_dxf_unicode(entity.text if dtype == "MTEXT" else entity.dxf.text))
                 elif kind == "dimension" and dtype == "DIMENSION":
                     actual, display_ok = linear_dimension(entity, rule["tolerance"])
                     item["manual_text_consistent"] = display_ok
@@ -259,21 +316,27 @@ def main(argv=None):
     try:
         if args.mode == "check":
             doc, inputs["drawing_sha256"] = read_dxf(args.drawing)
-            rule_bytes = args.rules.read_bytes()
+            rule_bytes = regular_bytes(args.rules)
             inputs["rules_sha256"] = hashlib.sha256(rule_bytes).hexdigest()
             run_rules(doc, json.loads(rule_bytes), findings)
         else:
             before, inputs["before_sha256"] = read_dxf(args.before)
             after, inputs["after_sha256"] = read_dxf(args.after)
-            policy_bytes = args.policy.read_bytes()
+            policy_bytes = regular_bytes(args.policy)
             inputs["policy_sha256"] = hashlib.sha256(policy_bytes).hexdigest()
             run_diff(before, after, json.loads(policy_bytes), findings)
     except (OSError, ValueError, TypeError, AttributeError, KeyError, NotImplementedError, *((ezdxf.DXFError,) if ezdxf is not None else ())) as exc:
         findings.append({"check": "input_or_coverage", "status": "pending", "reason": str(exc)})
     statuses = {item["status"] for item in findings}
     status = "failed" if "failed" in statuses else "pending" if "pending" in statuses else "passed"
-    print(json.dumps({"schema_version": 1, "mode": args.mode, "status": status,
-                      "inputs": inputs, "findings": findings}, ensure_ascii=False, indent=2))
+    report = {"schema_version": 1, "mode": args.mode, "status": status,
+              "inputs": inputs, "findings": findings}
+    if args.mode == "diff":
+        report["coverage"] = {
+            "included": ["model_entities", "layout_entities", "block_entities", "INSUNITS"],
+            "excluded": ["layer_tables", "dimstyle_tables", "layout_settings", "external_references", "extension_objects"],
+        }
+    print(json.dumps(report, ensure_ascii=False, indent=2))
     return {"passed": 0, "failed": 1, "pending": 2}[status]
 
 

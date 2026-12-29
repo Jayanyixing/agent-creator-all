@@ -26,7 +26,7 @@ bash "$skill_dir/rust/build_all.sh"
 
 ```sh
 cad_bin="$HOME/.local/bin/cad-dxf-rs"
-cad_py="$HOME/.local/share/autocad-mcp/.venv/bin/python"
+cad_py="$skill_dir/mcp/autocad/.venv/bin/python"
 cad_drawings="$skill_dir/mcp/autocad/drawings.py"
 su_bin="$HOME/.local/bin/sketchup-mcp-rs"
 su_upstream="$HOME/.local/share/sketchup-mcp/server/index.mjs"
@@ -68,7 +68,7 @@ claude mcp add --scope user --env BLENDER_PORT=9877 --transport stdio blender --
 
 ```json
 "cad-dxf": {"command": "/Users/<user>/.local/bin/cad-dxf-rs", "args": [],
-            "env": {"CAD_DRAWING_PYTHON": "/Users/<user>/.local/share/autocad-mcp/.venv/bin/python",
+            "env": {"CAD_DRAWING_PYTHON": "/Users/<user>/.gemini/config/skills/agent-creator-mac/mcp/autocad/.venv/bin/python",
                     "CAD_DRAWINGS_PY": "/Users/<user>/.gemini/config/skills/agent-creator-mac/mcp/autocad/drawings.py"}},
 "sketchup": {"command": "/Users/<user>/.local/bin/sketchup-mcp-rs", "args": [],
              "env": {"SKETCHUP_MCP_TIMEOUT": "600", "SKETCHUP_MCP_UPSTREAM": "/Users/<user>/.local/share/sketchup-mcp/server/index.mjs"}},
@@ -92,6 +92,12 @@ hermes mcp add photoshop --command "$ps_bin" --env ANALYTICS_DISABLED=1 --env PS
 Blender 的参数里有 `--port`。若 Hermes 把它当作自己的选项而报错，就在 Hermes 的 MCP 配置中把参数写成 `mcp-for-blender@2.5.2`、`--port`、`9877` 三项。
 
 注册后重新加载 MCP 或开启新会话，确认工具已出现：`drawing_summary`、`autocad_status`、`autocad_live_status`、`skp_headless_info`、`skp_headless_export_obj`、`ping`、`capture_views`、`get_hierarchy`、`get_scene_info`、`photoshop_ping`、`photoshop_inspect_canvas`、`photoshop_audit_psd`。
+
+### 版本与按需启动
+
+CLI 包装脚本依次选择显式指定的程序、用户共享安装和技能内的 `dist`。需要验证某一份构建时，用 `AC_TOOLS_BIN` 或 `SKETCHUP_MCP_RS_BIN` 指定绝对路径。CAD Worker 可使用与 `drawings.py` 同目录的 `.venv/bin/python`，已配置的共享虚拟环境也可继续使用。
+
+使用按需启动器的环境升级后，要从新进程同时核对版本、工具、提示词和资源。Photoshop 离线审计及只读状态不需要常驻，正在编辑的会话应保留。未安装按需启动器时直接注册程序即可。
 
 ## 已验证范围
 

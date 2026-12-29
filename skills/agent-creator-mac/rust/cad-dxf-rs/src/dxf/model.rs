@@ -375,6 +375,29 @@ pub struct ViewportData {
 }
 
 #[derive(Debug, Clone)]
+pub enum MeshTopology {
+    /// M-major vertex order; POLYLINE flag 1 supplies closure along M.
+    Grid { m: usize, n: usize, closed_n: bool },
+    /// Signed 1-based indices. A negative index hides the following edge.
+    Polyface(Vec<[i32; 4]>),
+}
+
+impl MeshTopology {
+    pub(crate) fn valid(&self, count: usize) -> bool {
+        match self {
+            Self::Grid { m, n, .. } => *m >= 2 && *n >= 2 && m.checked_mul(*n) == Some(count),
+            Self::Polyface(faces) => {
+                !faces.is_empty()
+                    && faces.iter().all(|face| {
+                        face[..3].iter().all(|id| *id != 0)
+                            && face.iter().all(|id| id.unsigned_abs() as usize <= count)
+                    })
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum EntityKind {
     Line {
         start: Point3,
@@ -402,6 +425,8 @@ pub enum EntityKind {
         vertices: Vec<(Point3, f64)>,
         closed: bool,
         is_3d: bool,
+        elevation: Option<f64>,
+        mesh: Option<MeshTopology>,
     },
     Ellipse {
         center: Point3,
@@ -425,6 +450,7 @@ pub enum EntityKind {
         is_3dface: bool,
     },
     Hatch {
+        elevation: f64,
         pattern_name: String,
         solid_fill: bool,
         pattern_angle: f64,
@@ -465,6 +491,12 @@ pub enum EntityKind {
     },
     Leader {
         vertices: Vec<Point3>,
+    },
+    MultiLeader {
+        lines: Vec<Vec<Point3>>,
+        text: String,
+        anchor: Option<Point3>,
+        height: f64,
     },
     Viewport(ViewportData),
     Other,

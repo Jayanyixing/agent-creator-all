@@ -23,12 +23,11 @@ def _find_ac_tools() -> Path | None:
         p = Path(env_bin)
         if p.is_file() and os.access(str(p), os.X_OK):
             return p
-    local = Path(__file__).resolve().parent.parent / "rust/ac-tools/dist/ac-tools"
-    if local.is_file() and os.access(str(local), os.X_OK):
-        return local
-    home_bin = Path.home() / ".local/bin/ac-tools"
-    if home_bin.is_file() and os.access(str(home_bin), os.X_OK):
-        return home_bin
+    # All clients share one installation. Prefer it over stale per-client builds.
+    for candidate in (Path.home() / ".local/bin/ac-tools",
+                      Path(__file__).resolve().parents[1] / "rust/ac-tools/dist/ac-tools"):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
     return None
 
 
@@ -45,7 +44,9 @@ def _dispatch_ac_tools(argv: list[str]) -> int | None:
         sys.stderr.write(proc.stderr)
     return proc.returncode
 
-DWG_VERSIONS = {"R14", "2000", "2004", "2007", "2010", "2013", "2018"}
+DWG_HEADERS = {"R14": b"AC1014", "2000": b"AC1015", "2004": b"AC1018", "2007": b"AC1021",
+               "2010": b"AC1024", "2013": b"AC1027", "2018": b"AC1032"}
+DWG_VERSIONS = set(DWG_HEADERS)
 
 
 def find_accoreconsole() -> str:
@@ -97,6 +98,7 @@ READBACK = r"""(princ (strcat "\n__CAD_INSUNITS=" (itoa (getvar "INSUNITS")) "\n
 
 
 def readback(output: str) -> dict:
+    output = output.replace("\r\n", "\n")
     counts = {}
     for marker, key in (("INSUNITS", "insunits"), ("TOTAL", "total_entities"),
                         ("MODEL", "model_entities"), ("LAYOUT_COUNT", "layout_count")):
@@ -111,18 +113,28 @@ def readback(output: str) -> dict:
     return dict(counts, layouts=layouts)
 
 
+class VersionMismatch(RuntimeError):
+    def __init__(self, version, expected, actual):
+        self.fields = dict(requested_version=version, expected_magic=expected.decode("ascii"),
+                           actual_magic=actual.decode("ascii", "replace"))
+        super().__init__(f"DWG version mismatch: expected {expected!r}, got {actual!r}")
+
+
 def dxf_to_dwg(src_dxf: Path, dst_dwg: Path, version: str = "2018", verify: bool = True, timeout: int = 120) -> dict:
     """Convert src_dxf to native DWG atomically using isolated temp staging."""
     if dst_dwg.suffix.lower() != ".dwg":
         raise ValueError(f"Expected a .dwg output path: {dst_dwg}")
-    src_dxf = src_dxf.resolve()
-    dst_dwg = dst_dwg.resolve()
+    src_dxf = src_dxf.expanduser().resolve()
+    dst_dwg = dst_dwg.expanduser()
+    dst_dwg = dst_dwg.parent.resolve() / dst_dwg.name
+    if not 1 <= timeout <= 3600:
+        raise ValueError("Timeout must be 1 to 3600 seconds")
     if not src_dxf.is_file():
         raise FileNotFoundError(f"Input DXF not found: {src_dxf}")
     if dst_dwg.exists() and src_dxf.samefile(dst_dwg):
         raise ValueError("DXF input and DWG output must be different files")
-    if dst_dwg.suffix.lower() != ".dwg":
-        raise ValueError(f"Resolved output must be a .dwg file: {dst_dwg}")
+    if dst_dwg.is_symlink() and not dst_dwg.exists():
+        raise ValueError("Output is a dangling symlink")
     if dst_dwg.is_dir():
         raise IsADirectoryError(dst_dwg)
     if version not in DWG_VERSIONS:
@@ -137,15 +149,16 @@ def dxf_to_dwg(src_dxf: Path, dst_dwg: Path, version: str = "2018", verify: bool
         tmp_out = tmp_dir / "out.dwg"
         save_scr = tmp_dir / "save.scr"
         shutil.copy2(src_dxf, tmp_in)
-        save_scr.write_text((READBACK if verify else "") + f'(command "_.SAVEAS" "{version}" "{tmp_out.as_posix()}")\n_.QUIT\n', encoding="utf-8")
+        output_literal = json.dumps(tmp_out.as_posix(), ensure_ascii=False)
+        save_scr.write_text((READBACK if verify else "") + f'(command "_.SAVEAS" "{version}" {output_literal})\n_.QUIT\n', encoding="utf-8")
 
         conv_out = run_console(console, tmp_in, save_scr, tmp_dir, readonly=False, timeout=timeout)
         if not tmp_out.is_file() or tmp_out.stat().st_size == 0:
             raise RuntimeError(f"SAVEAS did not produce DWG:\n{conv_out[-800:]}")
         with tmp_out.open("rb") as stream:
             magic = stream.read(6)
-        if not magic.startswith(b"AC10"):
-            raise RuntimeError(f"Invalid DWG header {magic!r}")
+        if magic != DWG_HEADERS[version]:
+            raise VersionMismatch(version, DWG_HEADERS[version], magic)
 
         summary = {"version_magic": magic.decode("ascii", "replace"), "bytes": tmp_out.stat().st_size}
         if verify:
@@ -193,6 +206,8 @@ def main() -> int:
         result, code = dict(info, status="ok", verified=not args.no_verify), 0
     except (ValueError, FileNotFoundError, IsADirectoryError) as exc:
         result, code = {"status": "error", "reason": f"{type(exc).__name__}: {exc}"}, 2
+    except VersionMismatch as exc:
+        result, code = {"status": "failed", "reason": str(exc), **exc.fields}, 1
     except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
         result, code = {"status": "failed", "reason": f"{type(exc).__name__}: {exc}"}, 1
     print(json.dumps(result, ensure_ascii=False, indent=2))

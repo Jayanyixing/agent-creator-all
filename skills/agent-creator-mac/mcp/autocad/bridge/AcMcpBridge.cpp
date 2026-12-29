@@ -13,6 +13,7 @@
 //   - eval_fast : Synchronous acedEvaluateLisp in command context (~10-30ms)
 //                 for pure AutoLISP queries & entget/entmake/ssget operations.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -22,7 +23,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
-#include <fstream>
+#include <fcntl.h>
+#include <poll.h>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -137,6 +139,7 @@ int acutPrintf(const wchar_t* fmt, ...);
 void acrxRegisterAppMDIAware(void* appId);
 int acutRelRb(resbuf* pRb);
 int acedGetVar(const wchar_t* sym, resbuf* result);
+int acedSetVar(const wchar_t* sym, const resbuf* value);
 int acedEvaluateLisp(const wchar_t* expr, resbuf*& result);
 int acedSSGetFirst(resbuf** gset, resbuf** pset);
 int acedSSLength(const long long* sname, int* len);
@@ -147,6 +150,7 @@ int acedDefun(const wchar_t* sname, int nFuncNum);
 int acedRegFunc(int (*fhdl)(), int fcode);
 resbuf* acedGetArgs();
 int acedRetT();
+int acedRetNil();
 
 // ---------------------------------------------------------------------------
 // UTF-8 <-> UTF-32 (macOS wchar_t) helpers
@@ -282,7 +286,9 @@ struct JsonObject {
         const auto* v = get(k);
         if (!v) return def;
         if (v->type == JsonValue::Int) return v->ival;
-        if (v->type == JsonValue::Double) return static_cast<int64_t>(v->dval);
+        if (v->type == JsonValue::Double && std::isfinite(v->dval) &&
+            v->dval >= -0x1p63 && v->dval < 0x1p63 && std::trunc(v->dval) == v->dval)
+            return static_cast<int64_t>(v->dval);
         return def;
     }
 };
@@ -439,14 +445,17 @@ class JsonParser {
                 while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') ++pos_;
             }
             std::string num = s_.substr(start, pos_ - start);
+            char* end = nullptr;
+            errno = 0;
             if (is_float) {
                 val.type = JsonValue::Double;
-                val.dval = std::strtod(num.c_str(), nullptr);
+                val.dval = std::strtod(num.c_str(), &end);
+                if (!std::isfinite(val.dval)) return false;
             } else {
                 val.type = JsonValue::Int;
-                val.ival = std::strtoll(num.c_str(), nullptr, 10);
+                val.ival = std::strtoll(num.c_str(), &end, 10);
             }
-            return true;
+            return errno != ERANGE && end == num.c_str() + num.size();
         }
         return false;
     }
@@ -645,6 +654,38 @@ static inline bool lisp_eval_ok(int rc) {
     return rc == 1 || rc == kRTNORM;
 }
 
+// mkstemps creates each private file exclusively (0600). Write through the
+// original descriptor and do not publish its pathname until close succeeds.
+class TempLisp {
+    std::string path_;
+public:
+    TempLisp() = default;
+    TempLisp(const TempLisp&) = delete;
+    TempLisp& operator=(const TempLisp&) = delete;
+    ~TempLisp() { if (!path_.empty()) ::unlink(path_.c_str()); }
+    const std::string& path() const { return path_; }
+    bool write(const std::string& body) {
+        char name[] = "/tmp/acmcp_XXXXXXXX.lsp";
+        int fd = ::mkstemps(name, 4);
+        if (fd < 0) return false;
+        path_ = name;
+        bool ok = (::fcntl(fd, F_SETFD, FD_CLOEXEC) == 0);
+        size_t pos = 0;
+        while (ok && pos < body.size()) {
+            const ssize_t n = ::write(fd, body.data() + pos, body.size() - pos);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { ok = false; break; }
+            pos += static_cast<size_t>(n);
+        }
+        return ::close(fd) == 0 && ok;
+    }
+};
+
+// Do not enqueue a block from this dylib for execution after its unload.
+static void wake_main_queue() {
+    dispatch_async_f(dispatch_get_main_queue(), nullptr, ::free);
+}
+
 // ---------------------------------------------------------------------------
 // Request dispatch infrastructure
 // ---------------------------------------------------------------------------
@@ -654,8 +695,11 @@ static std::string g_exec_path;
 static std::string g_socket_path;
 static std::atomic<bool> g_running{false};
 static int g_listen_fd = -1;
+static struct stat g_bound_socket{};
 static std::thread g_server_thread;
 static std::mutex g_lisp_exec_mu; // serialize run_lisp jobs cleanly
+static std::atomic<size_t> g_host_callbacks{0};
+static std::atomic<uint64_t> g_active_runner{0};
 static std::mutex g_pending_mu;
 static std::unordered_map<uint64_t, std::shared_ptr<struct Job>> g_pending_jobs;
 
@@ -671,6 +715,28 @@ struct Job {
 
     // For run_lisp command-fiber handoff
     std::string runner_lsp_path;
+    uint64_t sequence = 0;
+    AcApDocument* target = nullptr;
+    std::string target_path;
+    std::shared_ptr<Job> result_job;
+
+    void capture_target(AcApDocument* current) {
+        target = current;
+        target_path = wide_to_utf8(reinterpret_cast<AcApDocImpDocument*>(current)->fileName());
+    }
+    bool matches_target(AcApDocument* current) const {
+        return current && current == target &&
+            wide_to_utf8(reinterpret_cast<AcApDocImpDocument*>(current)->fileName()) == target_path;
+    }
+
+    bool wait_until(std::unique_lock<std::mutex>& lk, std::chrono::steady_clock::time_point deadline) {
+        while (!done && g_running.load()) {
+            auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) break;
+            cv.wait_until(lk, std::min(deadline, now + std::chrono::milliseconds(50)));
+        }
+        return done;
+    }
 
     void finish(std::string json) {
         {
@@ -686,6 +752,8 @@ struct Job {
 
 struct JobHolder {
     std::shared_ptr<Job> job;
+    explicit JobHolder(std::shared_ptr<Job> j) : job(std::move(j)) { ++g_host_callbacks; }
+    ~JobHolder() { --g_host_callbacks; }
 };
 
 static std::string make_error_json(const std::string& msg) {
@@ -699,6 +767,7 @@ static std::string make_error_json(const std::string& msg) {
 //   - Native UTF-32 resbuf -> exact UTF-8 JSON with instant CV wakeup!
 static int acmcp_report_callback() {
     resbuf* args = acedGetArgs();
+    std::unique_ptr<resbuf, decltype(&acutRelRb)> release(args, &acutRelRb);
     const resbuf* cur = args;
     if (!cur || cur->restype != kRTSTR || !cur->resval.rstring) {
         acedRetT();
@@ -708,6 +777,9 @@ static int acmcp_report_callback() {
     cur = cur->rbnext;
 
     uint64_t seq = std::strtoull(seq_str.c_str(), nullptr, 10);
+
+    uint64_t active = seq;
+    g_active_runner.compare_exchange_strong(active, 0);
 
     // Arg 2: value (any LISP value, including nested lists / dotted pairs)
     std::string result_json = cur ? serialize_rb_node(cur) : "null";
@@ -757,35 +829,59 @@ static int acmcp_report_callback() {
     return kRTNORM;
 }
 
+// A queued load must still belong to a live request in its original drawing.
+// This runs inside the host command context, never on the socket thread.
+static int acmcp_begin_callback() {
+    resbuf* args = acedGetArgs();
+    const uint64_t seq = args && args->restype == kRTSTR && args->resval.rstring
+        ? std::wcstoull(args->resval.rstring, nullptr, 10) : 0;
+    if (args) acutRelRb(args);
+    auto* mgr = AcApDocImpManager::acDocMgrObj();
+    auto* cur = mgr ? mgr->curDocument() : nullptr;
+    bool start = false;
+    {
+        std::lock_guard<std::mutex> lk(g_pending_mu);
+        auto it = g_pending_jobs.find(seq);
+        if (it != g_pending_jobs.end() && g_running.load() &&
+            it->second->matches_target(cur) && g_active_runner.load() == 0) {
+            g_active_runner.store(seq);
+            start = true;
+        }
+    }
+    if (start) acedRetT(); else acedRetNil();
+    return kRTNORM;
+}
+
 static void register_lisp_callbacks() {
     acedDefun(L"_acmcp_report", 1);
     acedRegFunc(acmcp_report_callback, 1);
+    acedDefun(L"_acmcp_begin", 2);
+    acedRegFunc(acmcp_begin_callback, 2);
 }
 
 // Pure-LISP fast evaluator inside Command Context (NO interactive (command ...) calls!)
 static void cmd_ctx_eval_fast(void* pData) {
     std::unique_ptr<JobHolder> holder(static_cast<JobHolder*>(pData));
     auto job = holder->job;
-    if (job->cancelled.load()) return;
+    if (job->cancelled.load() || !g_running.load()) return;
 
     const std::string code = job->req.get_str("code");
-    const uint64_t seq = ++g_req_seq;
-
-    char tmp_path[128];
-    std::snprintf(tmp_path, sizeof(tmp_path), "/tmp/acmcp_fast_%d_%llu.lsp",
-                  static_cast<int>(getpid()), static_cast<unsigned long long>(seq));
-    {
-        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
-        if (!ofs) {
-            job->finish(make_error_json("Failed to create temp LISP file"));
-            return;
-        }
-        ofs.write("\xEF\xBB\xBF", 3); // UTF-8 BOM guarantees Unicode load regardless of locale
-        ofs.write(code.data(), static_cast<std::streamsize>(code.size()));
-        ofs << "\n";
+    auto* mgr = AcApDocImpManager::acDocMgrObj();
+    if (!mgr || !job->matches_target(mgr->curDocument()) || (get_cmdactive() & 3) != 0) {
+        job->finish(make_error_json("Active document changed or became busy before evaluation"));
+        return;
     }
-
-    std::string escaped_path = escape_lisp_string(tmp_path);
+    TempLisp file;
+    if (!file.write("\xEF\xBB\xBF" + code + "\n")) {
+        job->finish(make_error_json("Failed to create temp LISP file"));
+        return;
+    }
+    const int secure_load = get_sysvar_int(L"SECURELOAD");
+    if (secure_load < 0) {
+        job->finish(make_error_json("Cannot capture SECURELOAD"));
+        return;
+    }
+    std::string escaped_path = escape_lisp_string(file.path());
     std::ostringstream wrapper;
     wrapper << "(progn "
             << "(setq _acmcp_emitted nil _acmcp_err nil) "
@@ -805,8 +901,20 @@ static void cmd_ctx_eval_fast(void* pData) {
     std::string result_json = resbuf_to_json(eval_rb);
     if (eval_rb) acutRelRb(eval_rb);
 
-    ::unlink(tmp_path);
+    if (!job->matches_target(mgr->curDocument())) {
+        job->finish(make_error_json("Document changed during evaluation; verify the original drawing"));
+        return;
+    }
 
+    if (get_sysvar_int(L"SECURELOAD") != secure_load) {
+        resbuf saved{};
+        saved.restype = kRTSHORT;
+        saved.resval.rint = static_cast<short>(secure_load);
+        if (acedSetVar(L"SECURELOAD", &saved) != kRTNORM) {
+            job->finish(make_error_json("Could not restore SECURELOAD; verify the original drawing"));
+            return;
+        }
+    }
     std::string lisp_err;
     resbuf* err_rb = nullptr;
     if (lisp_eval_ok(acedEvaluateLisp(L"_acmcp_err", err_rb)) && err_rb) {
@@ -845,6 +953,8 @@ static AcApDocument* find_doc(AcApDocImpManager* mgr, const JsonObject& req) {
     const bool has_index = req.get("index") != nullptr;
     const int64_t target_idx = req.get_int("index", -1);
 
+    if ((req.get("path") && target_path.empty()) || (req.get("title") && target_title.empty())
+        || (has_index && target_idx < 0)) return nullptr;
     if (target_path.empty() && target_title.empty() && !has_index) {
         return mgr->curDocument();
     }
@@ -858,11 +968,11 @@ static AcApDocument* find_doc(AcApDocImpManager* mgr, const JsonObject& req) {
         if (d) {
             std::string fn = wide_to_utf8(d->fileName());
             std::string title = wide_to_utf8(d->docTitle());
-            if ((has_index && idx == target_idx) ||
-                (!target_path.empty() && fn == target_path) ||
-                (!target_title.empty() && title == target_title)) {
+            if ((!has_index || idx == target_idx) &&
+                (target_path.empty() || fn == target_path) &&
+                (target_title.empty() || title == target_title)) {
+                if (found) { found = nullptr; break; } // Ambiguous title.
                 found = raw;
-                break;
             }
         }
         ++idx;
@@ -994,7 +1104,7 @@ static std::string read_live_selection_json(int max_entities) {
 static void app_ctx_dispatch(void* pData) {
     std::unique_ptr<JobHolder> holder(static_cast<JobHolder*>(pData));
     auto job = holder->job;
-    if (job->cancelled.load()) return;
+    if (job->cancelled.load() || !g_running.load()) return;
 
     auto* mgr = AcApDocImpManager::acDocMgrObj();
     auto* pub_mgr = acDocManagerPtr();
@@ -1007,7 +1117,7 @@ static void app_ctx_dispatch(void* pData) {
         std::ostringstream oss;
         oss << "{"
             << "\"ok\":true,"
-            << "\"bridge_version\":\"2.1.0\","
+            << "\"bridge_version\":\"2.1.1\","
             << "\"pid\":" << static_cast<int>(getpid()) << ","
             << "\"socket\":" << json_escape(g_socket_path) << ","
             << "\"exec_path\":" << json_escape(g_exec_path) << ","
@@ -1125,6 +1235,19 @@ static void app_ctx_dispatch(void* pData) {
         return;
     }
 
+    if (m == "cancel_runner") {
+        // Dispatch can be delayed. Never send ESC to another document or
+        // another command that started after this runner had already exited.
+        if (!mgr || !job->matches_target(mgr->curDocument()) ||
+            !job->sequence || g_active_runner.load() != job->sequence || get_cmdactive() <= 0) {
+            job->finish(make_error_json("Original command is no longer active"));
+            return;
+        }
+        int rc = mgr->sendStringToExecute(job->target, L"\x03\x03", false, false, false);
+        job->finish(rc == 0 ? "QUEUED" : make_error_json("Could not cancel original command"));
+        return;
+    }
+
     if (m == "send_command") {
         AcApDocument* target = find_doc(mgr, job->req);
         if (!target) {
@@ -1155,6 +1278,7 @@ static void app_ctx_dispatch(void* pData) {
                                         std::to_string(cmd_active) + "). Finish or press Esc in AutoCAD first."));
             return;
         }
+        job->capture_target(mgr->curDocument());
         auto* next_holder = new JobHolder{job};
         int rc = pub_mgr ? pub_mgr->beginExecuteInCommandContext(cmd_ctx_eval_fast, next_holder) : -1;
         if (rc != 0) {
@@ -1176,13 +1300,15 @@ static void app_ctx_dispatch(void* pData) {
                                         std::to_string(cmd_active) + "). Finish or press Esc in AutoCAD first."));
             return;
         }
+        job->capture_target(cur);
+        if (job->result_job) job->result_job->capture_target(cur);
         std::string load_cmd = "(load \"" + escape_lisp_string(job->runner_lsp_path) + "\")\n";
         std::wstring wcmd = utf8_to_wide(load_cmd);
         int rc = mgr->sendStringToExecute(cur, wcmd.c_str(), false, false, false);
         if (rc != 0) {
             job->finish(make_error_json("sendStringToExecute failed with code " + std::to_string(rc)));
         } else {
-            // Signal queued cleanly; worker thread will wait for atomic JSON output file.
+            // The result arrives separately via _acmcp_report.
             job->finish("QUEUED");
         }
         return;
@@ -1195,70 +1321,80 @@ static void app_ctx_dispatch(void* pData) {
 // Command-fiber LISP job orchestration (supports full (command ...) & UNDO)
 // ---------------------------------------------------------------------------
 
-static std::string run_command_fiber_lisp(const JsonObject& req, int64_t timeout_ms) {
-    std::lock_guard<std::mutex> exec_lk(g_lisp_exec_mu);
+static std::string runner_source(const std::string& user_path, uint64_t seq, bool undo_group) {
+    // Dynamic locals protect each document's previous *error* and system
+    // variables. command-s works during cancellation, where command cannot.
+    std::ostringstream out;
+    out << R"LSP((defun _acmcp_run (/ *error* _acmcp_restore _acmcp_finish
+                  _acmcp_sl _acmcp_echo _acmcp_open _acmcp_emitted
+                  _acmcp_raw _acmcp_err _acmcp_val _acmcp_restoring)
+  (defun cad-emit (s)
+    (setq _acmcp_emitted (cons (if (= (type s) 'STR) s (vl-princ-to-string s)) _acmcp_emitted)) s)
+  (defun _acmcp_restore (fn args / r)
+    (setq r (vl-catch-all-apply fn args))
+    (if (vl-catch-all-error-p r)
+      (setq _acmcp_err (strcat (if _acmcp_err _acmcp_err "")
+          " Restore failed: " (vl-catch-all-error-message r)))))
+  (defun _acmcp_finish ()
+    (if (not _acmcp_restoring)
+      (progn
+        (setq _acmcp_restoring T)
+        (if _acmcp_sl (_acmcp_restore 'setvar (list "SECURELOAD" _acmcp_sl)))
+        (if _acmcp_echo (_acmcp_restore 'setvar (list "CMDECHO" _acmcp_echo)))
+        (if (and _acmcp_open (/= 0 (logand 8 (getvar "UNDOCTL"))))
+          (_acmcp_restore 'command-s (list "_.UNDO" "_END")))
+)LSP";
+    out << "        (_acmcp_report \"" << seq << "\" _acmcp_val _acmcp_err (reverse _acmcp_emitted)))))\n"
+        << R"LSP(  (defun *error* (msg)
+    (setq _acmcp_err (if msg msg "AutoCAD command cancelled"))
+    (_acmcp_finish)
+    (princ))
+  (setq _acmcp_sl (getvar "SECURELOAD"))
+)LSP";
+    if (undo_group) {
+        out << R"LSP(  (setq _acmcp_echo (getvar "CMDECHO"))
+  (if (= 1 (logand 9 (getvar "UNDOCTL")))
+    (progn
+      (command-s "_.UNDO" "_BEGIN")
+      (setq _acmcp_open T)))
+  (if (/= _acmcp_echo 0) (setvar "CMDECHO" 0))
+)LSP";
+    }
+    out << "  (if (/= _acmcp_sl 0) (setvar \"SECURELOAD\" 0))\n"
+        << "  (setq _acmcp_raw (vl-catch-all-apply 'load (list \"" << escape_lisp_string(user_path) << "\")))\n"
+        << "  (if (vl-catch-all-error-p _acmcp_raw)\n"
+        << "    (setq _acmcp_err (vl-catch-all-error-message _acmcp_raw))\n"
+        << "    (setq _acmcp_val _acmcp_raw))\n"
+        << "  (_acmcp_finish))\n"
+        << "(if (_acmcp_begin \"" << seq << "\") (_acmcp_run)\n"
+        << "  (_acmcp_report \"" << seq << "\" nil \"Drawing or request changed before execution\" nil))\n"
+        << "(princ)\n";
+    return out.str();
+}
 
+static std::string run_command_fiber_lisp(const JsonObject& req, int64_t timeout_ms) {
+    // A delayed second mutation could land on a newly activated document.
+    // Refuse overlapping commands, while keeping status/list requests responsive.
+    std::unique_lock<std::mutex> exec_lk(g_lisp_exec_mu, std::try_to_lock);
+    if (!exec_lk || g_active_runner.load()) return make_error_json("Another AutoCAD command is in progress");
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     const std::string code = req.get_str("code");
     const bool undo_group = req.get_bool("undo_group", true);
     const bool cancel_on_timeout = req.get_bool("cancel_on_timeout", true);
     const uint64_t seq = ++g_req_seq;
-    const int pid = static_cast<int>(getpid());
-
-    char user_path[128], runner_path[128];
-    std::snprintf(user_path, sizeof(user_path), "/tmp/acmcp_u_%d_%llu.lsp", pid, (unsigned long long)seq);
-    std::snprintf(runner_path, sizeof(runner_path), "/tmp/acmcp_r_%d_%llu.lsp", pid, (unsigned long long)seq);
-
-    auto cleanup_files = [&]() {
-        ::unlink(user_path);
-        ::unlink(runner_path);
-    };
-
-    // Write user code verbatim with UTF-8 BOM so CJK/engineering symbols load cleanly
-    {
-        std::ofstream ofs(user_path, std::ios::binary | std::ios::trunc);
-        if (!ofs) return make_error_json("Failed to write temp user LISP file");
-        ofs.write("\xEF\xBB\xBF", 3);
-        ofs.write(code.data(), static_cast<std::streamsize>(code.size()));
-        ofs << "\n";
-    }
-
-    // Write runner wrapper that executes inside AutoCAD's real command fiber and
-    // reports results straight back via native C++ (_acmcp_report ...) without
-    // polluting the AutoCAD Undo stack or clearing pickfirst selection.
-    {
-        std::ofstream ofs(runner_path, std::ios::binary | std::ios::trunc);
-        if (!ofs) {
-            cleanup_files();
-            return make_error_json("Failed to write temp runner LISP file");
-        }
-        ofs << "(defun cad-emit (s)\n"
-            << "  (setq _acmcp_emitted (cons (if (= (type s) 'STR) s (vl-princ-to-string s)) _acmcp_emitted)) s)\n"
-            << "(setq _acmcp_emitted nil _acmcp_err nil _acmcp_val nil _acmcp_sl (getvar \"SECURELOAD\"))\n";
-        if (undo_group) {
-            ofs << "(setq _acmcp_cmdecho (getvar \"CMDECHO\"))\n"
-                << "(command \"_.UNDO\" \"_BEGIN\")\n"
-                << "(if (/= _acmcp_cmdecho 0) (setvar \"CMDECHO\" 0))\n";
-        }
-        ofs << "(if (/= _acmcp_sl 0) (setvar \"SECURELOAD\" 0))\n"
-            << "(setq _acmcp_raw (vl-catch-all-apply 'load (list \"" << escape_lisp_string(user_path) << "\")))\n"
-            << "(if (/= _acmcp_sl 0) (setvar \"SECURELOAD\" _acmcp_sl))\n";
-        if (undo_group) {
-            ofs << "(if (/= _acmcp_cmdecho 0) (setvar \"CMDECHO\" _acmcp_cmdecho))\n"
-                << "(command \"_.UNDO\" \"_END\")\n";
-        }
-        ofs << "(if (vl-catch-all-error-p _acmcp_raw)\n"
-            << "  (setq _acmcp_err (vl-catch-all-error-message _acmcp_raw))\n"
-            << "  (setq _acmcp_val _acmcp_raw))\n"
-            << "(_acmcp_report \"" << seq << "\" _acmcp_val _acmcp_err (if _acmcp_emitted (reverse _acmcp_emitted) nil))\n"
-            << "(princ)\n";
+    TempLisp user, runner;
+    if (!user.write("\xEF\xBB\xBF" + code + "\n") ||
+        !runner.write(runner_source(user.path(), seq, undo_group))) {
+        return make_error_json("Failed to prepare private LISP files");
     }
 
     auto dispatch_job = std::make_shared<Job>();
     dispatch_job->method = "run_lisp";
     dispatch_job->req = req;
-    dispatch_job->runner_lsp_path = runner_path;
+    dispatch_job->runner_lsp_path = runner.path();
 
     auto result_job = std::make_shared<Job>();
+    dispatch_job->result_job = result_job;
     {
         std::lock_guard<std::mutex> lk(g_pending_mu);
         g_pending_jobs[seq] = result_job;
@@ -1270,37 +1406,32 @@ static std::string run_command_fiber_lisp(const JsonObject& req, int64_t timeout
     };
 
     auto* holder = new JobHolder{dispatch_job};
-    int rc = acDocManagerPtr()->beginExecuteInApplicationContext(app_ctx_dispatch, holder);
-    dispatch_async(dispatch_get_main_queue(), ^{});
+    auto* host = g_running.load() ? acDocManagerPtr() : nullptr;
+    int rc = host ? host->beginExecuteInApplicationContext(app_ctx_dispatch, holder) : -1;
+    wake_main_queue();
 
     if (rc != 0) {
         delete holder;
         remove_pending();
-        cleanup_files();
         return make_error_json("beginExecuteInApplicationContext failed with code " + std::to_string(rc));
     }
 
     // Wait for dispatch to queue sendStringToExecute
     {
         std::unique_lock<std::mutex> lk(dispatch_job->mu);
-        bool queued = dispatch_job->cv.wait_for(
-            lk, std::chrono::milliseconds(std::min<int64_t>(timeout_ms, 10000)),
-            [&] { return dispatch_job->done || !g_running.load(); });
+        bool queued = dispatch_job->wait_until(lk, deadline);
         if (!queued || !dispatch_job->done) {
             dispatch_job->cancelled.store(true);
             remove_pending();
-            cleanup_files();
             return make_error_json("Timed out waiting for AutoCAD application context");
         }
         if (dispatch_job->response_json != "QUEUED") {
             remove_pending();
-            cleanup_files();
             return dispatch_job->response_json;
         }
     }
 
     // Wait for native (_acmcp_report ...) callback with gentle run-loop nudges
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     {
         std::unique_lock<std::mutex> lk(result_job->mu);
         while (g_running.load() && !result_job->done) {
@@ -1312,34 +1443,32 @@ static std::string run_command_fiber_lisp(const JsonObject& req, int64_t timeout
             result_job->cv.wait_for(lk, std::chrono::milliseconds(slice),
                                     [&] { return result_job->done || !g_running.load(); });
             if (!result_job->done) {
-                dispatch_async(dispatch_get_main_queue(), ^{});
+                wake_main_queue();
             }
         }
         if (result_job->done) {
-            cleanup_files();
             return result_job->response_json;
         }
     }
 
     remove_pending();
 
-    if (cancel_on_timeout) {
-        // Send ESC ESC to break out of a hung prompt so AutoCAD stays usable
+    if (cancel_on_timeout && g_running.load() && g_active_runner.load() == seq) {
         auto cancel_job = std::make_shared<Job>();
-        cancel_job->method = "send_command";
-        JsonValue cv_cmd; cv_cmd.type = JsonValue::String; cv_cmd.sval = "\x03\x03";
-        cancel_job->req.fields.emplace_back("command", cv_cmd);
+        cancel_job->method = "cancel_runner";
+        cancel_job->sequence = seq;
+        cancel_job->target = dispatch_job->target;
+        cancel_job->target_path = dispatch_job->target_path;
         auto* ch = new JobHolder{cancel_job};
-        if (acDocManagerPtr()->beginExecuteInApplicationContext(app_ctx_dispatch, ch) != 0) {
+        if (host->beginExecuteInApplicationContext(app_ctx_dispatch, ch) != 0) {
             delete ch;
         }
-        dispatch_async(dispatch_get_main_queue(), ^{});
+        wake_main_queue();
     }
 
-    cleanup_files();
     return make_error_json(
         "Timed out after " + std::to_string(timeout_ms) +
-        "ms waiting for AutoCAD command fiber (script may be waiting for an unanswered command prompt).");
+        "ms waiting for AutoCAD command fiber. Completion and cleanup unconfirmed; verify original drawing, SECURELOAD, CMDECHO and undo group before retrying.");
 }
 
 // ---------------------------------------------------------------------------
@@ -1359,11 +1488,24 @@ static bool write_all(int fd, const char* data, size_t len) {
     return true;
 }
 
+// Validate before constructing a chrono duration. The Rust proxy uses the
+// same one-hour ceiling and floors sub-second requests to 500 ms.
+static int64_t request_timeout_ms(const JsonObject& req) {
+    if (!req.get("timeout_ms")) return 30'000;
+    const int64_t ms = req.get_int("timeout_ms", -1);
+    if (ms <= 0 || ms > 3'600'000) return -1;
+    return std::max<int64_t>(500, ms);
+}
+
 static void handle_client(int client_fd) {
     struct timeval tv{};
     tv.tv_sec = 10;
     tv.tv_usec = 0;
-    ::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    int yes = 1;
+    if (::setsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes)) != 0 ||
+        ::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0 ||
+        ::setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0) return;
+    bool complete = false;
 
     std::string line;
     char buf[4096];
@@ -1374,6 +1516,7 @@ static void handle_client(int client_fd) {
         auto nl = line.find('\n');
         if (nl != std::string::npos) {
             line.resize(nl);
+            complete = true;
             break;
         }
     }
@@ -1381,33 +1524,43 @@ static void handle_client(int client_fd) {
     std::string resp;
     JsonObject req;
     JsonParser parser(line);
-    if (line.empty() || !parser.parse_object(req)) {
+    if (!g_running.load()) return;
+    if (!complete || line.empty() || !parser.parse_object(req)) {
         resp = make_error_json("Invalid JSON request");
     } else {
         const std::string method = req.get_str("method");
-        int64_t timeout_ms = req.get_int("timeout_ms", 30000);
-        if (timeout_ms < 500) timeout_ms = 500;
-        if (timeout_ms > 300000) timeout_ms = 300000;
-
-        if (method == "run_lisp" || method == "eval_lisp") {
+        const int64_t timeout_ms = request_timeout_ms(req);
+        if (timeout_ms < 0) {
+            resp = make_error_json("timeout_ms must be an integer in 1..3600000");
+        } else if (method == "run_lisp" || method == "eval_lisp") {
             resp = run_command_fiber_lisp(req, timeout_ms);
         } else {
+            // Keep tab operations and fast eval from interleaving with an
+            // outstanding command. Read-only bridge status remains available.
+            const bool readonly = method == "status" || method == "ping" ||
+                                  method == "list_documents" || method == "get_selection";
+            std::unique_lock<std::mutex> mutation(g_lisp_exec_mu, std::defer_lock);
+            if (!readonly && (!mutation.try_lock() || g_active_runner.load())) {
+                const auto error = make_error_json("AutoCAD command in progress") + "\n";
+                write_all(client_fd, error.data(), error.size());
+                return;
+            }
             auto job = std::make_shared<Job>();
             job->method = method;
             job->req = std::move(req);
 
             auto* holder = new JobHolder{job};
-            int rc = acDocManagerPtr()->beginExecuteInApplicationContext(app_ctx_dispatch, holder);
-            dispatch_async(dispatch_get_main_queue(), ^{});
+            auto* host = g_running.load() ? acDocManagerPtr() : nullptr;
+            int rc = host ? host->beginExecuteInApplicationContext(app_ctx_dispatch, holder) : -1;
+            wake_main_queue();
 
             if (rc != 0) {
                 delete holder;
                 resp = make_error_json("beginExecuteInApplicationContext failed with code " + std::to_string(rc));
             } else {
                 std::unique_lock<std::mutex> lk(job->mu);
-                bool completed = job->cv.wait_for(
-                    lk, std::chrono::milliseconds(timeout_ms),
-                    [&] { return job->done || !g_running.load(); });
+                bool completed = job->wait_until(lk, std::chrono::steady_clock::now() +
+                                                 std::chrono::milliseconds(timeout_ms));
                 if (completed && job->done) {
                     resp = job->response_json;
                 } else {
@@ -1422,21 +1575,65 @@ static void handle_client(int client_fd) {
 
     resp.push_back('\n');
     write_all(client_fd, resp.data(), resp.size());
-    ::close(client_fd);
 }
 
-static void server_loop() {
+// Owned and joined by the accept loop. The fd stays open until the worker
+// has stopped so shutdown() cannot target an unrelated recycled descriptor.
+struct Client {
+    int fd;
+    std::atomic<bool> done{false};
+    std::thread worker;
+
+    explicit Client(int socket_fd) : fd(socket_fd), worker([this] {
+        try { handle_client(fd); } catch (...) { /* close this client only */ }
+        ::shutdown(fd, SHUT_RDWR);
+        done.store(true);
+    }) {}
+    ~Client() {
+        ::shutdown(fd, SHUT_RDWR);
+        if (worker.joinable()) worker.join();
+        ::close(fd);
+    }
+};
+
+static void server_loop(int listener) {
+    std::vector<std::unique_ptr<Client>> clients;
+    clients.reserve(64);
     while (g_running.load()) {
-        int cfd = ::accept(g_listen_fd, nullptr, nullptr);
+        clients.erase(std::remove_if(clients.begin(), clients.end(),
+            [](const auto& c) { return c->done.load(); }), clients.end());
+        pollfd event{listener, POLLIN, 0};
+        int ready = ::poll(&event, 1, 100);
+        if (!g_running.load()) break;
+        if (ready <= 0 || !(event.revents & POLLIN)) continue;
+        int cfd = ::accept(listener, nullptr, nullptr);
         if (cfd < 0) {
-            if (errno == EINTR) continue;
-            if (!g_running.load()) break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            if (errno != EINTR && errno != EAGAIN) std::this_thread::sleep_for(std::chrono::milliseconds(20));
             continue;
         }
-        // Dispatch each client connection in its own short-lived thread so a
-        // slow run_lisp call never blocks ping/status probes.
-        std::thread(handle_client, cfd).detach();
+        // Accepted sockets can inherit O_NONBLOCK on BSD.
+        if (!g_running.load() || clients.size() >= 64 || ::fcntl(cfd, F_SETFL, 0) < 0 ||
+            ::fcntl(cfd, F_SETFD, FD_CLOEXEC) < 0) {
+            ::close(cfd);
+            continue;
+        }
+        try {
+            clients.push_back(std::make_unique<Client>(cfd));
+        } catch (...) {
+            ::close(cfd);
+        }
+    }
+    for (const auto& c : clients) {
+        ::shutdown(c->fd, SHUT_RDWR);
+    }
+}
+
+static void unlink_own_socket() {
+    struct stat current{};
+    if (::lstat(g_socket_path.c_str(), &current) == 0 &&
+        S_ISSOCK(current.st_mode) && current.st_dev == g_bound_socket.st_dev &&
+        current.st_ino == g_bound_socket.st_ino) {
+        ::unlink(g_socket_path.c_str());
     }
 }
 
@@ -1464,21 +1661,48 @@ static bool start_bridge() {
     }
     std::strncpy(addr.sun_path, g_socket_path.c_str(), sizeof(addr.sun_path) - 1);
 
-    ::unlink(g_socket_path.c_str());
+    struct stat previous{};
+    if (::lstat(g_socket_path.c_str(), &previous) == 0) {
+        if (!S_ISSOCK(previous.st_mode) || previous.st_uid != ::getuid()) {
+            ::close(fd);
+            return false;
+        }
+        // Do not displace a different running AutoCAD session.
+        int probe = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        bool stale = probe >= 0 && ::fcntl(probe, F_SETFL, O_NONBLOCK) == 0 &&
+            ::connect(probe, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0 &&
+            errno == ECONNREFUSED;
+        if (probe >= 0) ::close(probe);
+        if (!stale) {
+            ::close(fd);
+            return false;
+        }
+        g_bound_socket = previous;
+        unlink_own_socket();
+    }
     if (::bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0) {
         ::close(fd);
         return false;
     }
-    ::chmod(g_socket_path.c_str(), 0600);
-    if (::listen(fd, 16) < 0) {
+    if (::lstat(g_socket_path.c_str(), &g_bound_socket) != 0 ||
+        ::chmod(g_socket_path.c_str(), 0600) != 0 ||
+        ::fcntl(fd, F_SETFL, O_NONBLOCK) < 0 || ::listen(fd, 16) < 0) {
         ::close(fd);
-        ::unlink(g_socket_path.c_str());
+        unlink_own_socket();
         return false;
     }
 
     g_listen_fd = fd;
     g_running.store(true);
-    g_server_thread = std::thread(server_loop);
+    try {
+        g_server_thread = std::thread(server_loop, fd);
+    } catch (...) {
+        g_running.store(false);
+        ::close(fd);
+        g_listen_fd = -1;
+        unlink_own_socket();
+        return false;
+    }
     return true;
 }
 
@@ -1486,14 +1710,14 @@ static void stop_bridge() {
     if (!g_running.exchange(false)) return;
     if (g_listen_fd >= 0) {
         ::shutdown(g_listen_fd, SHUT_RDWR);
+    }
+    if (g_server_thread.joinable()) g_server_thread.join();
+    if (g_listen_fd >= 0) {
         ::close(g_listen_fd);
         g_listen_fd = -1;
     }
-    if (g_server_thread.joinable()) {
-        g_server_thread.join();
-    }
     if (!g_socket_path.empty()) {
-        ::unlink(g_socket_path.c_str());
+        unlink_own_socket();
     }
 }
 
@@ -1531,7 +1755,17 @@ extern "C" AcRx::AppRetCode acrxEntryPoint(AcRx::AppMsgCode msg, void* pkt) {
             register_lisp_callbacks();
         }
     } else if (msg == AcRx::kUnloadAppMsg) {
+        // The host owns queued function pointers. Never unload their code
+        // while they are executing or still waiting on the main queue.
+        if (g_active_runner.load() || g_host_callbacks.load()) {
+            acutPrintf(L"\n[AcMcpBridge] Outstanding AutoCAD callbacks. Retry unload once idle.\n");
+            return AcRx::kRetError;
+        }
         stop_bridge();
+        if (g_active_runner.load() || g_host_callbacks.load()) {
+            acutPrintf(L"\n[AcMcpBridge] Waiting for cancelled callbacks. Retry unload once idle.\n");
+            return AcRx::kRetError;
+        }
         acutPrintf(L"\n[AcMcpBridge] Live MCP bridge stopped.\n");
     }
     return AcRx::kRetOK;

@@ -354,8 +354,8 @@ def find_rust_binary() -> Path | None:
         if p.is_file() and os.access(p, os.X_OK):
             return p
     candidates = [
-        Path(__file__).resolve().parents[1] / "mcp/sketchup/dist/sketchup-mcp-rs",
         Path.home() / ".local/bin/sketchup-mcp-rs",
+        Path(__file__).resolve().parents[1] / "mcp/sketchup/dist/sketchup-mcp-rs",
     ]
     for cand in candidates:
         if cand.is_file() and os.access(cand, os.X_OK):

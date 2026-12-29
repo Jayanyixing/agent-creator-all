@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use super::geom::{Point2, Transform2D};
-use super::model::{Entity, EntityKind, HatchBoundary};
+use super::model::{Entity, EntityKind, HatchBoundary, MeshTopology};
 
 const MAX_BLOCK_DEPTH: usize = 64;
 const MAX_WARNINGS: usize = 128;
@@ -67,6 +67,28 @@ impl Expansion {
         }
     }
 
+    pub fn partial(&mut self, ent: &Entity, reason: &str) {
+        if self.warnings.len() >= MAX_WARNINGS {
+            self.warnings
+                .insert("Additional DXF geometry warnings omitted".into());
+            return;
+        }
+        let id = if ent.common.handle.is_empty() {
+            "?"
+        } else {
+            &ent.common.handle
+        };
+        let owner = self
+            .path
+            .last()
+            .map(|n| format!(" in block '{n}'"))
+            .unwrap_or_default();
+        self.warnings.insert(format!(
+            "{} (#{id}){owner}: {reason}. Verify geometry and extents in AutoCAD or ezdxf.",
+            ent.common.dxftype
+        ));
+    }
+
     // Each nonempty cell needs at least one visit. Skip grids which cannot
     // fit even at that lower bound, without starving subsequent small blocks.
     pub fn allow_grid(&mut self, cols: i32, rows: i32) -> bool {
@@ -86,7 +108,17 @@ impl Expansion {
         let cost = match &child.kind {
             EntityKind::Circle { .. } | EntityKind::Arc { .. } | EntityKind::Ellipse { .. } => 6,
             EntityKind::LwPolyline { vertices, .. } => vertices.len(),
-            EntityKind::Polyline { vertices, .. } => vertices.len(),
+            EntityKind::Polyline { vertices, mesh, .. } => {
+                vertices.len()
+                    + match mesh {
+                        Some(MeshTopology::Polyface(faces)) => faces.len() * 4,
+                        Some(MeshTopology::Grid { .. }) => vertices.len(),
+                        None => 0,
+                    }
+            }
+            EntityKind::MultiLeader { lines, text, .. } => {
+                text.len() + lines.iter().map(Vec::len).sum::<usize>()
+            }
             EntityKind::Leader { vertices } => vertices.len(),
             EntityKind::Spline {
                 control_points,

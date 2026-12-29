@@ -16,9 +16,10 @@ import zlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from rust_checks import CARGO, TestBinary
+
 ROOT = Path(__file__).resolve().parents[1]
 MCP_DIR = ROOT / "skills" / "agent-creator-mac" / "mcp" / "autocad"
-RUST_DIR = ROOT / "skills" / "agent-creator-mac" / "rust" / "cad-dxf-rs"
 
 if str(MCP_DIR) not in sys.path:
     sys.path.insert(0, str(MCP_DIR))
@@ -31,20 +32,7 @@ HAS_PIL = importlib.util.find_spec("PIL") is not None
 HAS_MPL = importlib.util.find_spec("matplotlib") is not None
 
 
-def _find_cad_dxf_rs() -> Optional[Path]:
-    candidates = [
-        RUST_DIR / "dist" / "cad-dxf-rs",
-        RUST_DIR / "target" / "release" / "cad-dxf-rs",
-        RUST_DIR / "target" / "debug" / "cad-dxf-rs",
-        Path.home() / ".local" / "bin" / "cad-dxf-rs",
-    ]
-    for cand in candidates:
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return cand
-    return None
-
-
-CAD_DXF_BIN = _find_cad_dxf_rs()
+CAD_DXF_BIN = TestBinary("cad-dxf-rs") if CARGO else None
 HAS_WORKER_PYTHON = (
     HAS_EZDXF
     or (Path.home() / ".local" / "share" / "autocad-mcp" / ".venv" / "bin" / "python").is_file()
@@ -255,7 +243,9 @@ class _McpSession:
     """Minimal stdio JSON-RPC helper for testing cad-dxf-rs."""
 
     def __init__(self, binary: Path, extra_env: Optional[Dict[str, str]] = None) -> None:
-        env = os.environ.copy()
+        env = dict(os.environ, CAD_DRAWINGS_PY=str(MCP_DIR / "drawings.py"))
+        if HAS_EZDXF:
+            env["CAD_DRAWING_PYTHON"] = sys.executable
         if extra_env:
             env.update(extra_env)
         self.proc = subprocess.Popen(
@@ -309,7 +299,7 @@ class _McpSession:
                     s.close()
 
 
-@unittest.skipUnless(CAD_DXF_BIN is not None, "cad-dxf-rs binary not built yet")
+@unittest.skipUnless(CAD_DXF_BIN is not None, "requires cargo on PATH")
 class CadDxfRsTest(unittest.TestCase):
     def test_cli_version_summary_preview_and_status(self):
         assert CAD_DXF_BIN is not None

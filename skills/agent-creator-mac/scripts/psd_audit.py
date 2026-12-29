@@ -13,7 +13,10 @@ import json
 import os
 import re
 import subprocess
+import stat
+import struct
 import sys
+import zlib
 from collections import Counter
 from pathlib import Path
 
@@ -31,12 +34,11 @@ def _find_ac_tools() -> Path | None:
         p = Path(env_bin)
         if p.is_file() and os.access(str(p), os.X_OK):
             return p
-    local = Path(__file__).resolve().parent.parent / "rust/ac-tools/dist/ac-tools"
-    if local.is_file() and os.access(str(local), os.X_OK):
-        return local
-    home_bin = Path.home() / ".local/bin/ac-tools"
-    if home_bin.is_file() and os.access(str(home_bin), os.X_OK):
-        return home_bin
+    # All clients share one installation. Prefer it over stale per-client builds.
+    for candidate in (Path.home() / ".local/bin/ac-tools",
+                      Path(__file__).resolve().parents[1] / "rust/ac-tools/dist/ac-tools"):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
     return None
 
 
@@ -92,10 +94,66 @@ def has_zero_opacity(layer):
     return False
 
 
+def open_regular(path):
+    if not Path(path).is_file():
+        raise OSError(f"Not a regular file: {path}")
+    # Recheck the descriptor in case the path changed after stat.
+    fp = open(path, "rb", opener=lambda p, flags: os.open(p, flags | getattr(os, "O_NONBLOCK", 0)))
+    if not stat.S_ISREG(os.fstat(fp.fileno()).st_mode):
+        fp.close()
+        raise OSError(f"Not a regular file: {path}")
+    return fp
+
+
+def validate_image_data(psd):
+    # PSDImage.open inventories layers without decoding the merged preview.
+    record = psd._record
+    image = record.image_data
+    header = record.header
+    rows = header.height * header.channels
+    expected = rows * ((header.width * header.depth + 7) // 8)
+    data = memoryview(image.data)
+    compression = int(image.compression)
+    if compression == 0:
+        if len(data) < expected:
+            raise ValueError(f"Truncated Raw Image Data: {len(data)} < {expected}")
+    elif compression == 1:
+        entry = struct.Struct(">I" if header.version == 2 else ">H")
+        table = rows * entry.size
+        if len(data) < table:
+            raise ValueError("Truncated RLE scanline table")
+        size = sum(n for n, in entry.iter_unpack(data[:table]))
+        if not size or size > len(data) - table:
+            raise ValueError("Invalid or truncated RLE Image Data")
+    elif compression in (2, 3):
+        decoder = zlib.decompressobj()
+        total = 0
+        chunk = 65536
+        for offset in range(0, len(data), chunk):
+            part = data[offset:offset + chunk]
+            while part:
+                total += len(decoder.decompress(part, chunk))
+                if total > expected:
+                    raise ValueError("Oversized ZIP Image Data")
+                if decoder.eof:
+                    break
+                part = decoder.unconsumed_tail
+            if decoder.eof:
+                break
+        if not decoder.eof or total != expected:
+            raise ValueError(f"Invalid ZIP Image Data: {total} bytes, expected {expected}")
+    else:
+        raise ValueError(f"Invalid compression: {compression}")
+
+
 def audit(path, expected_text=None, strict_structure=False):
-    psd = PSDImage.open(path)
+    with open_regular(path) as fp:
+        psd = PSDImage.open(fp)
+    validate_image_data(psd)
     report = {
         "file": path,
+        "audit_scope": "layer_inventory_and_min_container",
+        "photoshop_reopen_required": True,
         "size_px": [psd.width, psd.height],
         "color_mode": getattr(psd.color_mode, "name", str(psd.color_mode)),
         "depth": psd.depth,
@@ -111,6 +169,7 @@ def audit(path, expected_text=None, strict_structure=False):
     independent_layers = 0
     hidden_text, empty_text, unreadable_text = [], [], []
     zero_bounds_text, off_canvas_text = [], []
+    zero_fill_text, styled_text = [], []
     available_text = Counter()
 
     for layer, _depth, p in walk(psd):
@@ -138,15 +197,19 @@ def audit(path, expected_text=None, strict_structure=False):
                     empty_text.append(p)
                 elif not layer.is_visible() or has_zero_opacity(layer):
                     hidden_text.append(p)
+                elif getattr(layer, "fill_opacity", 255) == 0 and not layer.has_effects():
+                    zero_fill_text.append(p)
                 elif layer.width <= 0 or layer.height <= 0:
                     zero_bounds_text.append(p)
                 elif layer.right <= 0 or layer.bottom <= 0 or layer.left >= psd.width or layer.top >= psd.height:
                     off_canvas_text.append(p)
                 else:
+                    if getattr(layer, "fill_opacity", 255) == 0:
+                        styled_text.append(p)
                     available_text.update(lines)
         elif kind == "smartobject":
             c["smart_objects"] += 1
-        elif kind not in ("pixel", "group", "shape"):
+        elif not layer.is_group() and kind not in ("pixel", "shape"):
             c["adjustments"] += 1
         if layer.has_mask():
             c["masked"] += 1
@@ -196,6 +259,10 @@ def audit(path, expected_text=None, strict_structure=False):
             report["fail"].append(f"应编辑文字未在可用文字图层中找到：{details}")
     if hidden_text:
         report["warn"].append(f"文字图层或上级组已隐藏或透明度为零 {len(hidden_text)} 处：{hidden_text[:10]}")
+    if zero_fill_text:
+        report["warn"].append(f"文字填充为零且无效果 {len(zero_fill_text)} 处，未计入覆盖核对：{zero_fill_text[:10]}")
+    if styled_text:
+        report["warn"].append(f"文字填充为零但含图层效果，请在 Photoshop 核实可见性 {len(styled_text)} 处：{styled_text[:10]}")
     if zero_bounds_text:
         report["warn"].append(f"空边界文字图层 {len(zero_bounds_text)} 处，未计入覆盖核对，待在 Photoshop 复核：{zero_bounds_text[:10]}")
     if off_canvas_text:
@@ -241,7 +308,8 @@ def main():
     expected_text = None
     if args.expected_text is not None:
         try:
-            expected_text = Counter(text_lines(args.expected_text.read_text(encoding="utf-8-sig")))
+            with open_regular(args.expected_text) as handle:
+                expected_text = Counter(text_lines(handle.read().decode("utf-8-sig")))
         except (OSError, UnicodeError) as e:
             sys.stderr.write(f"无法读取应编辑文字清单：{e}\n")
             return 2
@@ -257,6 +325,7 @@ def main():
         print(f"尺寸：{r['size_px'][0]}×{r['size_px'][1]} px  模式：{r['color_mode']}  位深：{r['depth']}")
         print("统计：" + "  ".join(f"{k}={v}" for k, v in r["counts"].items()))
         print("顶层：" + " | ".join(r["top_level"]))
+        print(f"范围：{r['audit_scope']}（仅核对图层/文字清单与基础容器完整性，终稿交付前仍须在 Photoshop 重开确认）")
         for m in r["fail"]:
             print(f"FAIL  {m}")
         for m in r["warn"]:

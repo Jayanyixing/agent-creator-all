@@ -36,7 +36,9 @@ mcp = MCPServer("autocad")
 
 SENTINEL = "CADMCP|"
 DXF_PRECISION = "16"
-DWG_VERSIONS = {"R14", "2000", "2004", "2007", "2010", "2013", "2018"}
+DWG_HEADERS = {"R14": b"AC1014", "2000": b"AC1015", "2004": b"AC1018", "2007": b"AC1021",
+               "2010": b"AC1024", "2013": b"AC1027", "2018": b"AC1032"}
+DWG_VERSIONS = set(DWG_HEADERS)
 
 # Platform-safe AutoLISP prelude:
 # - Never call (vl-load-com) on macOS (ActiveX/COM is Windows-only and throws a
@@ -90,6 +92,7 @@ READBACK_LISP = r"""
 
 
 def _parse_readback(output: str) -> dict:
+    output = output.replace("\r\n", "\n")
     counts = {}
     for marker, key in (
         ("INSUNITS", "insunits"),
@@ -350,6 +353,12 @@ def autocad_run_lisp(
                         into the scratch dir so relative XREFs & CTBs resolve.
     """
     try:
+        if input_dwg and Path(input_dwg).suffix.lower() not in (".dwg", ".dxf"):
+            raise accore.ToolError("Input must be a .dwg or .dxf file")
+        if dwg_version.strip().upper() not in DWG_VERSIONS | {"DXF"}:
+            raise accore.ToolError("Unsupported drawing version")
+        if not 1 <= timeout <= 3600:
+            raise accore.ToolError("Invalid timeout")
         _validate_output_extension(output_dwg, dwg_version)
         if readonly and output_dwg:
             raise accore.ToolError("Cannot combine readonly=True with output_dwg")
@@ -465,8 +474,20 @@ def autocad_run_lisp(
                             f"Readback verification mismatch in {diffs}: source={src_rb}, output={dst_rb}"
                         )
                 data = accore.read_file(out_local)
+                if out_name == "out.dwg":
+                    expected = DWG_HEADERS[dwg_version.strip().upper()]
+                    if data[:6] != expected:
+                        raise accore.ToolError(f"DWG version mismatch: expected {expected!r}, got {data[:6]!r}")
+                    result["version_magic"] = expected.decode("ascii")
+                else:
+                    try:
+                        version = drawings.ezdxf.readfile(str(out_local)).dxfversion
+                    except (OSError, ValueError, drawings.ezdxf.DXFError) as e:
+                        raise accore.ToolError(f"Cannot validate staged DXF: {e}") from e
+                    if version != "AC1032":
+                        raise accore.ToolError(f"Expected R2018 DXF (AC1032), got {version}")
                 result["saved"] = accore.atomic_write_bytes(output_dwg, data)
-            except accore.ToolError as e:
+            except (accore.ToolError, OSError) as e:
                 result["ok"] = False
                 result["saved"] = None
                 result["save_error"] = str(e)
@@ -492,7 +513,10 @@ def autocad_convert(
     /readonly readback when `verify=True`, and atomically replaces `output_path`.
     """
     src = Path(input_path).expanduser().resolve()
-    dst = Path(output_path).expanduser().resolve()
+    dst = Path(output_path).expanduser()
+    dst = dst.parent.resolve() / dst.name
+    if dst.is_dir():
+        return {"ok": False, "error": "Output path is an existing directory"}
     if not src.is_file():
         return {"ok": False, "error": f"Input file not found: {src}"}
     if dst.exists() and src.samefile(dst):
@@ -512,19 +536,14 @@ def autocad_convert(
             verify=verify,
             stage_siblings=True,
         )
-        if res.get("ok") and dst.is_file():
-            with dst.open("rb") as fh:
-                magic = fh.read(6)
-            res["version_magic"] = magic.decode("ascii", "replace")
-            if not magic.startswith(b"AC10"):
-                res["ok"] = False
-                res["error"] = f"Invalid DWG header magic: {magic!r}"
         return res
 
     if dst_ext == ".dxf":
-        target_dxf_ver = version.strip().upper()
-        need_retarget = target_dxf_ver in drawings.VERSIONS and target_dxf_ver != "R2018"
-        if need_retarget:
+        ver = version.strip().upper()
+        target_dxf_ver = "R2018" if ver == "DXF" else ver if ver.startswith("R") else f"R{ver}"
+        if target_dxf_ver not in drawings.VERSIONS:
+            return {"ok": False, "error": f"Unsupported DXF version {version!r}"}
+        if target_dxf_ver != "R2018":
             with tempfile.TemporaryDirectory(prefix="cadmcp_conv_") as td:
                 tmp_dxf = Path(td) / "r2018.dxf"
                 res = autocad_run_lisp(
@@ -538,15 +557,18 @@ def autocad_convert(
                 )
                 if not res.get("ok"):
                     return res
-                rt = drawings.run_isolated(
-                    f'doc.dxfversion = {target_dxf_ver!r}\nemit(doc.dxfversion)',
-                    path=str(tmp_dxf),
-                    save_as=str(dst),
-                    timeout=min(timeout, 90),
-                )
+                staged = Path(td) / "retargeted.dxf"
+                rt = drawings.retarget_isolated(tmp_dxf, staged, target_dxf_ver, verify, timeout)
                 if not rt.get("ok"):
-                    return {"ok": False, "error": f"DXF re-target failed: {rt.get('error')}"}
-                res["saved"] = {"path": str(dst), "bytes": dst.stat().st_size, "dxfversion": target_dxf_ver}
+                    return rt
+                if verify:
+                    res["intermediate_verification"] = res.get("verification")
+                    res["verification"] = rt["verification"]
+                try:
+                    res["saved"] = accore.atomic_write_bytes(dst, accore.read_file(staged))
+                except (accore.ToolError, OSError) as e:
+                    return {"ok": False, "error": str(e)}
+                res["saved"]["dxfversion"] = target_dxf_ver
                 return res
         return autocad_run_lisp(
             code='(cad-emit "converted")',

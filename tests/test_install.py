@@ -110,6 +110,17 @@ class InstallTest(unittest.TestCase):
         self.assertFalse((self.antigravity / NEW).exists())
         self.assertFalse((self.home / 'state').exists())
 
+    def test_dry_run_shows_unrelated_dist_and_target(self):
+        self.install('--client', 'codex')
+        folder = self.codex / NEW / 'example'
+        for sub in ('dist','target'):
+            (folder/sub).mkdir(parents=True)
+            (folder/sub/'extra.txt').write_text('sample')
+        out = self.install('--dry-run','--client','codex')
+        for sub in ('dist','target'):
+            self.assertIn('example/' + sub, out)
+            self.assertTrue((folder/sub/'extra.txt').is_file())
+
     def test_refuses_to_overwrite_if_both_skill_names_already_installed(self):
         old, new = self.seed(self.codex), self.seed(self.codex, NEW)
         self.install('--client', 'codex', code=1)
@@ -189,3 +200,36 @@ class InstallTest(unittest.TestCase):
         out_missing_build_rs = self.install('--client', 'codex')
         self.assertIn('mcp/sketchup/build_and_install.sh', out_missing_build_rs)
         self.assertTrue((dst / 'mcp/sketchup/build.rs').is_file())
+
+    def test_build_scripts_publish_from_custom_target_directory(self):
+        cargo = self.home / '.cargo/bin/cargo'
+        cargo.parent.mkdir(parents=True)
+        cargo.write_text("""#!/bin/bash
+set -eu
+case " $* " in *" --locked "*) ;; *) exit 2 ;; esac
+target="$CARGO_TARGET_DIR"
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = --target-dir ]; then shift; target="$1"; fi
+    shift
+done
+mkdir -p "$target/release"
+cp "$HOME/new binary" "$target/release/$EXPECTED_NAME"
+""")
+        cargo.chmod(0o755)
+        fresh = self.home / "new binary"
+        fresh.write_text("#!/bin/sh\necho fresh\n")
+        fresh.chmod(0o755)
+        for crate, name in (('mcp/sketchup', 'sketchup-mcp-rs'), ('rust/ac-tools', 'ac-tools'),
+                            ('rust/cad-dxf-rs', 'cad-dxf-rs'), ('rust/photoshop-mcp-rs', 'photoshop-mcp-rs')):
+            with self.subTest(crate=crate):
+                local = self.home / crate
+                stale = local / 'target/release' / name
+                stale.parent.mkdir(parents=True)
+                stale.write_text("#!/bin/sh\necho stale\n")
+                stale.chmod(0o755)
+                script = local / 'build_and_install.sh'
+                shutil.copyfile(ROOT / 'skills' / NEW / crate / script.name, script)
+                env = dict(self.env, EXPECTED_NAME=name, CARGO_TARGET_DIR=str(self.home / 'custom target'))
+                subprocess.run(['bash', str(script)], env=env, check=True, capture_output=True, timeout=10)
+                for installed in [local / 'dist' / name, self.home / '.local/bin' / name]:
+                    self.assertEqual(fresh.read_bytes(), installed.read_bytes())

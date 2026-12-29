@@ -3,12 +3,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+from rust_checks import AC_MODES, bind_ac_tools
+
+setUpModule = bind_ac_tools
 
 CLI = Path(__file__).resolve().parents[1] / "skills/agent-creator-mac/scripts/delivery_version.py"
 sys.path.insert(0, str(CLI.parent))
@@ -30,7 +35,7 @@ class DeliveryVersionTest(unittest.TestCase):
 
     def cli(self, expected, *args):
         result = subprocess.run([sys.executable, str(CLI), *map(str, args)], cwd=self.root,
-                                capture_output=True, text=True)
+                                capture_output=True, text=True, timeout=8)
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         return json.loads(result.stdout)
 
@@ -63,11 +68,70 @@ class DeliveryVersionTest(unittest.TestCase):
         self.cli(2, "record", self.pdf, "--review", self.pdf, "页 1")
         self.assertEqual(self.pdf.read_bytes(), b"PDF test bytes")
 
+    def test_duplicate_record_keys_cannot_hide_an_earlier_entry(self):
+        self.record()
+        raw = self.receipt.read_text()
+        # Each variant would match if the parser silently kept the last value.
+        for key, previous in (("files", "{}"), (self.pdf.name, "{}"),
+                              ("scope", '"wrong"'), ("sha256", '"bad"')):
+            marker = json.dumps(key, ensure_ascii=False) + ":"
+            self.assertIn(marker, raw)
+            first_key = json.dumps(key, ensure_ascii=True)
+            self.receipt.write_text(raw.replace(marker, f"{first_key}:{previous},{marker}", 1))
+            for disabled in AC_MODES:
+                with self.subTest(key=key, disabled=disabled), patch.dict(os.environ, AC_TOOLS_DISABLE=disabled):
+                    result = self.cli(2, "verify", self.receipt)
+                    self.assertEqual(result["status"], "pending")
+                    self.assertIn("Duplicate", result["reason"])
+
     def test_invalid_record_cannot_match(self):
         for value in [{}, {"schema_version": 1, "files": {}},
                       {"schema_version": 1, "files": {"x.pdf": {"sha256": "bad", "scope": "图纸"}}}]:
             self.receipt.write_text(json.dumps(value))
             self.assertEqual(self.cli(2, "verify", self.receipt)["status"], "pending")
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires FIFO support")
+    def test_receipt_fifo_and_its_alias_are_rejected_before_read(self):
+        os.mkfifo(self.receipt)
+        link = self.folder / "别名"
+        link.symlink_to(self.receipt)
+        for path in (self.receipt, link):
+            self.assertEqual(self.cli(2, "verify", path)["status"], "pending")
+
+    def test_duplicate_file_identity_rejected_when_recording_and_verifying(self):
+        hard_link = self.folder / "重复.pdf"
+        os.link(self.pdf, hard_link)
+        self.cli(2, "record", self.receipt, "--review", self.pdf, "原件", "--review", hard_link, "别名")
+        self.assertFalse(self.receipt.exists())
+        self.record()
+        doc = json.loads(self.receipt.read_text())
+        doc["files"][hard_link.name] = doc["files"][self.pdf.name]
+        self.receipt.write_text(json.dumps(doc))
+        self.assertEqual(self.cli(2, "verify", self.receipt)["status"], "pending")
+
+    def test_directory_alias_preserves_relative_names_after_move(self):
+        alias = self.root / "目录别名"
+        alias.symlink_to(self.folder, target_is_directory=True)
+        rec = self.cli(0, "record", alias / self.receipt.name, "--review", self.pdf, "图纸")
+        self.assertEqual(list(rec["files"]), [self.pdf.name])
+        moved = self.folder.rename(self.root / "新目录")
+        self.assertEqual(self.cli(0, "verify", moved / self.receipt.name)["status"], "matched")
+
+    def test_verify_root_permits_sibling_paths_but_checks_resolved_targets(self):
+        logs = self.root / "记录"
+        logs.mkdir()
+        receipt = logs / "版本.json"
+        self.cli(0, "record", receipt, "--review", self.pdf, "图纸")
+        self.assertEqual(self.cli(0, "verify", receipt, "--root", self.folder)["status"], "matched")
+        self.assertEqual(self.cli(2, "verify", "--root", logs, receipt)["status"], "pending")
+        external = self.root / "原稿.pdf"
+        self.pdf.rename(external)
+        self.pdf.symlink_to(external)
+        self.assertEqual(self.cli(0, "verify", receipt)["status"], "matched")
+        denied = self.cli(2, "verify", receipt, f"--root={self.folder}")
+        self.assertEqual(denied["status"], "pending")
+        self.assertNotIn("actual_sha256", json.dumps(denied))
+        self.assertEqual(self.cli(2, "verify", receipt, "--root", self.dwg)["status"], "pending")
 
     def test_volume_without_hard_links(self):
         # exFAT and many NAS shares refuse os.link; recording must still work and never overwrite.

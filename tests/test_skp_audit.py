@@ -13,6 +13,10 @@ import unittest
 import zipfile
 import zlib
 
+from rust_checks import SKP_NATIVE, bind_sketchup
+
+setUpModule = bind_sketchup
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "skills/agent-creator-mac/scripts/skp_audit.py"
 sys.path.insert(0, str(SCRIPT.parent))
@@ -203,7 +207,7 @@ class SkpAuditTest(unittest.TestCase):
             # CLI tests in BOTH pure-Python mode and default (Rust-delegated when available) mode
             env_py = dict(os.environ, SKP_AUDIT_FORCE_PYTHON="1")
             env_rs = {k: v for k, v in os.environ.items() if k != "SKP_AUDIT_FORCE_PYTHON"}
-            for mode_env in (env_py, env_rs):
+            for mode_env in ((env_py, env_rs) if SKP_NATIVE else (env_py,)):
                 for target in (skp, sym, hard):
                     p = subprocess.run(
                         [sys.executable, str(SCRIPT), str(skp), "--min-bytes", "128", "--extract-thumbnail", str(target), "--overwrite"],

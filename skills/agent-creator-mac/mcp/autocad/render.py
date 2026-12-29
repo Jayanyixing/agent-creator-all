@@ -137,7 +137,7 @@ def _display_stroke(svg: str, stroke_px: float, display_px: float) -> str:
     thinnest = min(positive)
     factor = (stroke_px * float(m.group(1)) / display_px) / thinnest
     return re.sub(r"stroke-width:\s*([\d.]+)",
-                  lambda mm: f"stroke-width: {float(mm.group(1)) * factor:.1f}",
+                  lambda mm: f"stroke-width: {float(mm.group(1)) * factor:.8f}",
                   svg)
 
 
@@ -161,7 +161,8 @@ def render_svg(dxf_path, out_path, stroke_px=1.4, display_px=800, mono=False,
                               settings=layout.Settings(fit_page=True))
     if stroke_px:
         data = _display_stroke(data, stroke_px, display_px)
-    out = Path(out_path).resolve()
+    out = Path(out_path).expanduser()
+    out = out.parent.resolve() / out.name
     _atomic_write_text(out, data)
     return str(out), resolved_name
 
@@ -182,7 +183,8 @@ def render_png(dxf_path, out_path, width_in=16, height_in=12, dpi=150,
     Frontend(ctx, MatplotlibBackend(ax), config=cfg).draw_layout(
         target_layout, finalize=True)
     fig.set_size_inches(width_in, height_in)
-    out = Path(out_path).resolve()
+    out = Path(out_path).expanduser()
+    out = out.parent.resolve() / out.name
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent, prefix=".cadmcp-") as staging:
         tmp = Path(staging) / out.name
@@ -195,7 +197,7 @@ def render_png(dxf_path, out_path, width_in=16, height_in=12, dpi=150,
 def preview(dxf_path, out_path="", *, layout="Model", mono=False,
             dpi=150, width_in=16, height_in=12, stroke_px=1.4, display_px=800) -> dict:
     """Render `dxf_path` (ModelSpace or named PaperSpace layout) to .png or .svg."""
-    src = Path(dxf_path)
+    src = Path(dxf_path).expanduser()
     if not src.is_file():
         raise FileNotFoundError(f"DXF file not found: {dxf_path}")
     if src.suffix.lower() == ".dwg":

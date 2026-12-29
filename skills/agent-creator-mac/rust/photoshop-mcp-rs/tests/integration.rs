@@ -1212,7 +1212,7 @@ rl.on('line', line => {{
     // Switching to pre-existing tab b (45) must keep return value 27 AND emit detached warning!
     let res = h.call_tool(
         "photoshop_execute_script",
-        json!({ "code": "app.activeDocument = app.documents[1]; return 27;", "document_id": null }),
+        json!({ "code": "existing = {}; app.activeDocument = app.documents[1]; return 27;", "document_id": null }),
     );
     assert!(res.get("isError").is_none());
     let txt = all_text(&res);
@@ -1228,7 +1228,7 @@ rl.on('line', line => {{
     // No document change (same id 33, same rev 10) -> unchanged (0 images, no detached warning)
     let res2 = h.call_tool(
         "photoshop_execute_script",
-        json!({ "code": "return 99;", "document_id": null }),
+        json!({ "code": "first = 999; return 99;", "document_id": null }),
     );
     assert!(res2.get("isError").is_none());
     let txt2 = all_text(&res2);

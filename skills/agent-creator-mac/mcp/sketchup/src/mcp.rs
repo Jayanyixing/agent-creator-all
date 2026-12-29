@@ -10,6 +10,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,12 +19,13 @@ use base64::Engine;
 use serde_json::{json, Map, Value};
 use tempfile::TempDir;
 
+use crate::ffi::FileIdentity;
 use crate::headless::{
     audit_skp_container, headless_export_obj, headless_extract_thumbnail, headless_find,
     headless_hierarchy, headless_info, headless_save_version, headless_scenes,
     headless_tags_materials, normalize_path_best_effort, paths_refer_to_same_file,
-    publish_staged_files_transactionally, read_skp_header_version, validate_export_stem,
-    validate_jpeg_bytes, validate_png_bytes,
+    publish_staged_files_transactionally, validate_export_stem, validate_jpeg_bytes,
+    validate_png_bytes,
 };
 use crate::ruby_ops::{
     build_capture_views, build_edit_material, build_export_obj_with_options, build_find_entities,
@@ -31,8 +33,10 @@ use crate::ruby_ops::{
     build_manage_scene, build_read_shadow_sun, build_save_model_versioned, build_set_camera,
     build_set_shadow_info, build_set_visibility, build_sync_undo, JSON_SENTINEL,
 };
-use crate::tools::{decorate_stock_tools, headless_tools, is_headless_tool, EXTRA_INSTRUCTIONS};
-use crate::version::parse_version_spec;
+use crate::tools::{
+    decorate_stock_tools, desktop_extra_tools, headless_tools, is_headless_tool, EXTRA_INSTRUCTIONS,
+};
+use crate::version::{parse_version_spec, SkpVersionSpec};
 
 pub const SERVER_VERSION: &str =
     concat!(env!("CARGO_PKG_VERSION"), "+", env!("SKETCHUP_MCP_GIT_SHA"));
@@ -130,27 +134,115 @@ fn find_sketchup_app(explicit: Option<&str>) -> Option<PathBuf> {
     versions.into_iter().next().map(|(_, p)| p)
 }
 
-fn parse_jsonish(v: Value) -> Value {
-    if let Value::String(ref s) = v {
-        let t = s.trim();
-        if (t.starts_with('[') && t.ends_with(']')) || (t.starts_with('{') && t.ends_with('}')) {
-            if let Ok(parsed) = serde_json::from_str::<Value>(t) {
-                return parsed;
-            }
-        }
+// Fields owned by the bridge use their declared types. Upstream tools handle
+// their own JSON-compatible arguments. In particular, never reinterpret a
+// string such as a regular expression, scene name, filename or Ruby program.
+fn matches_field(value: &Value, spec: &Value) -> bool {
+    if let Some(variants) = spec["oneOf"].as_array() {
+        return variants.iter().any(|variant| matches_field(value, variant));
     }
-    v
+    if let Some(choices) = spec["enum"].as_array() {
+        return choices.contains(value);
+    }
+    match spec["type"].as_str() {
+        Some("array") => value.as_array().is_some_and(|items| {
+            let n = items.len() as u64;
+            n >= spec["minItems"].as_u64().unwrap_or(0)
+                && n <= spec["maxItems"].as_u64().unwrap_or(u64::MAX)
+                && items.iter().all(|item| matches_field(item, &spec["items"]))
+        }),
+        Some("object") => value.is_object(),
+        Some("string") => value.is_string(),
+        Some("integer") => value.is_i64() || value.is_u64(),
+        Some("number") => value.is_number(),
+        Some("boolean") => value.is_boolean(),
+        _ => true,
+    }
 }
 
-fn normalize_args(raw: Option<Value>) -> Value {
-    let Some(Value::Object(map)) = raw else {
-        return json!({});
-    };
-    let mut out = Map::new();
-    for (k, v) in map {
-        out.insert(k, parse_jsonish(v));
+fn normalize_args(name: &str, raw: Option<Value>) -> Result<Value, String> {
+    static SCHEMAS: OnceLock<Vec<Value>> = OnceLock::new();
+    let schemas = SCHEMAS.get_or_init(|| {
+        let mut tools = headless_tools();
+        tools.extend(desktop_extra_tools());
+        tools
+    });
+    let mut args = raw.unwrap_or_else(|| json!({}));
+    let map = args
+        .as_object_mut()
+        .ok_or("Tool arguments must be an object")?;
+    if let Some(tool) = schemas.iter().find(|tool| tool["name"] == name) {
+        let schema = &tool["inputSchema"];
+        if let Some(required) = schema["required"].as_array() {
+            for key in required.iter().filter_map(Value::as_str) {
+                if !map.contains_key(key) {
+                    return Err(format!("'{key}' is required"));
+                }
+            }
+        }
+        for (key, value) in map.iter_mut() {
+            let Some(spec) = schema["properties"].get(key) else {
+                continue;
+            };
+            if let Some(raw) = value.as_str() {
+                let structured = matches!(spec["type"].as_str(), Some("array" | "object"))
+                    || (spec["oneOf"].is_array() && raw.trim_start().starts_with('['));
+                if structured {
+                    *value = serde_json::from_str(raw).map_err(|_| format!("Invalid {key}"))?;
+                }
+            }
+            if !matches_field(value, spec) {
+                return Err(format!("Invalid {key}"));
+            }
+        }
+        if let Some(bounds) = map
+            .get("within_bounds_mm")
+            .and_then(Value::as_array)
+            .filter(|_| matches!(name, "skp_headless_find" | "find_entities"))
+        {
+            if (0..3).any(|i| bounds[i].as_f64() > bounds[i + 3].as_f64()) {
+                return Err(
+                    "Invalid within_bounds_mm: minimum must not exceed maximum on any axis".into(),
+                );
+            }
+        }
+    } else if matches!(name, "save_model" | "export_for_render" | "screenshot") {
+        if name == "save_model" && map.get("path").is_some_and(Value::is_null) {
+            map.remove("path");
+        }
+        for key in [
+            "path",
+            "version",
+            "folder",
+            "output_dir",
+            "name",
+            "view",
+            "format",
+        ] {
+            if map.get(key).is_some_and(|v| !v.is_string()) {
+                return Err(format!("Invalid {key}"));
+            }
+        }
+        for key in [
+            "overwrite",
+            "export_sun",
+            "blender_script",
+            "doublesided_faces",
+        ] {
+            if map.get(key).is_some_and(|v| !v.is_boolean()) {
+                return Err(format!("Invalid {key}"));
+            }
+        }
+        if name == "screenshot"
+            && map
+                .get("view")
+                .and_then(Value::as_str)
+                .is_some_and(|v| v.trim().is_empty())
+        {
+            map.remove("view");
+        }
     }
-    Value::Object(out)
+    Ok(args)
 }
 
 fn ok_text(data: Value) -> Value {
@@ -576,11 +668,12 @@ impl McpServer {
 
     fn reset_upstream(&mut self) {
         self.upstream = None;
+        self.upstream_has_run_ruby = None;
     }
 
-    fn ensure_upstream(&mut self) -> Result<&mut UpstreamClient, String> {
+    fn ensure_upstream(&mut self, method: &str) -> Result<&mut UpstreamClient, String> {
         if self.upstream.is_none() {
-            let client = if self.cfg.enhanced {
+            let client = if self.cfg.enhanced || method != "initialize" {
                 UpstreamClient::spawn_handshaked(&self.cfg.upstream_path, &self.init_params)?
             } else {
                 // Passthrough mode: do NOT pre-send initialize; let client handshake pass 1-to-1.
@@ -600,7 +693,7 @@ impl McpServer {
         timeout: Duration,
     ) -> Result<Value, String> {
         let res = {
-            let up = self.ensure_upstream()?;
+            let up = self.ensure_upstream(method)?;
             up.request_with_timeout(method, params, timeout)
         };
         match res {
@@ -1030,8 +1123,139 @@ impl McpServer {
         Ok(res)
     }
 
+    fn handle_save_model(&mut self, args: &Value) -> Result<Value, String> {
+        let version = args["version"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let spec = version.map(parse_version_spec).transpose()?;
+        let explicit = args["path"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let overwrite = args["overwrite"].as_bool().unwrap_or(false);
+        // Ordinary Save keeps the upstream convention. Converting the active
+        // file to the legacy binary format can discard newer model features.
+        if explicit.is_none()
+            && !overwrite
+            && matches!(spec, Some(SkpVersionSpec::LegacyYear { .. }))
+        {
+            return Err("Saving the active model in a legacy format requires overwrite=true or a new output path".into());
+        }
+        // Empty path means save the active model in place. Capture its path
+        // before dispatch so an unrelated or unchanged file cannot pass.
+        let target = if let Some(path) = explicit {
+            PathBuf::from(path)
+        } else {
+            let info = self.call_upstream_tool("model_info", json!({}))?;
+            if info["isError"] == true {
+                return Err(extract_tool_text(&info));
+            }
+            let data: Value = serde_json::from_str(&extract_tool_text(&info))
+                .map_err(|e| format!("Cannot verify active model before saving: {e}"))?;
+            PathBuf::from(
+                data["path"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("Unsaved model requires an explicit path")?,
+            )
+        };
+        if !target.is_absolute() {
+            return Err("save_model requires an absolute path".into());
+        }
+        let before = match fs::symlink_metadata(&target) {
+            Ok(_) => {
+                if !target.is_file() {
+                    return Err(format!(
+                        "Output '{}' is not a regular file",
+                        target.display()
+                    ));
+                }
+                if explicit.is_some() && !overwrite {
+                    return Err(format!(
+                        "{} already exists (overwrite=false)",
+                        target.display()
+                    ));
+                }
+                Some(FileIdentity::from_path(&target)?)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("Cannot inspect '{}': {e}", target.display())),
+        };
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Cannot create '{}': {e}", parent.display()))?;
+        }
+        let mut receipt = if let Some(spec) =
+            spec.filter(|_| !version.unwrap_or_default().eq_ignore_ascii_case("current"))
+        {
+            let ruby_ver = spec
+                .ruby_version_suffix()
+                .unwrap_or_else(|| "current".to_string());
+            self.run_ruby_json(
+                build_save_model_versioned(&json!({
+                    "path":explicit.unwrap_or_default(), "version":ruby_ver,
+                })),
+                false,
+            )?
+        } else {
+            let mut upstream_args = args.clone();
+            upstream_args.as_object_mut().unwrap().remove("version");
+            if let Some(path) = explicit {
+                upstream_args["path"] = json!(path);
+            }
+            let res = self.call_upstream_tool("save_model", upstream_args)?;
+            if res["isError"] == true {
+                return Ok(res);
+            }
+            serde_json::from_str::<Value>(&extract_tool_text(&res))
+                .map_err(|e| format!("Unverified save_model receipt: {e}"))?
+        };
+        if receipt["ok"] != true {
+            return Err(format!("SketchUp save_model failed: {receipt}"));
+        }
+        let reported = Path::new(receipt["path"].as_str().ok_or("Missing saved file path")?);
+        if !reported.is_absolute()
+            || !target.is_file()
+            || !paths_refer_to_same_file(&target, reported)
+        {
+            return Err(format!(
+                "Saved path '{}' does not match requested file '{}'",
+                reported.display(),
+                target.display()
+            ));
+        }
+        let after = FileIdentity::from_path(&target)?;
+        if before.as_ref() == Some(&after) {
+            return Err(format!(
+                "No new write detected at '{}'. Inspect the model before retrying.",
+                target.display()
+            ));
+        }
+        let audit = audit_skp_container(&target, version, 128, false)?;
+        if audit["ok"] != true || after != FileIdentity::from_path(&target)? {
+            return Err(format!(
+                "Saved SKP '{}' failed readback verification: {}",
+                target.display(),
+                audit["checks"]
+            ));
+        }
+        receipt["path"] = json!(target);
+        receipt["size_bytes"] = json!(after.size);
+        receipt["skp_header_version"] = audit["header"]["version_raw"].clone();
+        receipt["format_family"] = audit["container"]["format_family"].clone();
+        if let Some(ver) = version {
+            receipt["requested_version"] = json!(ver);
+            receipt["version_verified"] = json!(true);
+        }
+        Ok(ok_text(receipt))
+    }
+
     fn handle_tool_call(&mut self, name: &str, raw_args: Option<Value>) -> Value {
-        let args = normalize_args(raw_args);
+        let args = match normalize_args(name, raw_args) {
+            Ok(v) => v,
+            Err(e) => return err_text(e),
+        };
 
         // 1. Native Rust headless tools (zero Node spawn, zero desktop SketchUp required)
         if is_headless_tool(name) {
@@ -1233,143 +1457,7 @@ impl McpServer {
             "fix_geometry" => Ok(ok_text(
                 self.run_ruby_json(build_fix_geometry(&args), true)?,
             )),
-            "save_model" => {
-                let target = args
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from);
-                let overwrite = args
-                    .get("overwrite")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                if let Some(ref tp) = target {
-                    if let Ok(meta) = fs::symlink_metadata(tp) {
-                        if meta.is_dir()
-                            || (meta.file_type().is_symlink()
-                                && fs::metadata(tp).map(|m| m.is_dir()).unwrap_or(false))
-                        {
-                            return Err(format!(
-                                "Output path '{}' is an existing directory",
-                                tp.display()
-                            ));
-                        }
-                        if !overwrite {
-                            return Err(format!(
-                                "{} already exists: ask the user before replacing it (overwrite=true), or choose another file name.",
-                                tp.display()
-                            ));
-                        }
-                    }
-                    if let Some(parent) = tp.parent() {
-                        let _ = fs::create_dir_all(parent);
-                    }
-                }
-                let ver = args
-                    .get("version")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim();
-                let parsed_spec = if !ver.is_empty() {
-                    Some(parse_version_spec(ver)?)
-                } else {
-                    None
-                };
-
-                if let Some(spec) = parsed_spec {
-                    if !ver.eq_ignore_ascii_case("current") {
-                        let ruby_ver = spec
-                            .ruby_version_suffix()
-                            .unwrap_or_else(|| "current".to_string());
-                        let mut r = self.run_ruby_json(
-                            build_save_model_versioned(&json!({
-                                "path": target.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
-                                "version": ruby_ver
-                            })),
-                            false,
-                        )?;
-                        let saved_path = r
-                            .get("path")
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(PathBuf::from)
-                            .or(target)
-                            .ok_or_else(|| {
-                                "save_model did not report saved file path".to_string()
-                            })?;
-                        let readback = audit_skp_container(&saved_path, Some(ver), 128, false)?;
-                        if readback.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-                            return Err(format!(
-                                "Saved SKP '{}' failed version/container readback verification for requested version '{}': {}",
-                                saved_path.display(),
-                                ver,
-                                serde_json::to_string(&readback["checks"]).unwrap_or_default()
-                            ));
-                        }
-                        r["requested_version"] = json!(ver);
-                        r["skp_header_version"] = readback["header"]["version_raw"].clone();
-                        r["format_family"] = readback["container"]["format_family"].clone();
-                        r["version_verified"] = json!(true);
-                        return Ok(ok_text(r));
-                    }
-                }
-                let mut up_args = Map::new();
-                if let Some(ref tp) = target {
-                    up_args.insert("path".into(), json!(tp.to_string_lossy()));
-                }
-                if let Some(ov) = args.get("overwrite") {
-                    up_args.insert("overwrite".into(), ov.clone());
-                }
-                let up_res = self.call_upstream_tool("save_model", Value::Object(up_args))?;
-                if up_res.get("isError").and_then(|v| v.as_bool()) == Some(true) {
-                    return Ok(up_res);
-                }
-                let txt = extract_tool_text(&up_res);
-                if let Ok(Value::Object(mut parsed)) = serde_json::from_str::<Value>(&txt) {
-                    let saved_path = parsed
-                        .get("path")
-                        .and_then(|v| v.as_str())
-                        .map(PathBuf::from)
-                        .or(target);
-                    let ok = parsed.get("ok").and_then(|v| v.as_bool()) == Some(true);
-                    let Some(sp) = saved_path else {
-                        return Err(format!("SketchUp save_model failed ({txt})."));
-                    };
-                    if !ok || !sp.is_file() {
-                        return Err(format!("SketchUp save_model failed ({txt})."));
-                    }
-                    let sz = fs::metadata(&sp).map(|m| m.len()).unwrap_or(0);
-                    if !ver.is_empty() {
-                        let readback = audit_skp_container(&sp, Some(ver), 128, false)?;
-                        if readback.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-                            return Err(format!(
-                                "Saved SKP '{}' failed version/container readback verification for requested version '{}': {}",
-                                sp.display(),
-                                ver,
-                                serde_json::to_string(&readback["checks"]).unwrap_or_default()
-                            ));
-                        }
-                        parsed.insert(
-                            "skp_header_version".into(),
-                            readback["header"]["version_raw"].clone(),
-                        );
-                        parsed.insert(
-                            "format_family".into(),
-                            readback["container"]["format_family"].clone(),
-                        );
-                        parsed.insert("version_verified".into(), json!(true));
-                    } else {
-                        let hv = read_skp_header_version(&sp);
-                        parsed.insert("skp_header_version".into(), json!(hv));
-                    }
-                    parsed.insert("path".into(), json!(sp.to_string_lossy()));
-                    parsed.insert("size_bytes".into(), json!(sz));
-                    return Ok(ok_text(Value::Object(parsed)));
-                }
-                Ok(up_res)
-            }
+            "save_model" => self.handle_save_model(&args),
             "screenshot"
                 if args
                     .get("format")
@@ -1506,9 +1594,25 @@ impl McpServer {
                     return Ok(up_res);
                 }
                 let txt = extract_tool_text(&up_res);
-                let Ok(mut parsed) = serde_json::from_str::<Value>(&txt) else {
-                    return Ok(up_res);
-                };
+                let mut parsed = serde_json::from_str::<Value>(&txt)
+                    .map_err(|e| format!("Invalid export_for_render receipt: {e}"))?;
+                if parsed["ok"] == false {
+                    return Err(format!("Desktop export failed: {txt}"));
+                }
+                let required = ["obj", "mtl", "cameras", "lights"]
+                    .into_iter()
+                    .chain(blender_script.then_some("blender_script"));
+                for key in required {
+                    let file = parsed["files"][key]
+                        .as_str()
+                        .ok_or_else(|| format!("Missing required render file '{key}'"))?;
+                    let p = Path::new(file);
+                    if rel_within_dir(p, &staging_raw, &staging_canon).is_none()
+                        || !fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0)
+                    {
+                        return Err(format!("Invalid or missing render file '{key}': {file}"));
+                    }
+                }
 
                 // Verify every file path reported by upstream resides inside our staging dir.
                 if let Some(files_map) = parsed.get("files").and_then(|v| v.as_object()) {
@@ -1516,9 +1620,10 @@ impl McpServer {
                         if let Some(p_str) = v.as_str().filter(|s| !s.trim().is_empty()) {
                             if rel_within_dir(Path::new(p_str), &staging_raw, &staging_canon)
                                 .is_none()
+                                || !Path::new(p_str).exists()
                             {
                                 return Err(format!(
-                                    "Upstream export_for_render reported '{k}' path '{p_str}' outside staging directory"
+                                    "Upstream export_for_render reported '{k}' path '{p_str}' missing or outside staging directory"
                                 ));
                             }
                         }
@@ -1662,6 +1767,11 @@ impl McpServer {
             } else {
                 Duration::from_secs(self.cfg.upstream_timeout_sec)
             };
+            if method == "initialize" {
+                if let Some(p) = &params {
+                    self.init_params = p.clone();
+                }
+            }
             let res = self.call_upstream(method, params, timeout);
             return Some(match res {
                 Ok(r) => json!({ "jsonrpc": "2.0", "id": id, "result": r }),

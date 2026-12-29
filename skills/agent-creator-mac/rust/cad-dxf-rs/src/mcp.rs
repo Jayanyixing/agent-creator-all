@@ -1,6 +1,8 @@
 //! Native Rust JSON-RPC 2.0 MCP stdio server exposing all 13 `autocad` / `cad-dxf` tools.
 
 use std::io::{self, BufRead, Write};
+use std::sync::{mpsc, OnceLock};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -16,7 +18,16 @@ use crate::FULL_VERSION;
 
 /// Build the full list of all 13 MCP tool definitions matching `server.py`.
 pub fn tool_definitions() -> Vec<Value> {
-    vec![
+    catalog().to_vec()
+}
+
+fn catalog() -> &'static [Value] {
+    static TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
+    TOOLS.get_or_init(build_catalog)
+}
+
+fn build_catalog() -> Vec<Value> {
+    let mut tools = vec![
         // Engine 1: DXF File Engine
         json!({
             "name": "drawing_run",
@@ -111,7 +122,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "input_path": { "type": "string" },
                     "output_path": { "type": "string" },
-                    "version": { "type": "string", "default": "2018" },
+                    "version": { "type": "string", "default": "2018", "description": "DXF accepts R12 or year with optional R (2000 to 2018). Unsupported versions fail before conversion. Verification includes the final file." },
                     "verify": { "type": "boolean", "default": true },
                     "timeout": { "type": "integer", "default": 120 }
                 },
@@ -193,7 +204,74 @@ pub fn tool_definitions() -> Vec<Value> {
                 }
             }
         }),
-    ]
+    ];
+    for t in &mut tools {
+        let readonly = matches!(
+            t["name"].as_str(),
+            Some(
+                "drawing_summary"
+                    | "autocad_status"
+                    | "autocad_accoreconsole_switches"
+                    | "autocad_live_doc_info"
+                    | "autocad_live_get_selection"
+            )
+        );
+        t["annotations"] = json!({"readOnlyHint":readonly,"destructiveHint":!readonly});
+        let schema = &mut t["inputSchema"];
+        schema["additionalProperties"] = json!(false);
+        if let Some(bound) = schema.pointer_mut("/properties/timeout") {
+            bound["minimum"] = json!(1);
+            bound["maximum"] = json!(crate::accore::MAX_TIMEOUT);
+        }
+    }
+    tools
+}
+
+// Validate at the stdio boundary too: some clients send requests without
+// consulting tools/list. Only omitted fields may select a default.
+fn validate_args(name: &str, args: &Value) -> Result<(), String> {
+    let obj = args.as_object().ok_or("arguments must be an object")?;
+    let Some(tool) = catalog().iter().find(|t| t["name"] == name) else {
+        return Ok(());
+    };
+    let schema = &tool["inputSchema"];
+    if let Some(required) = schema["required"].as_array() {
+        for key in required.iter().filter_map(Value::as_str) {
+            if !obj.contains_key(key) {
+                return Err(format!("Missing required argument '{key}'"));
+            }
+        }
+    }
+    for (key, v) in obj {
+        let spec = &schema["properties"][key.as_str()];
+        let kind = spec["type"]
+            .as_str()
+            .ok_or_else(|| format!("Unknown argument '{key}' for {name}"))?;
+        let valid = match kind {
+            "integer" => v
+                .as_f64()
+                .is_some_and(|n| n.fract() == 0. && n >= i32::MIN as f64 && n <= i32::MAX as f64),
+            "number" => v.as_f64().is_some_and(f64::is_finite),
+            "string" => v.is_string(),
+            "boolean" => v.is_boolean(),
+            _ => false,
+        };
+        if !valid {
+            return Err(format!("'{key}' must be a {kind}"));
+        }
+        if key == "timeout"
+            && !(1.0..=crate::accore::MAX_TIMEOUT as f64).contains(&v.as_f64().unwrap_or_default())
+        {
+            return Err(format!(
+                "timeout must be 1..={} seconds",
+                crate::accore::MAX_TIMEOUT
+            ));
+        }
+        if key == "index" && v.as_f64().is_some_and(|n| n < -1.0) {
+            return Err("index must be -1 or a nonnegative integer".into());
+        }
+    }
+    Ok(())
 }
 
 fn arg_str<'a>(args: &'a Value, key: &str, default: &'a str) -> &'a str {
@@ -228,7 +306,7 @@ fn wrap_tool_json(val: Value) -> Value {
     let text = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string());
     json!({
         "content": [{ "type": "text", "text": text }],
-        "isError": false
+        "isError": val.get("ok").and_then(Value::as_bool) == Some(false)
     })
 }
 
@@ -237,6 +315,9 @@ pub fn dispatch_tool(name: &str, raw_args: Option<&Value>) -> Value {
     let empty = json!({});
     let args = raw_args.unwrap_or(&empty);
 
+    if let Err(e) = validate_args(name, args) {
+        return wrap_tool_json(json!({"ok":false,"error":e}));
+    }
     let payload = match name {
         "drawing_run" => {
             let Some(code) = args.get("code").and_then(|v| v.as_str()) else {
@@ -260,13 +341,32 @@ pub fn dispatch_tool(name: &str, raw_args: Option<&Value>) -> Value {
             let include_layers_detail = arg_bool(args, "include_layers_detail", true);
             let include_audit = arg_bool(args, "include_audit", false);
             let compute_extents = arg_bool(args, "compute_extents", true);
-            summary(
-                path,
-                include_layouts,
-                include_layers_detail,
-                include_audit,
-                compute_extents,
-            )
+            let timeout = arg_u64(args, "timeout", 60);
+            let path = crate::accore::expand_path(path)
+                .to_string_lossy()
+                .into_owned();
+            let (tx, rx) = mpsc::sync_channel(1);
+            // Summary is read-only. Bound the wait even for slow volume I/O.
+            match std::thread::Builder::new()
+                .name("drawing-summary".into())
+                .spawn(move || {
+                    let _ = tx.send(summary(
+                        &path,
+                        include_layouts,
+                        include_layers_detail,
+                        include_audit,
+                        compute_extents,
+                    ));
+                }) {
+                Err(e) => json!({"ok":false,"error":format!("Cannot start summary: {e}")}),
+                Ok(_) => match rx.recv_timeout(Duration::from_secs(timeout)) {
+                    Ok(report) => report,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        json!({"ok":false,"error":format!("drawing_summary timed out after {timeout}s")})
+                    }
+                    Err(_) => json!({"ok":false,"error":"drawing_summary worker stopped"}),
+                },
+            }
         }
         "drawing_preview" => {
             let Some(path) = args.get("path").and_then(|v| v.as_str()) else {

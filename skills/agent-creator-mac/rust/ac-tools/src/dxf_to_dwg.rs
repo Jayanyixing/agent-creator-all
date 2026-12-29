@@ -148,6 +148,12 @@ fn run_console(
     readonly: bool,
     timeout_secs: u64,
 ) -> Result<String, ConvertError> {
+    if !(1..=3600).contains(&timeout_secs) {
+        return Err(ConvertError::InputOrEnv(
+            "ValueError",
+            "Timeout must be 1 to 3600 seconds".into(),
+        ));
+    }
     let mut cmd = Command::new(console);
     cmd.arg("/i")
         .arg(drawing)
@@ -194,12 +200,12 @@ fn run_console(
         buf
     });
 
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let start = Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
-                if Instant::now() >= deadline {
+                if start.elapsed() >= Duration::from_secs(timeout_secs) {
                     unsafe {
                         libc::killpg(pid, libc::SIGKILL);
                     }
@@ -255,7 +261,7 @@ fn marker_regex(marker: &str) -> Regex {
 
 fn layout_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?m)^__CAD_LAYOUT=([^\r\n]+)$").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?m)^__CAD_LAYOUT=([^\r\n]+)\r?$").unwrap())
 }
 
 fn parse_readback(output: &str) -> Result<ReadbackInfo, ConvertError> {
@@ -358,20 +364,23 @@ fn dxf_to_dwg_with_console(
         ));
     }
 
-    let dst_resolved = resolve_best_effort(dst_dwg);
+    // Resolve parent aliases, never the destination leaf. The final rename
+    // replaces an output link instead of modifying its target.
+    let parent = dst_dwg
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let dst_resolved = resolve_best_effort(parent).join(dst_dwg.file_name().unwrap());
     if dst_resolved.exists() && same_file(&src_resolved, &dst_resolved) {
         return Err(ConvertError::InputOrEnv(
             "ValueError",
             "DXF input and DWG output must be different files".to_string(),
         ));
     }
-    if !has_dwg_ext(&dst_resolved) {
+    if dst_resolved.is_symlink() && !dst_resolved.exists() {
         return Err(ConvertError::InputOrEnv(
             "ValueError",
-            format!(
-                "Resolved output must be a .dwg file: {}",
-                dst_resolved.display()
-            ),
+            "Output is a dangling symlink".into(),
         ));
     }
     if dst_resolved.is_dir() {
@@ -411,7 +420,12 @@ fn dxf_to_dwg_with_console(
     let save_body = format!(
         "{}(command \"_.SAVEAS\" \"{version}\" \"{}\")\n_.QUIT\n",
         if verify { READBACK_LISP } else { "" },
-        tmp_out.to_string_lossy()
+        tmp_out
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\r', "\\r")
+            .replace('\n', "\\n")
     );
     fs::write(&save_scr, save_body).map_err(|e| ConvertError::Failed("OSError", e.to_string()))?;
 
@@ -618,10 +632,10 @@ pub fn run(args: &[String]) -> u8 {
                     return 2;
                 }
                 match args[i + 1].parse::<u64>() {
-                    Ok(v) if v > 0 => timeout = v,
+                    Ok(v) if (1..=3600).contains(&v) => timeout = v,
                     _ => {
                         eprintln!(
-                            "dxf-to-dwg: error: argument --timeout: invalid positive int value: '{}'",
+                            "dxf-to-dwg: error: argument --timeout: must be 1 to 3600 seconds, got: '{}'",
                             args[i + 1]
                         );
                         return 2;
@@ -632,10 +646,10 @@ pub fn run(args: &[String]) -> u8 {
             }
             if let Some(val) = a.strip_prefix("--timeout=") {
                 match val.parse::<u64>() {
-                    Ok(v) if v > 0 => timeout = v,
+                    Ok(v) if (1..=3600).contains(&v) => timeout = v,
                     _ => {
                         eprintln!(
-                            "dxf-to-dwg: error: argument --timeout: invalid positive int value: '{val}'"
+                            "dxf-to-dwg: error: argument --timeout: must be 1 to 3600 seconds, got: '{val}'"
                         );
                         return 2;
                     }
@@ -725,6 +739,7 @@ mod tests {
     #[test]
     fn parse_readback_valid_and_invalid() {
         let ok = "__CAD_INSUNITS=4\n__CAD_TOTAL=3\n__CAD_MODEL=2\n__CAD_LAYOUT=Model\n__CAD_LAYOUT=图纸一\n__CAD_LAYOUT_COUNT=2\n";
+        assert!(parse_readback(&ok.replace('\n', "\r\n")).is_ok());
         let info = parse_readback(ok).unwrap();
         assert_eq!(info.insunits, 4);
         assert_eq!(info.total_entities, 3);

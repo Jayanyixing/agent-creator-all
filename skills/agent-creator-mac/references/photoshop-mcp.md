@@ -68,6 +68,10 @@ python3 "$skill_dir/scripts/psd_audit.py" "$psd" --expected-text "$labels"
 4. 用 Photoshop 重开每份终稿，逐板对照清单和画面核实可见、位置、字形和可编辑性。在副本中试改标题、移动一张图、开关分组，验证其他内容独立。按成品尺寸和 100% 局部复查，检查实际导出的 PDF、JPG 或 PNG，定比例图纸实量。
 5. 每次局改只同步本轮授权范围内受影响的 PSD、图纸、模型及导出文件。水印版和正式版按本次要求分开。需水印时覆盖主图和关键区域，字样清楚且不妨碍读图。仅按明确要求制作或更新压缩包。按[交付版本记录](delivery-review.md)复核同版，说明仍旧的副本和未验证项。交付目录只放约定成果，使用简短中文名。
 
+零填充且没有可见图层效果的文字不计覆盖。描边、阴影、蒙版和遮挡需结合实际画面复核。离线检查包括合成图数据的基本完整性，不能替代 Photoshop 中重开和试改。
+
+编辑按同一画布队列执行，离线审计可单独进行。批量操作应使用不同的请求编号。取消能阻止仍在排队的操作，已发出的编辑可能已经生效，先查看实际状态再决定下一步。
+
 ## 首次配置
 
 推荐使用原生 Rust MCP 代理 `~/.local/bin/photoshop-mcp-rs`（[rust/photoshop-mcp-rs/](../rust/photoshop-mcp-rs/)，stdio 冷启动 **2.25 ms vs 140.2 ms / 62.2x 提速**，零 JS `prototype` monkey-patch，内置严格 PNG/JPEG 解码校验与离线 `photoshop_audit_psd`），懒加载上游锁定的 `@alisaitteke/photoshop-mcp` 1.7.38（仅在调用桌面 Photoshop 工具时拉起 Node）：

@@ -8,8 +8,10 @@ import json
 import math
 import os
 import shutil
+import struct
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 DEFAULT_BLENDER = "/Applications/Blender.app/Contents/MacOS/Blender"
@@ -56,6 +58,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("input", nargs="?", type=Path, help="Input .obj/.glb/.gltf/.fbx/.usd/.usdz/.blend file")
     ap.add_argument("-o", "--output", type=Path, help="Render output PNG path")
     ap.add_argument("--save-blend", type=Path, help="Save configured Blender scene to .blend")
+    ap.add_argument("--allow-in-place", action="store_true", help="Allow --save-blend to update the same .blend input or Live project")
     ap.add_argument("--cameras", type=Path, help="Optional SketchUp cameras JSON (auto-detected for .obj)")
     ap.add_argument("--lights", type=Path, help="Optional SketchUp LT lights JSON (auto-detected for .obj)")
     ap.add_argument("--sun", type=Path, help="Optional SketchUp sun/shadow JSON (auto-detected for .obj)")
@@ -67,8 +70,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--samples", type=int, default=64, help="Render samples (default: 64)")
     ap.add_argument("--width", type=int, default=1600, help="Output width in pixels (default: 1600)")
     ap.add_argument("--height", type=int, help="Output height in pixels (default: derived from camera aspect or 16:9)")
-    ap.add_argument("--sun-elevation", type=float, default=35.0, help="Physical sky sun elevation in degrees")
-    ap.add_argument("--sun-rotation", type=float, default=35.0, help="Physical sky sun azimuth/rotation in degrees")
+    ap.add_argument("--sun-elevation", type=float, help="Physical sky sun elevation in degrees (default: JSON or 35)")
+    ap.add_argument("--sun-rotation", type=float, help="Physical sky sun azimuth/rotation in degrees (default: JSON or 35)")
     ap.add_argument("--sky-strength", type=float, default=0.18, help="Sky world background strength (default: 0.18)")
     ap.add_argument("--exposure", type=float, default=0.0, help="Color management exposure")
     ap.add_argument("--no-sky", action="store_true", help="Skip adding physical sky (keep flat ambient or .blend world)")
@@ -98,7 +101,6 @@ def _self_test() -> None:
     ns = parse_args(["model.obj", "-o", "out.png", "--samples", "32", "--engine", "BLENDER_EEVEE", "--eye", "1,2,3", "--target", "4,5,6"])
     assert ns.input == Path("model.obj") and ns.output == Path("out.png") and ns.samples == 32
     assert ns.engine == "BLENDER_EEVEE" and parse_vec3(ns.eye) == (1.0, 2.0, 3.0)
-    import tempfile
     with tempfile.TemporaryDirectory() as td:
         sp = Path(td) / "demo_sun.json"
         sp.write_text(json.dumps({"sun_elevation_deg": 42.5, "sun_azimuth_deg": 135.0}), encoding="utf-8")
@@ -108,6 +110,62 @@ def _self_test() -> None:
     print("SELF_TEST_OK")
 
 
+def _same_file(a: Path, b: Path) -> bool:
+    if a.resolve() == b.resolve():
+        return True
+    return a.exists() and b.exists() and a.samefile(b)
+
+
+def _check_outputs(args, src, live_project):
+    if args.info and (args.save_blend or args.output):
+        raise ValueError("--info is read-only. Request file outputs separately.")
+    if args.allow_in_place and not args.save_blend:
+        raise ValueError("--allow-in-place requires --save-blend")
+    if args.width <= 0 or (args.height is not None and args.height <= 0):
+        raise ValueError("Render dimensions must be positive")
+    if args.output and args.save_blend and _same_file(args.output, args.save_blend):
+        raise ValueError("Render and scene outputs must be separate files")
+    for dest, suffix in [(args.output, ".png"), (args.save_blend, ".blend")]:
+        if not dest:
+            continue
+        if dest.suffix.lower() != suffix or dest.resolve().suffix.lower() != suffix:
+            raise ValueError(f"Expected a {suffix} output path: {dest}")
+        if dest.exists() and not dest.is_file():
+            raise ValueError(f"Output is not a regular file: {dest}")
+        for original in (src, live_project, args.cameras, args.lights, args.sun):
+            if not original or not _same_file(original, dest):
+                continue
+            # An explicit update applies only to the named .blend itself,
+            # never a different file referring to it through a hard link.
+            if (args.allow_in_place and suffix == ".blend" and original in (src, live_project)
+                    and original.suffix.lower() == ".blend" and original.resolve() == dest.resolve()):
+                continue
+            raise ValueError(f"Output conflicts with input {original}. Use --allow-in-place only for a .blend update.")
+
+
+def _render_png(bpy, sc, path: Path):
+    path = path.resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    sc.render.image_settings.file_format = "PNG"
+    expected = (sc.render.resolution_x, sc.render.resolution_y)
+    with tempfile.TemporaryDirectory(dir=path.parent) as temp:
+        staged = Path(temp) / "render.png"
+        sc.render.filepath = str(staged)
+        try:
+            _require_finished(bpy.ops.render.render(write_still=True), f"render {path}")
+            with staged.open("rb") as stream:
+                header = stream.read(24)
+            if len(header) != 24 or not header.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"):
+                raise RuntimeError(f"Invalid PNG output for {path}")
+            actual = struct.unpack(">II", header[16:24])
+            if actual != expected:
+                raise RuntimeError(f"Rendered PNG dimensions {actual} differ from requested {expected}")
+            staged.replace(path)
+            return list(actual)
+        finally:
+            sc.render.filepath = str(path)
+
+
 def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False, replace_scene=False) -> dict:
     import bpy
     from mathutils import Matrix, Vector
@@ -115,8 +173,12 @@ def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False
     src = args.input.resolve() if args.input else None
     if src is not None and not src.is_file():
         raise FileNotFoundError(f"Input file not found: {src}")
-    if args.info and args.save_blend:
-        raise ValueError("--info is read-only; run --save-blend separately")
+    active = Path(bpy.data.filepath) if live and bpy.data.filepath else None
+    _check_outputs(args, src, active)
+    if bool(args.eye) != bool(args.target):
+        raise ValueError("Specify both --eye and --target together")
+    if args.sun and not args.no_sky and not args.sun.is_file():
+        raise FileNotFoundError(f"Sun metadata not found: {args.sun}")
     if src is not None and not live and not args.info and not args.output and not args.save_blend:
         raise ValueError("Specify at least one of --output, --save-blend, or --info")
 
@@ -164,44 +226,38 @@ def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False
     lights_path = args.lights or (src.with_name(f"{src.stem}_lights.json") if (src and ext == ".obj") else None)
     sun_path = args.sun or (src.with_name(f"{src.stem}_sun.json") if (src and ext == ".obj") else None)
 
-    sun_synced = False
-    if sun_path and sun_path.is_file() and not args.no_sky:
-        angles = _load_sun_angles(sun_path)
-        if angles:
-            if "--sun-elevation" not in raw_argv:
-                args.sun_elevation = angles[0]
-                sun_synced = True
-            if "--sun-rotation" not in raw_argv:
-                args.sun_rotation = angles[1]
-                sun_synced = True
+    flags = {opt.partition("=")[0] for opt in raw_argv if opt.startswith("--")}
+    sky_flags = {"--sky-strength", "--sun-elevation", "--sun-rotation", "--sun"}
+    angles = _load_sun_angles(sun_path) if sun_path and sun_path.is_file() and not args.no_sky else None
+    fallback_elev, fallback_rot = angles or (35.0, 35.0)
+    elevation = args.sun_elevation if args.sun_elevation is not None else fallback_elev
+    rotation = args.sun_rotation if args.sun_rotation is not None else fallback_rot
 
-    aspect = None
+    imported = []
     if cams_path and cams_path.is_file():
-        aspect = _load_cameras(bpy, sc, cams_path, Matrix, Vector)
+        imported = _load_cameras(bpy, sc, cams_path, Matrix, Vector)
     if lights_path and lights_path.is_file():
         _load_lights(bpy, sc, lights_path)
 
-    # A plain Live import appends geometry without reconfiguring the existing camera or renderer.
-    if live and src and not replace_scene and set(raw_argv) <= {"--save-blend", "--cameras", "--lights", "--sun"}:
+    # A plain append keeps the artist's settings. Explicit sun options also
+    # work here without switching cameras or changing render preferences.
+    if live and not replace_scene and flags <= {"--save-blend", "--allow-in-place", "--cameras", "--lights", "--no-sky"} | sky_flags:
+        if not args.no_sky and flags & sky_flags:
+            _setup_sky_world(bpy, sc, elevation, rotation, args.sky_strength)
         if args.save_blend:
             _save_scene(bpy, args.save_blend)
         return _scene_summary(bpy, sc, src, args, bounds)
 
     bounds_min, bounds_max = bounds
     diag = (bounds_max - bounds_min).length if bounds_min is not None else 100.0
-    _ensure_birdseye_camera(bpy, sc, bounds_min, bounds_max, Matrix, Vector)
     if args.eye and args.target:
         aspect = _set_custom_camera(bpy, sc, parse_vec3(args.eye), parse_vec3(args.target), args.fov, Matrix, Vector)
-    elif args.eye or args.target:
-        raise ValueError("Specify both --eye and --target together")
     else:
-        aspect = _select_camera(bpy, sc, args.camera, aspect)
-    _apply_camera_clipping(sc, diag)
-
-    sky_flags = {"--sky-strength", "--sun-elevation", "--sun-rotation"}
+        aspect = _select_camera(sc, args.camera, imported)
+    need_bird = not args.eye and (args.camera.strip().lower() == "birdseye" or sc.camera is None)
     preserve_world = is_blend or (live and not replace_scene and sc.world is not None)
-    if not args.no_sky and (not preserve_world or sun_synced or any(f in raw_argv for f in sky_flags)):
-        _setup_sky_world(bpy, sc, args.sun_elevation, args.sun_rotation, args.sky_strength)
+    if not args.no_sky and (not preserve_world or angles or flags & sky_flags):
+        _setup_sky_world(bpy, sc, elevation, rotation, args.sky_strength)
     elif not preserve_world and sc.world is None:
         w = bpy.data.worlds.new("World")
         if w.node_tree is None:
@@ -213,17 +269,14 @@ def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False
 
     device_used = _configure_render(bpy, sc, args.engine, args.samples, args.width, args.height, aspect, args.exposure)
 
+    if need_bird:
+        _ensure_birdseye_camera(bpy, sc, bounds_min, bounds_max, Matrix, Vector)
+    _apply_camera_clipping(sc, diag)
     if args.save_blend:
         _save_scene(bpy, args.save_blend)
 
-    if args.output:
-        png_out = args.output.resolve()
-        png_out.parent.mkdir(parents=True, exist_ok=True)
-        sc.render.image_settings.file_format = "PNG"
-        sc.render.filepath = str(png_out)
-        _require_finished(bpy.ops.render.render(write_still=True), f"render {png_out}")
-
-    return _scene_summary(bpy, sc, src, args, bounds, device_used)
+    rendered_size = _render_png(bpy, sc, args.output) if args.output else None
+    return _scene_summary(bpy, sc, src, args, bounds, device_used, rendered_size)
 
 
 def _start_empty_file(bpy):
@@ -244,7 +297,7 @@ def _save_scene(bpy, path):
     _require_finished(bpy.ops.wm.save_as_mainfile(filepath=str(path)), f"save {path}")
 
 
-def _scene_summary(bpy, sc, src, args, bounds, device=None):
+def _scene_summary(bpy, sc, src, args, bounds, device=None, rendered_size=None):
     bounds_min, bounds_max = bounds
     cycles = sc.render.engine == "CYCLES"
     summary = {
@@ -261,7 +314,8 @@ def _scene_summary(bpy, sc, src, args, bounds, device=None):
         "engine": sc.render.engine,
         "device": device or (sc.cycles.device if cycles else None),
         "samples": sc.cycles.samples if cycles else None,
-        "resolution": [sc.render.resolution_x, sc.render.resolution_y],
+        "resolution": rendered_size or [n * sc.render.resolution_percentage // 100
+                                       for n in (sc.render.resolution_x, sc.render.resolution_y)],
         "blend": str(args.save_blend.resolve()) if args.save_blend else None,
         "output": str(args.output.resolve()) if (not args.info and args.output) else None,
     }
@@ -310,11 +364,9 @@ def _look_at(obj, eye, target, up, Matrix, Vector) -> None:
 
 def _load_cameras(bpy, sc, cams_path: Path, Matrix, Vector):
     cameras = json.loads(cams_path.read_text(encoding="utf-8"))
-    first_aspect = None
+    imported = []
     for c in cameras:
         name = c["name"]
-        if name in bpy.data.objects:
-            continue
         data = bpy.data.cameras.new(name)
         data.sensor_fit = "VERTICAL"
         if c.get("perspective", True) and c.get("fov"):
@@ -333,9 +385,8 @@ def _load_cameras(bpy, sc, cams_path: Path, Matrix, Vector):
             Matrix,
             Vector,
         )
-        if first_aspect is None:
-            first_aspect = cam["_su_aspect"]
-    return first_aspect
+        imported.append((name, cam))
+    return imported
 
 
 def _load_lights(bpy, sc, lights_path: Path) -> None:
@@ -376,28 +427,35 @@ def _scene_bounds(sc, Vector):
 
 
 def _ensure_birdseye_camera(bpy, sc, bmin, bmax, Matrix, Vector) -> None:
-    if "Auto_Birdseye" in bpy.data.objects or bmin is None:
-        return
+    if bmin is None:
+        raise ValueError("Bird's-eye framing requires mesh bounds")
     center = (bmin + bmax) * 0.5
-    radius = max((bmax - bmin).length * 0.5, 1.0)
     data = bpy.data.cameras.new("Auto_Birdseye")
     data.sensor_fit = "VERTICAL"
-    fov = math.radians(38.0)
-    data.angle_y = fov
+    data.angle_y = math.radians(38.0)
     cam = bpy.data.objects.new("Auto_Birdseye", data)
-    cam["_su_aspect"] = 16.0 / 9.0
     sc.collection.objects.link(cam)
     direction = Vector((-1.0, -1.1, 0.72)).normalized()
-    dist = radius / math.sin(fov * 0.5) * 0.65
+    _look_at(cam, direction, Vector((0, 0, 0)), Vector((0, 0, 1)), Matrix, Vector)
+    # Use Blender's actual view frame including pixel aspect and sensor fit.
+    # A corner at camera-local z needs an extra z units of camera distance.
+    frame = data.view_frame(scene=sc)
+    tx = max(abs(v.x / v.z) for v in frame) * 0.9
+    ty = max(abs(v.y / v.z) for v in frame) * 0.9
+    basis = cam.matrix_world.to_3x3().transposed()
+    corners = [basis @ (Vector((x, y, z)) - center)
+               for x in (bmin.x, bmax.x) for y in (bmin.y, bmax.y) for z in (bmin.z, bmax.z)]
+    dist = max(p.z + max(abs(p.x) / tx, abs(p.y) / ty, 0.1) for p in corners)
     _look_at(cam, center + direction * dist, center, Vector((0.0, 0.0, 1.0)), Matrix, Vector)
+    sc.camera = cam
+    cam["_su_aspect"] = sc.render.resolution_x / sc.render.resolution_y
+    data.clip_end = max(data.clip_end, dist + (bmax - bmin).length + 1.0)
 
 
 def _set_custom_camera(bpy, sc, eye_xyz, target_xyz, fov_deg: float, Matrix, Vector) -> float:
-    cam = bpy.data.objects.get("Custom_Camera")
-    if cam is None or cam.type != "CAMERA":
-        data = bpy.data.cameras.new("Custom_Camera")
-        cam = bpy.data.objects.new("Custom_Camera", data)
-        sc.collection.objects.link(cam)
+    data = bpy.data.cameras.new("Custom_Camera")
+    cam = bpy.data.objects.new("Custom_Camera", data)
+    sc.collection.objects.link(cam)
     cam.data.type = "PERSP"
     cam.data.sensor_fit = "VERTICAL"
     cam.data.angle_y = math.radians(fov_deg)
@@ -406,36 +464,45 @@ def _set_custom_camera(bpy, sc, eye_xyz, target_xyz, fov_deg: float, Matrix, Vec
     return 16.0 / 9.0
 
 
-def _select_camera(bpy, sc, requested: str, fallback_aspect):
-    cams = [o for o in bpy.data.objects if o.type == "CAMERA"]
-    if not cams:
-        return fallback_aspect
-    target = None
-    req = requested.strip().lower()
-    if req == "birdseye":
-        target = bpy.data.objects.get("Auto_Birdseye")
-    elif req == "auto":
-        non_auto = [c for c in cams if c.name != "Auto_Birdseye"]
-        target = sc.camera if (sc.camera and sc.camera.name != "Auto_Birdseye") else (non_auto[0] if non_auto else cams[0])
+def _select_camera(sc, requested: str, imported):
+    cams = [o for o in sc.objects if o.type == "CAMERA"]
+    req = requested.strip()
+    if req.lower() == "birdseye":
+        return None
+    if req.lower() == "auto":
+        target = imported[0][1] if imported else (sc.camera or next(iter(cams), None))
     else:
-        target = next((c for c in cams if c.name.lower() == req), None)
+        # Match the original incoming names before Blender's unique names.
+        # An old camera called "A" must not steal an incoming "A.001".
+        target = None
+        for candidates in (imported, [(c.name, c) for c in cams]):
+            matches = [cam for name, cam in candidates if name == req]
+            if not matches:
+                matches = [cam for name, cam in candidates if name.casefold() == req.casefold()]
+            if len(matches) > 1:
+                raise ValueError(f"Ambiguous camera {req!r}: {[c.name for c in matches]}")
+            if matches:
+                target = matches[0]
+                break
         if target is None:
-            raise ValueError(f"Camera {requested!r} not found; available: {[c.name for c in cams]}")
+            raise ValueError(f"Camera {requested!r} not found. Available: {[c.name for c in cams]}")
+    if target is None:
+        return None
     sc.camera = target
-    return target.get("_su_aspect", fallback_aspect)
+    return target.get("_su_aspect")
 
 
 def _apply_camera_clipping(sc, diag: float) -> None:
     if sc.camera and sc.camera.data:
         sc.camera.data.clip_start = max(0.05, min(0.5, diag * 0.0005))
-        sc.camera.data.clip_end = max(1000.0, diag * 10.0)
+        sc.camera.data.clip_end = max(sc.camera.data.clip_end, 1000.0, diag * 10.0)
 
 
 def _setup_sky_world(bpy, sc, elev_deg: float, rot_deg: float, strength: float) -> None:
-    w = sc.world or bpy.data.worlds.new("SkyWorld")
+    previous = sc.world
+    w = bpy.data.worlds.new("SkyWorld")
     if w.node_tree is None:
         w.use_nodes = True
-    sc.world = w
     nt = w.node_tree
     nt.nodes.clear()
     out = nt.nodes.new("ShaderNodeOutputWorld")
@@ -469,6 +536,10 @@ def _setup_sky_world(bpy, sc, elev_deg: float, rot_deg: float, strength: float) 
     nt.links.new(bg_gnd.outputs["Background"], mix.inputs[1])
     nt.links.new(bg_sky.outputs["Background"], mix.inputs[2])
     nt.links.new(mix.outputs["Shader"], out.inputs["Surface"])
+    # Preserve the artist's original world and its node tree across save/reopen.
+    if previous and previous.users <= 1 and not previous.library:
+        previous.use_fake_user = True
+    sc.world = w
 
 
 def _configure_render(bpy, sc, engine: str, samples: int, width: int, height: int | None, aspect, exposure: float) -> str:
@@ -500,8 +571,13 @@ def _configure_render(bpy, sc, engine: str, samples: int, width: int, height: in
         except TypeError:
             continue
     sc.view_settings.exposure = exposure
+    requested_height = height if height is not None else round(width / (aspect or 16 / 9))
+    sc.render.resolution_percentage = 100
+    sc.render.use_border = False
     sc.render.resolution_x = width
-    sc.render.resolution_y = height if height else (int(round(width / aspect)) if aspect else int(round(width * 9 / 16)))
+    sc.render.resolution_y = requested_height
+    if (sc.render.resolution_x, sc.render.resolution_y) != (width, requested_height):
+        raise ValueError(f"Blender cannot represent the requested {width} × {requested_height} resolution")
     return device_used
 
 
@@ -522,7 +598,7 @@ def run(input_path: str | Path | None = None, *, replace_scene=False, **kwargs) 
 
 
 def _blender_command(binary, argv):
-    return [binary, "-b", "--python-exit-code", "1", "--python", str(Path(__file__).resolve()), "--", *argv]
+    return [binary, "-b", "--factory-startup", "--disable-autoexec", "--python-exit-code", "1", "--python", str(Path(__file__).resolve()), "--", *argv]
 
 
 def main() -> None:
@@ -537,7 +613,9 @@ def main() -> None:
         proc = subprocess.run(_blender_command(blender, sys.argv[1:]))
         sys.exit(proc.returncode)
     else:
-        argv = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
+        if "--" not in sys.argv:
+            raise SystemExit("Pass render arguments after --, for example -- model.obj --info")
+        argv = sys.argv[sys.argv.index("--") + 1 :]
         args = parse_args(argv)
         if args.self_test:
             _self_test()

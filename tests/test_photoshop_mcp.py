@@ -6,17 +6,17 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import sys
+import time
 import subprocess
 import tempfile
 import unittest
 
+from rust_checks import CARGO, build_binary
+
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = Path("skills/agent-creator-mac")
 PS = SKILL / "mcp/photoshop"
-PS_RS_DIST = ROOT / SKILL / "rust/photoshop-mcp-rs/dist/photoshop-mcp-rs"
-PS_RS_HOME = Path.home() / ".local/bin/photoshop-mcp-rs"
-AC_TOOLS_DIST = ROOT / SKILL / "rust/ac-tools/dist/ac-tools"
-AC_TOOLS_HOME = Path.home() / ".local/bin/ac-tools"
 NODE = shutil.which("node")
 
 # Real 4x4 PNG and 4x4 JPEG fixtures (no Pillow dependency required on macOS system Python 3.9).
@@ -36,20 +36,6 @@ VALID_JPG_B64 = (
     "CgoKCgoKCgwMDAwMDA4ODg4ODw8PDw8PDw8PD//bAEMBAgICBAQEBwQEBxALCQsQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ"
     "EBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEP/dAAQAAf/aAAwDAQACEQMRAD8A9kooor9sPyM//9k="
 )
-
-
-def _find_rust_binary() -> Path | None:
-    for cand in (PS_RS_DIST, PS_RS_HOME):
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return cand
-    return None
-
-
-def _find_ac_tools_binary() -> Path | None:
-    for cand in (AC_TOOLS_DIST, AC_TOOLS_HOME):
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return cand
-    return None
 
 
 class _McpSession:
@@ -400,12 +386,79 @@ export class PhotoshopMCPServer {
                     self.assertEqual("photoshop_inspect_canvas" in names, enabled)
 
 
-@unittest.skipUnless(_find_rust_binary() is not None, "requires built photoshop-mcp-rs binary")
+@unittest.skipUnless(CARGO, "requires cargo on PATH")
 class PhotoshopRustMCPTest(unittest.TestCase):
-    def setUp(self) -> None:
-        bin_path = _find_rust_binary()
-        assert bin_path is not None
-        self.bin = bin_path
+    @classmethod
+    def setUpClass(cls):
+        cls.bin = build_binary("photoshop-mcp-rs")
+
+    def test_queued_and_inflight_cancel_and_independent_disk_audit(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mock = root / "upstream.py"
+            mock.write_text("""
+import json, sys
+from pathlib import Path
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg["method"]
+    with open("log", "a") as handle:
+        print(line.strip(), file=handle)
+    if method == "tools/call" and msg["params"]["name"] == "photoshop_get_state":
+        Path("started").touch()
+        continue
+    if method == "notifications/cancelled":
+        msg["id"] = msg["params"]["requestId"]
+    if "id" in msg:
+        print(json.dumps({"jsonrpc":"2.0", "id":msg["id"], "result":{}}), flush=True)
+""")
+            ac = root / "mock-ac"
+            ac.write_text("""#!/bin/sh
+[ "$2" = "./-h" ] || exit 2
+echo '{"fail":[],"warn":[]}'
+""")
+            ac.chmod(0o755)
+            (root / "-h").write_bytes(b"8BPS")
+            env = dict(os.environ, PHOTOSHOP_MCP_UPSTREAM=str(mock), PHOTOSHOP_MCP_NODE=sys.executable,
+                       AC_TOOLS_BIN=str(ac), PHOTOSHOP_MCP_TIMEOUT_MS="3000", PSMCP_VISUAL="1")
+            with subprocess.Popen([str(self.bin)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  cwd=td, env=env, text=True) as proc:
+                def send(method, params, req=None):
+                    msg = {"jsonrpc":"2.0", "method":method, "params":params}
+                    if req is not None:
+                        msg["id"] = req
+                    proc.stdin.write(json.dumps(msg) + "\n")
+                    proc.stdin.flush()
+
+                send("initialize", {}, 1)
+                self.assertEqual(json.loads(proc.stdout.readline())["id"], 1)
+                send("notifications/initialized", {})
+                send("tools/call", {"name":"photoshop_get_state"}, "running")
+                for _ in range(200):
+                    if (root / "started").exists():
+                        break
+                    time.sleep(.01)
+                self.assertTrue((root / "started").exists())
+                send("tools/call", {"name":"photoshop_delete_layer", "arguments":{"document_id":77}}, 42)
+                # A duplicate must not steal the first queued edit's cancellation token.
+                send("tools/call", {"name":"photoshop_delete_layer", "arguments":{"document_id":98}}, 42)
+                send("notifications/cancelled", {"requestId":42})
+                duplicate = json.loads(proc.stdout.readline())
+                self.assertEqual(duplicate["id"], 42)
+                self.assertEqual(duplicate["error"]["code"], -32600)
+                send("tools/call", {"name":"photoshop_audit_psd", "arguments":{"path":"-h"}}, 43)
+                reply = json.loads(proc.stdout.readline())
+                self.assertEqual(reply["id"], 43)
+                self.assertTrue(reply["result"]["structuredContent"]["passed"])
+                send("notifications/cancelled", {"requestId":"running"})
+                send("ping", {}, 44)
+                out, _ = proc.communicate(timeout=5)
+                self.assertEqual([json.loads(line)["id"] for line in out.splitlines()], [44])
+            events = [json.loads(line) for line in (root / "log").read_text().splitlines()]
+            calls = [e for e in events if e["method"] == "tools/call"]
+            self.assertEqual([e["params"]["name"] for e in calls], ["photoshop_get_state"])
+            cancels = [e["params"]["requestId"] for e in events if e["method"] == "notifications/cancelled"]
+            self.assertEqual(cancels, [calls[0]["id"]])
 
     def test_version_and_instant_initialize_without_upstream(self) -> None:
         ver_out = subprocess.check_output([str(self.bin), "--version"], text=True, timeout=5).strip()
@@ -612,9 +665,7 @@ esac
             self.assertFalse(sentinel.exists(), "photoshop_audit_psd must never launch upstream Node")
 
     def test_photoshop_audit_psd_real_ac_tools_bounds_and_truncation(self) -> None:
-        ac_bin = _find_ac_tools_binary()
-        if ac_bin is None:
-            self.skipTest("requires built ac-tools binary")
+        ac_bin = build_binary("ac-tools")
 
         import sys as _sys
         tests_dir = str(Path(__file__).resolve().parent)
