@@ -247,6 +247,25 @@ pub fn validate_jpeg_bytes(bytes: &[u8]) -> Result<(u16, u16), String> {
     Ok((info.width, info.height))
 }
 
+/// Reject empty or POSIX directory-syntax paths (`trailing /`, `/.`, `/..`, `.`, `..`).
+pub(crate) fn is_dir_like_path(raw: &str) -> bool {
+    raw.is_empty()
+        || raw.ends_with('/')
+        || raw.ends_with("/.")
+        || raw.ends_with("/..")
+        || matches!(raw, "." | "..")
+}
+
+/// Canonical APFS-equivalent path comparison key (Unicode NFC + full Unicode case-folding).
+pub(crate) fn apfs_path_key(path: &Path) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    normalize_path_best_effort(path)
+        .to_string_lossy()
+        .nfc()
+        .collect::<String>()
+        .to_lowercase()
+}
+
 /// Normalize a directory target path so `missing/../dir` resolves cleanly before
 /// preflight checks or `fs::create_dir`, while keeping a symlinked final directory
 /// component undereferenced for `symlink_metadata` checks.
@@ -379,7 +398,7 @@ where
     }
 
     let norm_root = normalize_path_best_effort(dest_root);
-    let mut seen_dsts: HashSet<PathBuf> = HashSet::new();
+    let mut seen_dsts: HashSet<String> = HashSet::new();
     let mut conflicts: Vec<String> = Vec::new();
 
     for (src, _) in staged_pairs {
@@ -397,8 +416,8 @@ where
     let retire = if overwrite { retire } else { &[] };
     let targets = || retire.iter().chain(staged_pairs.iter().map(|(_, dst)| dst));
     for (idx, dst) in targets().enumerate() {
-        let norm_dst = normalize_path_best_effort(dst);
-        if !seen_dsts.insert(norm_dst) {
+        let norm_key = apfs_path_key(dst);
+        if !seen_dsts.insert(norm_key) {
             return Err(format!(
                 "Duplicate publish target detected: '{}'",
                 dst.display()
@@ -882,19 +901,43 @@ pub fn verify_consistent_file_identity(
     Ok(())
 }
 
-/// Read an entire regular file while capturing pre-read `fstat`, post-read `fstat`, and post-read
-/// path `stat` so concurrent rename-replace or in-place mutation fails immediately.
-pub fn read_file_with_verified_identity(path: &Path) -> Result<VerifiedFileRead, String> {
+/// Open a regular file safely without hanging on FIFOs/pipes or accepting trailing `/`.
+fn open_regular_nonblock(path: &Path) -> Result<(PathBuf, File, fs::Metadata), String> {
+    let raw = path.to_string_lossy();
+    if is_dir_like_path(&raw) {
+        return Err(format!("Path '{}' is not a regular file", path.display()));
+    }
     let canon =
         fs::canonicalize(path).map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
-    let mut file =
-        File::open(&canon).map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
+    let pre_stat =
+        fs::metadata(&canon).map_err(|e| format!("Failed to stat '{}': {e}", path.display()))?;
+    if !pre_stat.is_file() {
+        return Err(format!("Path '{}' is not a regular file", path.display()));
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK on macOS is 0x0004 (prevents open(2) blocking indefinitely on a FIFO).
+        opts.custom_flags(0x0004);
+    }
+    let file = opts
+        .open(&canon)
+        .map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
     let pre_meta = file
         .metadata()
         .map_err(|e| format!("Failed to fstat '{}': {e}", path.display()))?;
     if !pre_meta.is_file() {
         return Err(format!("Path '{}' is not a regular file", path.display()));
     }
+    Ok((canon, file, pre_meta))
+}
+
+/// Read an entire regular file while capturing pre-read `fstat`, post-read `fstat`, and post-read
+/// path `stat` so concurrent rename-replace or in-place mutation fails immediately.
+pub fn read_file_with_verified_identity(path: &Path) -> Result<VerifiedFileRead, String> {
+    let (canon, mut file, pre_meta) = open_regular_nonblock(path)?;
     let pre_id = FileIdentity::from_metadata(canon.clone(), &pre_meta);
 
     let mut bytes = Vec::with_capacity(usize::try_from(pre_id.size).unwrap_or(0));
@@ -1365,7 +1408,7 @@ pub fn headless_extract_thumbnail(
             ));
         }
     }
-    let raw = fs::read(path).map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
+    let raw = read_file_with_verified_identity(path)?.bytes;
     let search_len = raw.len().min(4096);
     let pk_offset = raw[..search_len]
         .windows(4)

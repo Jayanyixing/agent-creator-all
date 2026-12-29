@@ -136,10 +136,14 @@ def _atomic_save_dxf(doc, save_as: str, source: str = "") -> str:
     dst = requested.parent.resolve() / requested.name
     if dst.suffix.lower() != ".dxf" or dst.is_dir():
         raise DrawingError("Expected a .dxf destination, not a directory")
-    # Explicit in-place saves remain supported. Never follow an alias onto the source.
+    # Explicit in-place saves remain supported. Never follow an alias onto the source
+    # (including leaf symlinks, hardlinks, APFS case, parent dir symlinks, or missing/..).
     if source and dst.exists():
         src = Path(source).expanduser().resolve()
-        if dst != src and dst.samefile(src):
+        raw_dst_abs = os.path.abspath(os.path.expanduser(save_as))
+        raw_src_abs = os.path.abspath(os.path.expanduser(source))
+        has_dotdot = ".." in requested.parts
+        if dst.samefile(src) and (dst != src or has_dotdot or raw_dst_abs != raw_src_abs):
             raise DrawingError("Destination aliases the input file")
     dst.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dst.parent, prefix=".cadmcp-") as staging:

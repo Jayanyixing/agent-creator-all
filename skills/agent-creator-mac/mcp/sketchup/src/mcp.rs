@@ -1916,8 +1916,58 @@ impl McpServer {
 
     fn handle_request(&mut self, msg: Value) -> Option<Value> {
         let id = msg.get("id")?.clone();
-        let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        if !(id.is_string() || id.is_number()) {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": {
+                    "code": -32600,
+                    "message": "Invalid Request: request id must be a string or number"
+                }
+            }));
+        }
+        let Some(method) = msg
+            .get("method")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32600,
+                    "message": "Invalid Request: missing or non-string method"
+                }
+            }));
+        };
         let params = msg.get("params").cloned();
+
+        if method == "tools/call" {
+            let Some(params_obj) = params.as_ref().and_then(Value::as_object) else {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32602,
+                        "message": "Invalid params: tools/call requires an object params"
+                    }
+                }));
+            };
+            if params_obj
+                .get("name")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+            {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32602,
+                        "message": "Invalid params: tools/call requires a non-empty string 'name'"
+                    }
+                }));
+            }
+        }
 
         if !self.cfg.enhanced {
             let timeout = if method == "initialize" || method == "tools/list" {

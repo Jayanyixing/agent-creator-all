@@ -77,11 +77,19 @@ MIN_LAYERS = 8
 MIN_GROUPS = 3
 
 
+def is_layer_clipped(layer) -> bool:
+    """Read raw PSD clipping byte so psd-tools Group.clipping compatibility override never hides clipped groups."""
+    record = getattr(layer, "_record", None)
+    if record is not None and hasattr(record, "clipping"):
+        return bool(record.clipping)
+    return bool(getattr(layer, "clipping", False))
+
+
 def walk(container, depth=0, path="", parent_zero_fill_hidden=False, parent_zero_fill_styled=False, parent_clipped_hidden=False):
     active_base = None
     for layer in container:
         p = f"{path}/{layer.name}" if path else layer.name
-        is_clipped = bool(getattr(layer, "clipping", False))
+        is_clipped = is_layer_clipped(layer)
         if not is_clipped:
             active_base = layer
         zero_fill = getattr(layer, "fill_opacity", 255) == 0
@@ -112,7 +120,7 @@ def has_zero_opacity(layer):
 def group_has_visible_content(group):
     active_base = None
     for child in group:
-        is_clipped = bool(getattr(child, "clipping", False))
+        is_clipped = is_layer_clipped(child)
         if not is_clipped:
             active_base = child
         if not getattr(child, "visible", True) or getattr(child, "opacity", 255) == 0:
@@ -146,7 +154,14 @@ def clipping_base_unusable(base):
     return False
 
 
+def _is_dir_like_path(raw: str) -> bool:
+    return not raw or raw.endswith(("/", os.sep, "/.", "/..")) or raw in (".", "..")
+
+
 def open_regular(path):
+    raw = os.fspath(path)
+    if isinstance(path, str) and _is_dir_like_path(raw):
+        raise OSError(f"Not a regular file: {raw}")
     if not Path(path).is_file():
         raise OSError(f"Not a regular file: {path}")
     # Recheck the descriptor in case the path changed after stat.
@@ -404,7 +419,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("psd")
     ap.add_argument("--json", action="store_true", help="print machine-readable JSON")
-    ap.add_argument("--expected-text", type=Path, metavar="FILE", help="UTF-8 checklist with one entry per line, including repeats")
+    ap.add_argument("--expected-text", metavar="FILE", help="UTF-8 checklist with one entry per line, including repeats")
     ap.add_argument("--strict-structure", action="store_true", help="require at least 3 groups and 8 non-group layers")
     args = ap.parse_args()
     expected_text = None

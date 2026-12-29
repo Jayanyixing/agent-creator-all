@@ -208,9 +208,18 @@ fn worker_slot() -> &'static Mutex<Option<WorkerProcess>> {
 pub fn resolve_python() -> Result<PathBuf, String> {
     if let Ok(explicit) = env::var("CAD_DRAWING_PYTHON") {
         let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
+        if !trimmed.is_empty() && !crate::accore::is_dir_like_path(trimmed) {
             let p = PathBuf::from(trimmed);
-            if p.is_file() {
+            #[cfg(unix)]
+            let is_exec = std::fs::metadata(&p)
+                .map(|m| {
+                    m.is_file()
+                        && (std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0)
+                })
+                .unwrap_or(false);
+            #[cfg(not(unix))]
+            let is_exec = p.is_file();
+            if is_exec {
                 return Ok(p);
             }
             eprintln!("CAD_DRAWING_PYTHON unavailable, checking the installed skill environment");

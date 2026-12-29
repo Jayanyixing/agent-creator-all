@@ -61,10 +61,11 @@ DWG_VERSIONS = set(DWG_HEADERS)
 def find_accoreconsole() -> str:
     """Return ACCORECONSOLE_BIN, or the newest AutoCAD for Mac AcCoreConsole binary."""
     env_bin = os.environ.get("ACCORECONSOLE_BIN")
-    if env_bin:
-        if not os.access(env_bin, os.X_OK) or not Path(env_bin).is_file():
+    if env_bin is not None:
+        raw = env_bin.strip()
+        if _is_dir_like(raw) or not os.access(raw, os.X_OK) or not Path(raw).is_file():
             raise FileNotFoundError(f"ACCORECONSOLE_BIN is not an executable file: {env_bin}")
-        return env_bin
+        return raw
     pattern = "/Applications/Autodesk/AutoCAD */AutoCAD *.app/Contents/Helpers/AcCoreConsole.app/Contents/MacOS/AcCoreConsole"
     matches = sorted(glob.glob(pattern), reverse=True)
     if not matches:
@@ -170,7 +171,10 @@ def dxf_to_dwg(src_dxf: Path | str, dst_dwg: Path | str, version: str = "2018", 
     dst_dwg = Path(dst_dwg)
     if dst_dwg.suffix.lower() != ".dwg":
         raise ValueError(f"Expected a .dwg output path: {dst_dwg}")
-    src_dxf = src_dxf.expanduser().resolve()
+    try:
+        src_dxf = src_dxf.expanduser().resolve(strict=True)
+    except OSError as exc:
+        raise FileNotFoundError(f"Input DXF not found: {src_dxf}") from exc
     dst_dwg = dst_dwg.expanduser()
     dst_dwg = dst_dwg.parent.resolve() / dst_dwg.name
     if not 1 <= timeout <= 3600:
@@ -245,10 +249,12 @@ def main() -> int:
     ap.add_argument("--timeout", type=int, default=120)
     args = ap.parse_args()
 
-    out = args.output_dwg if args.output_dwg is not None else Path(args.input_dxf).with_suffix(".dwg")
     # Exit codes match dxf_qa.py and delivery_version.py: 0 done, 1 conversion or readback failed,
     # 2 input or environment problem. A failure never replaces an existing DWG.
     try:
+        if _is_dir_like(args.input_dxf):
+            raise IsADirectoryError(args.input_dxf)
+        out = args.output_dwg if args.output_dwg is not None else Path(args.input_dxf).with_suffix(".dwg")
         info = dxf_to_dwg(args.input_dxf, out, version=args.version, verify=not args.no_verify, timeout=args.timeout)
         result, code = dict(info, status="ok", verified=not args.no_verify), 0
     except (ValueError, FileNotFoundError, IsADirectoryError) as exc:

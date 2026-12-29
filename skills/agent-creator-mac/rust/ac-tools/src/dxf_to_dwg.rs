@@ -70,16 +70,20 @@ fn is_executable_file(path: &Path) -> bool {
 
 fn find_accoreconsole() -> Result<String, ConvertError> {
     if let Ok(env_bin) = std::env::var("ACCORECONSOLE_BIN") {
-        if !env_bin.is_empty() {
-            let p = Path::new(&env_bin);
-            if !is_executable_file(p) {
-                return Err(ConvertError::InputOrEnv(
-                    "FileNotFoundError",
-                    format!("ACCORECONSOLE_BIN is not an executable file: {env_bin}"),
-                ));
-            }
-            return Ok(env_bin);
+        let trimmed = env_bin.trim();
+        let dir_like = trimmed.is_empty()
+            || trimmed.ends_with('/')
+            || trimmed.ends_with("/.")
+            || trimmed.ends_with("/..")
+            || matches!(trimmed, "." | "..");
+        let p = Path::new(trimmed);
+        if dir_like || !is_executable_file(p) {
+            return Err(ConvertError::InputOrEnv(
+                "FileNotFoundError",
+                format!("ACCORECONSOLE_BIN is not an executable file: {env_bin}"),
+            ));
         }
+        return Ok(trimmed.to_string());
     }
 
     let mut matches: Vec<String> = Vec::new();

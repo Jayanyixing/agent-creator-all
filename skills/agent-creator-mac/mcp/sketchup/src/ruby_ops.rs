@@ -1403,6 +1403,12 @@ if fp.empty?
      rescue StandardError
        false
      end) ||
+    (begin
+       File.realpath(File.dirname(cur_path)) == File.realpath(File.dirname(expected)) &&
+         File.basename(cur_path).unicode_normalize(:nfc) == File.basename(expected).unicode_normalize(:nfc)
+     rescue StandardError
+       false
+     end) ||
     File.expand_path(cur_path).unicode_normalize(:nfc) == File.expand_path(expected).unicode_normalize(:nfc)
   )
   raise 'Active model changed before save' unless same_active

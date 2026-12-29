@@ -548,18 +548,41 @@ class NativeDxfQaTest(unittest.TestCase):
             with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
                 self.cli("passed", "check", dxf2, "--rules", rules2)
 
-        # Stray ENDBLK/ENDTAB/outside-section records must be rejected in both Rust and Python,
-        # directory-like input paths must fail with pending (exit 2), and invalid AC_TOOLS_BIN fails closed.
+        # Stray ENDBLK/ENDTAB/outside-section/tables/blocks/entities records rejected in Rust & Python.
         for label, bad_text in (
             ("stray_endblk.dxf", "  0\nSECTION\n  2\nBLOCKS\n  0\nENDBLK\n  0\nENDSEC\n  0\nEOF\n"),
             ("stray_endtab.dxf", "  0\nSECTION\n  2\nTABLES\n  0\nENDTAB\n  0\nENDSEC\n  0\nEOF\n"),
             ("outside_section.dxf", "  0\nLINE\n  5\n10\n  0\nEOF\n"),
+            ("stray_tag_outside.dxf", "  0\nSECTION\n  2\nHEADER\n  0\nENDSEC\n  8\nJUNK\n  0\nEOF\n"),
+            ("stray_in_blocks.dxf", "  0\nSECTION\n  2\nBLOCKS\n  0\nLINE\n  5\n22\n  0\nENDSEC\n  0\nEOF\n"),
+            ("stray_in_tables.dxf", "  0\nSECTION\n  2\nTABLES\n  0\nLAYER\n  2\n0\n  0\nENDSEC\n  0\nEOF\n"),
+            ("stray_in_entities.dxf", "  0\nSECTION\n  2\nENTITIES\n  0\nENDBLK\n  0\nENDSEC\n  0\nEOF\n"),
         ):
             bad_p = self.root / label
             bad_p.write_text(bad_text, encoding="utf-8")
             for disable in ("0", "1"):
                 with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
                     self.cli("pending", "check", bad_p, "--rules", gb_rules)
+
+        # Duplicate JSON keys in --rules and --policy must be rejected (pending, exit 2).
+        dup_rules = self.root / "dup_rules.json"
+        dup_rules.write_text('{"units": 4, "units": 6, "checks": [{"kind": "text", "handle": "AA", "expected": "一层平面"}]}', encoding="utf-8")
+        dup_policy = self.root / "dup_policy.json"
+        dup_policy.write_text('{"allow": [], "allow": [{"handle": "AA", "operation": "modified"}]}', encoding="utf-8")
+        huge_rules = self.root / "huge_units.json"
+        huge_rules.write_text('{"units": 999999999999999999999999, "checks": [{"kind": "text", "handle": "AA", "expected": "一层平面"}]}', encoding="utf-8")
+        for disable in ("0", "1"):
+            with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                self.cli("pending", "check", gb_dxf, "--rules", dup_rules)
+                self.cli("pending", "diff", gb_dxf, gb_dxf, "--policy", dup_policy)
+                self.cli("pending", "check", gb_dxf, "--rules", huge_rules)
+
+        # Explicit $DWGCODEPAGE=GB18030 with lowercase ac1015 decodes in both Rust & Python.
+        gb18030_dxf = self.root / "gb18030_cp.dxf"
+        gb18030_dxf.write_bytes(raw.replace(b"ANSI_936", b"GB18030"))
+        for disable in ("0", "1"):
+            with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                self.cli("passed", "check", gb18030_dxf, "--rules", gb_rules)
 
         for disable in ("0", "1"):
             with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):

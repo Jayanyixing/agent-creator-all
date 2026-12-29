@@ -381,6 +381,9 @@ pub fn documents(
             if path.is_empty() {
                 return json!({ "ok": false, "error": "action='open' requires 'path'" });
             }
+            if crate::accore::is_dir_like_path(path) {
+                return json!({ "ok": false, "error": format!("Input path is a directory: {path}") });
+            }
             let exp = expand_path(path);
             let Ok(canon) = fs::canonicalize(&exp) else {
                 return json!({ "ok": false, "error": format!("Drawing file not found: {}", exp.display()) });

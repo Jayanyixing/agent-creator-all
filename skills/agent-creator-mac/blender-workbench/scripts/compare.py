@@ -11,8 +11,10 @@ import sys
 def main(argv=None):
     explicit = os.environ.get("AC_TOOLS_BIN")
     if explicit is not None:
+        raw = explicit.strip()
+        is_dir_like = (not raw or raw.endswith(("/", os.sep, "/.", "/..")) or raw in (".", ".."))
         tool = Path(explicit).expanduser()
-        if not (explicit and tool.is_file() and os.access(tool, os.X_OK)):
+        if is_dir_like or not (tool.is_file() and os.access(tool, os.X_OK)):
             error = f"AC_TOOLS_BIN is not executable: {explicit}"
             print(json.dumps({"status": "error", "error": error}), file=sys.stderr)
             return 2

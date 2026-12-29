@@ -930,6 +930,20 @@ fn parse_tables(
                         block_records.push(br);
                     }
                 }
+            } else {
+                push_error(
+                    errors,
+                    ParseErrorItem {
+                        handle: None,
+                        group_code: Some(0),
+                        line: tag.value_line,
+                        value: rec_type.clone(),
+                        message: format!(
+                            "Unexpected record '{rec_type}' outside TABLE in TABLES section at line {}",
+                            tag.value_line
+                        ),
+                    },
+                );
             }
         }
     }
@@ -1252,6 +1266,23 @@ fn parse_blocks(
             if !block.name.is_empty() {
                 blocks.insert(block.name.clone(), block);
             }
+        } else if tag.code == 0 {
+            let rec_type = vt.to_ascii_uppercase();
+            push_error(
+                errors,
+                ParseErrorItem {
+                    handle: None,
+                    group_code: Some(0),
+                    line: tag.value_line,
+                    value: rec_type.clone(),
+                    message: format!(
+                        "Unexpected record '{rec_type}' outside BLOCK in BLOCKS section at line {}",
+                        tag.value_line
+                    ),
+                },
+            );
+            let rec = stream.collect_record();
+            validate_record_tags(&rec, &rec_type, None, errors);
         }
     }
     push_error(
@@ -1412,6 +1443,23 @@ fn parse_entity_sequence(
         let ent_line = tag.value_line;
         let rec = stream.collect_record();
         let ent_handle = validate_record_tags(&rec, &etype, None, errors);
+        if terminator.eq_ignore_ascii_case("ENDSEC")
+            && matches!(etype.as_str(), "BLOCK" | "ENDBLK" | "TABLE" | "ENDTAB")
+        {
+            push_error(
+                errors,
+                ParseErrorItem {
+                    handle: ent_handle,
+                    group_code: Some(0),
+                    line: ent_line,
+                    value: etype.clone(),
+                    message: format!(
+                        "Unexpected {etype} marker inside ENTITIES section at line {ent_line}"
+                    ),
+                },
+            );
+            continue;
+        }
 
         match etype.as_str() {
             "POLYLINE" => {
@@ -1673,9 +1721,9 @@ fn parse_common(etype: &str, rec: &[Tag<'_>]) -> CommonEntity {
 }
 
 fn build_entity(etype: &str, rec: &[Tag<'_>], is_r12: bool) -> Entity {
-    // R2018 ATTRIB stores a plain first-line fallback and a separate MTEXT
-    // record. Group 1, positioning, colour and alignment codes can repeat.
-    let (rec, embedded) = if etype == "ATTRIB" {
+    // R2018 ATTRIB and ATTDEF store a plain first-line fallback and a separate
+    // embedded MTEXT record. Group 1, positioning, colour and alignment codes can repeat.
+    let (rec, embedded) = if etype == "ATTRIB" || etype == "ATTDEF" {
         match rec.iter().position(|t| {
             t.code == 101 || (t.code == 100 && t.value.trim().eq_ignore_ascii_case("AcDbMText"))
         }) {
@@ -2419,26 +2467,12 @@ fn build_entity(etype: &str, rec: &[Tag<'_>], is_r12: bool) -> Entity {
             }
             if common.invisible && etype == "ATTRIB" {
                 EntityKind::Other
-            } else if etype == "ATTDEF" {
-                let inner = EntityKind::Text(TextData {
-                    text,
-                    insert,
-                    align,
-                    height,
-                    rotation_deg,
-                    width_factor,
-                    generation_flags,
-                    halign,
-                    valign,
-                });
-                EntityKind::AttDef {
-                    constant: attdef_constant,
-                    content: Box::new(inner),
-                }
-            } else if etype == "ATTRIB"
+            } else if is_attr
                 && (embedded.is_some() || multiline || !chunks.is_empty() || text.contains(r"\P"))
             {
-                if let Some((marker, body)) = embedded.and_then(|tags| tags.split_first()) {
+                let inner = if let Some((marker, body)) =
+                    embedded.and_then(|tags| tags.split_first())
+                {
                     // Only the first embedded object belongs to this text.
                     let end = body
                         .iter()
@@ -2490,45 +2524,51 @@ fn build_entity(etype: &str, rec: &[Tag<'_>], is_r12: bool) -> Entity {
                             *content = text;
                         }
                     }
-                    return Entity {
-                        common,
-                        kind: mtext.kind,
-                    };
-                }
-                let warning = if (multiline && chunks.is_empty() && !text.contains(r"\P"))
-                    || !rec.iter().any(|t| t.code == 1)
-                {
-                    Some("multiline attribute missing embedded MTEXT or final text segment")
+                    mtext.kind
                 } else {
-                    None
+                    let warning = if (multiline && chunks.is_empty() && !text.contains(r"\P"))
+                        || !rec.iter().any(|t| t.code == 1)
+                    {
+                        Some("multiline attribute missing embedded MTEXT or final text segment")
+                    } else {
+                        None
+                    };
+                    chunks.push_str(&text);
+                    let anchor = align
+                        .filter(|_| halign != 0 || valign != 0)
+                        .unwrap_or(insert);
+                    let row = match valign {
+                        3 => 0,
+                        2 => 1,
+                        _ => 2,
+                    };
+                    let col = match halign {
+                        1 | 4 => 1,
+                        2 => 2,
+                        _ => 0,
+                    };
+                    EntityKind::MText {
+                        text: chunks,
+                        insert: anchor,
+                        x_dir: None,
+                        height,
+                        ref_width: 0.0,
+                        rotation_deg,
+                        attachment: 1 + row * 3 + col,
+                        width_factor,
+                        warning,
+                    }
                 };
-                chunks.push_str(&text);
-                let anchor = align
-                    .filter(|_| halign != 0 || valign != 0)
-                    .unwrap_or(insert);
-                let row = match valign {
-                    3 => 0,
-                    2 => 1,
-                    _ => 2,
-                };
-                let col = match halign {
-                    1 | 4 => 1,
-                    2 => 2,
-                    _ => 0,
-                };
-                EntityKind::MText {
-                    text: chunks,
-                    insert: anchor,
-                    x_dir: None,
-                    height,
-                    ref_width: 0.0,
-                    rotation_deg,
-                    attachment: 1 + row * 3 + col,
-                    width_factor,
-                    warning,
+                if etype == "ATTDEF" {
+                    EntityKind::AttDef {
+                        constant: attdef_constant,
+                        content: Box::new(inner),
+                    }
+                } else {
+                    inner
                 }
             } else {
-                EntityKind::Text(TextData {
+                let inner = EntityKind::Text(TextData {
                     text,
                     insert,
                     align,
@@ -2538,7 +2578,15 @@ fn build_entity(etype: &str, rec: &[Tag<'_>], is_r12: bool) -> Entity {
                     generation_flags,
                     halign,
                     valign,
-                })
+                });
+                if etype == "ATTDEF" {
+                    EntityKind::AttDef {
+                        constant: attdef_constant,
+                        content: Box::new(inner),
+                    }
+                } else {
+                    inner
+                }
             }
         }
         "MTEXT" => {

@@ -188,6 +188,20 @@ def audit_object(obj, depsgraph):
             evaluated.to_mesh_clear()
 
 
+def resolve_scene_object(scene, name):
+    """Resolve an object by exact `name_full`, or bare `name` when unambiguous in `scene.objects`."""
+    exact_full = [obj for obj in scene.objects if obj.name_full == name]
+    if len(exact_full) == 1:
+        return exact_full[0]
+    by_name = [obj for obj in scene.objects if obj.name == name]
+    if len(by_name) == 1:
+        return by_name[0]
+    if len(by_name) > 1:
+        choices = ", ".join(sorted(obj.name_full for obj in by_name))
+        raise ValueError(f"Ambiguous object name {name!r}; specify full name ({choices}).")
+    return None
+
+
 def validate_spec(spec, scene):
     if not isinstance(spec, dict):
         raise ValueError("PROBE must be a dictionary.")
@@ -205,16 +219,30 @@ def validate_spec(spec, scene):
         if key in spec and (not isinstance(spec[key], list) or not spec[key] or
                             any(not isinstance(name, str) for name in spec[key])):
             raise ValueError(f"{key} must be a nonempty list of names when provided.")
+    active_objects = set(bpy.context.view_layer.objects)
     names = spec.get("objects")
-    objects = [scene.objects.get(name) for name in names] if names else list(bpy.context.view_layer.objects)
-    if any(obj is None for obj in objects):
-        raise ValueError("Unknown object names: " + ", ".join(name for name in names if scene.objects.get(name) is None))
-    unavailable = [obj.name for obj in objects if obj.name not in bpy.context.view_layer.objects]
+    if names:
+        objects = []
+        unknown = []
+        for name in names:
+            resolved = resolve_scene_object(scene, name)
+            if resolved is None:
+                unknown.append(name)
+            else:
+                objects.append(resolved)
+        if unknown:
+            raise ValueError("Unknown object names: " + ", ".join(unknown))
+    else:
+        objects = list(bpy.context.view_layer.objects)
+    unavailable = [obj.name_full for obj in objects if obj not in active_objects]
     if unavailable:
         raise ValueError("Objects excluded from active view layer: " + ", ".join(unavailable))
     cameras = []
     if spec.get("render", True):
-        cameras = [scene.objects.get(name) for name in spec["cameras"]] if "cameras" in spec else [scene.camera]
+        if "cameras" in spec:
+            cameras = [resolve_scene_object(scene, name) for name in spec["cameras"]]
+        else:
+            cameras = [scene.camera]
         if any(camera is None or camera.type != "CAMERA" for camera in cameras):
             raise ValueError("Every capture needs a valid scene camera; provide cameras or set the active camera.")
         if any(camera.data.type not in {"PERSP", "ORTHO"} for camera in cameras):
@@ -225,16 +253,23 @@ def validate_spec(spec, scene):
     if not isinstance(landmarks, list):
         raise ValueError("landmarks must be a list.")
     seen = set()
+    resolved_landmarks = []
     for landmark in landmarks:
         if not isinstance(landmark, dict) or set(landmark) != {"name", "object", "point"}:
             raise ValueError("Each landmark requires exactly name, object, point.")
         point = landmark["point"]
         if (not isinstance(landmark["name"], str) or not landmark["name"] or landmark["name"] in seen or
-                landmark["object"] not in scene.objects or not isinstance(point, (list, tuple)) or len(point) != 3 or
+                not isinstance(landmark["object"], str) or not isinstance(point, (list, tuple)) or len(point) != 3 or
                 any(type(v) not in (int, float) or not math.isfinite(v) for v in point)):
             raise ValueError("Landmarks need unique names, existing objects, and three finite local coordinates.")
+        target_obj = resolve_scene_object(scene, landmark["object"])
+        if target_obj is None:
+            raise ValueError("Landmarks need unique names, existing objects, and three finite local coordinates.")
+        if target_obj not in active_objects:
+            raise ValueError(f"Landmark object excluded from active view layer: {target_obj.name_full}")
         seen.add(landmark["name"])
-    return objects, cameras
+        resolved_landmarks.append((landmark, target_obj))
+    return objects, cameras, resolved_landmarks
 
 
 def render_settings(scene):
@@ -263,15 +298,15 @@ def render_settings(scene):
     return settings
 
 
-def capture(scene, camera, depsgraph, out, index, landmarks):
+def capture(scene, camera, depsgraph, out, index, resolved_landmarks):
     scene.camera = camera
     bpy.context.view_layer.update()
     evaluated_camera = camera.evaluated_get(depsgraph)
     width, height = scene.render.resolution_x, scene.render.resolution_y
     path = capture_path(out, camera, index)
     projections = []
-    for landmark in landmarks:
-        world = object_world_matrix(scene.objects[landmark["object"]], depsgraph) @ Vector(landmark["point"])
+    for landmark, target_obj in resolved_landmarks:
+        world = object_world_matrix(target_obj, depsgraph) @ Vector(landmark["point"])
         ndc = world_to_camera_view(scene, evaluated_camera, world)
         projections.append({
             **landmark, "world": list(world), "ndc": list(ndc),
@@ -317,7 +352,7 @@ def capture(scene, camera, depsgraph, out, index, landmarks):
 
 def run(spec):
     scene = bpy.context.scene
-    objects, cameras = validate_spec(spec, scene)
+    objects, cameras, resolved_landmarks = validate_spec(spec, scene)
     out = Path(spec["out"]).expanduser().resolve()
     report_path = out / "scene-probe.json"
     protect_source(report_path, *(capture_path(out, camera, index) for index, camera in enumerate(cameras)))
@@ -401,9 +436,9 @@ def run(spec):
                     else:
                         report["limitations"].append("Requested sample override is unsupported by this render engine/version and was not applied.")
                 if "objects" in spec:
-                    selected = {obj.name for obj in objects}
+                    selected = set(objects)
                     for obj in scene.objects:
-                        if obj.type in RENDER_TYPES and obj.name not in selected:
+                        if obj.type in RENDER_TYPES and obj not in selected:
                             change(obj, "hide_render", True)
                 report["capture_semantics"] = {
                     "pass": "beauty", "compositor_and_sequencer": "temporarily disabled",
@@ -414,7 +449,7 @@ def run(spec):
                 report["capture_settings"] = render_settings(scene)
                 for index, camera in enumerate(cameras):
                     depsgraph = bpy.context.evaluated_depsgraph_get()
-                    report["captures"].append(capture(scene, camera, depsgraph, out, index, spec.get("landmarks", [])))
+                    report["captures"].append(capture(scene, camera, depsgraph, out, index, resolved_landmarks))
         finally:
             if image_settings_before is not None:
                 for key, value in image_settings_before.items():

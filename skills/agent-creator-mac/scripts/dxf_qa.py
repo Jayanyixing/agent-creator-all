@@ -146,6 +146,8 @@ def validate_pairs(stream):
                 if in_table_line is None:
                     raise ValueError(f"Unexpected ENDTAB outside TABLE at line {line}")
                 in_table_line = None
+            elif section == "TABLES" and in_table_line is None:
+                raise ValueError(f"Unexpected record {value!r} outside TABLE in TABLES section at line {line}")
             elif section == "BLOCKS" and value == "BLOCK":
                 if in_block_line is not None:
                     raise ValueError(f"Unclosed BLOCK (started at line {in_block_line}): missing ENDBLK before nested BLOCK at line {line}")
@@ -154,8 +156,15 @@ def validate_pairs(stream):
                 if in_block_line is None:
                     raise ValueError(f"Unexpected ENDBLK outside BLOCK at line {line}")
                 in_block_line = None
+            elif section == "BLOCKS" and in_block_line is None:
+                raise ValueError(f"Unexpected record {value!r} outside BLOCK in BLOCKS section at line {line}")
+            elif section == "ENTITIES" and value in ("BLOCK", "ENDBLK", "TABLE", "ENDTAB"):
+                raise ValueError(f"Unexpected {value} marker inside ENTITIES section at line {line}")
             elif section in ("ENTITIES", "BLOCKS") and value == "POLYLINE":
                 expect_seqend = ("POLYLINE", "VERTEX", record_start_line)
+        elif not in_section:
+            if code != 999:
+                raise ValueError(f"Unexpected tag (group {code}) outside SECTION at line {line}")
         elif expect_section_name and code == 2:
             section = value.upper()
             expect_section_name = False
@@ -176,6 +185,34 @@ def validate_pairs(stream):
     raise ValueError("Missing ENDSEC and EOF" if in_section else "Missing EOF")
 
 
+def _sniff_dxf_codepage(payload: bytes) -> str:
+    lines = payload.splitlines()
+    in_header = False
+    cur_var = ""
+    i = 0
+    limit = min(len(lines) - 1, 100_000)
+    while i < limit:
+        code = lines[i].strip().decode("ascii", errors="ignore")
+        val = lines[i + 1].strip().decode("ascii", errors="ignore")
+        i += 2
+        if code == "0" and val == "SECTION" and i < limit:
+            c2 = lines[i].strip().decode("ascii", errors="ignore")
+            v2 = lines[i + 1].strip().decode("ascii", errors="ignore")
+            i += 2
+            if c2 == "2" and v2.upper() == "HEADER":
+                in_header = True
+            continue
+        if not in_header:
+            continue
+        if code == "0" and val == "ENDSEC":
+            break
+        if code == "9":
+            cur_var = val.upper()
+        elif cur_var == "$DWGCODEPAGE" and code == "3":
+            return val.upper()
+    return ""
+
+
 def read_dxf(path):
     # Hash the same bytes the parser receives. Never save a drawing.
     data = regular_bytes(path)
@@ -186,7 +223,15 @@ def read_dxf(path):
     if info.version.upper() >= "AC1021" or len(payload) != len(data):
         encoding = "utf-8"
     else:
-        encoding = info.encoding
+        cp = _sniff_dxf_codepage(payload)
+        cp_map = {
+            "UTF-8": "utf-8", "UTF8": "utf-8",
+            "ANSI_936": "gb18030", "GBK": "gb18030", "GB2312": "gb18030", "GB18030": "gb18030", "CP936": "gb18030",
+            "ANSI_950": "big5", "BIG5": "big5", "CP950": "big5",
+            "ANSI_932": "cp932", "SHIFT_JIS": "cp932", "SJIS": "cp932", "CP932": "cp932",
+            "ANSI_949": "cp949", "CP949": "cp949", "KS_C_5601": "cp949",
+        }
+        encoding = cp_map.get(cp, info.encoding)
         if encoding.lower().replace("-", "_") in ("cp936", "gbk", "gb2312", "gb_2312"):
             encoding = "gb18030"
     stream = io.StringIO(payload.decode(encoding), newline=None)
@@ -250,9 +295,23 @@ def endpoint_xyz(point):
     return coords if len(coords) == 3 else coords + [0]
 
 
+I64_MAX = (1 << 63) - 1
+
+
+def unique_json_loads(raw_bytes):
+    def _hook(pairs):
+        obj = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"Duplicate JSON key: {k!r}")
+            obj[k] = v
+        return obj
+    return json.loads(raw_bytes, object_pairs_hook=_hook)
+
+
 def run_rules(doc, contract, findings):
     checked_fields(contract, ("units", "checks"))
-    if type(contract["units"]) is not int or contract["units"] <= 0:
+    if type(contract["units"]) is not int or not (0 < contract["units"] <= I64_MAX):
         raise ValueError("Specify explicit positive INSUNITS")
     if doc.units != contract["units"]:
         findings.append({"check": "INSUNITS", "status": "failed", "expected": contract["units"], "actual": doc.units})
@@ -267,7 +326,7 @@ def run_rules(doc, contract, findings):
         item = {"check": kind, "rule": i, "expected": expected}
         if kind == "count":
             checked_fields(rule, ("kind", "expected", "type", "layer"))
-            if not all(isinstance(rule[k], str) and rule[k] for k in ("type", "layer")) or type(expected) is not int or expected < 0:
+            if not all(isinstance(rule[k], str) and rule[k] for k in ("type", "layer")) or type(expected) is not int or not (0 <= expected <= I64_MAX):
                 raise ValueError("count requires a type, layer and nonnegative integer")
             actual = sum(e.dxftype() == rule["type"].upper() and decode_dxf_unicode(e.dxf.layer).casefold() == rule["layer"].casefold() for e in model)
             ok = actual == expected
@@ -403,13 +462,13 @@ def main(argv=None):
             doc, inputs["drawing_sha256"] = read_dxf(args.drawing)
             rule_bytes = regular_bytes(args.rules)
             inputs["rules_sha256"] = hashlib.sha256(rule_bytes).hexdigest()
-            run_rules(doc, json.loads(rule_bytes), findings)
+            run_rules(doc, unique_json_loads(rule_bytes), findings)
         else:
             before, inputs["before_sha256"] = read_dxf(args.before)
             after, inputs["after_sha256"] = read_dxf(args.after)
             policy_bytes = regular_bytes(args.policy)
             inputs["policy_sha256"] = hashlib.sha256(policy_bytes).hexdigest()
-            run_diff(before, after, json.loads(policy_bytes), findings)
+            run_diff(before, after, unique_json_loads(policy_bytes), findings)
     except (OSError, ValueError, TypeError, AttributeError, KeyError, NotImplementedError, *((ezdxf.DXFError,) if ezdxf is not None else ())) as exc:
         findings.append({"check": "input_or_coverage", "status": "pending", "reason": str(exc)})
     statuses = {item["status"] for item in findings}

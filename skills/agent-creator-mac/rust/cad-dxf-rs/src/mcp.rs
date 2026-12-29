@@ -477,13 +477,13 @@ pub fn dispatch_tool(name: &str, raw_args: Option<&Value>) -> Value {
 /// Handle a single JSON-RPC 2.0 request object and return an optional JSON-RPC response.
 pub fn handle_jsonrpc_message(msg: &Value) -> Option<Value> {
     let id = msg.get("id")?.clone();
-    if id.is_null() {
+    if !(id.is_string() || id.is_number()) {
         return Some(json!({
             "jsonrpc": "2.0",
             "id": Value::Null,
             "error": {
                 "code": -32600,
-                "message": "Invalid Request: request id must not be null"
+                "message": "Invalid Request: request id must be a string or number"
             }
         }));
     }

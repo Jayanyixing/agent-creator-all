@@ -25,7 +25,7 @@ struct ReceiptDocument {
 
 // serde_json::Value normally keeps only the last occurrence of an object key.
 // Check decoded keys (including Unicode escapes) before any insertion.
-struct UniqueJson(Value);
+pub(crate) struct UniqueJson(pub(crate) Value);
 
 impl<'de> Deserialize<'de> for UniqueJson {
     fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -339,7 +339,18 @@ fn record_cmd(receipt_str: &str, reviews: &[(String, String)]) -> (Value, u8) {
     }
 }
 
+fn is_dir_like_path(raw: &str) -> bool {
+    raw.is_empty()
+        || raw.ends_with('/')
+        || raw.ends_with("/.")
+        || raw.ends_with("/..")
+        || matches!(raw, "." | "..")
+}
+
 fn record_impl(receipt_str: &str, reviews: &[(String, String)]) -> Result<Value, String> {
+    if is_dir_like_path(receipt_str) {
+        return Err(format!("Invalid receipt path: {receipt_str}"));
+    }
     let receipt_path = Path::new(receipt_str);
     let receipt_abs = physical_parent_path(receipt_path)?;
     let receipt_parent = receipt_abs
@@ -353,6 +364,9 @@ fn record_impl(receipt_str: &str, reviews: &[(String, String)]) -> Result<Value,
     let mut identities = HashSet::new();
 
     for (filename, scope) in reviews {
+        if is_dir_like_path(filename) {
+            return Err(format!("Invalid artifact path: {filename}"));
+        }
         let path_abs = review_path(Path::new(filename), receipt_path, receipt_parent)?;
         let name = relpath(&path_abs, receipt_parent);
         let path_resolved = resolve_best_effort(&path_abs);
@@ -450,6 +464,9 @@ fn verify_cmd(receipt_str: &str, root: Option<&Path>) -> (Value, u8) {
 }
 
 fn verify_impl(receipt_str: &str, root: Option<&Path>) -> Result<(Value, u8), String> {
+    if is_dir_like_path(receipt_str) {
+        return Err(format!("Invalid receipt path: {receipt_str}"));
+    }
     let receipt_path = Path::new(receipt_str);
     let receipt_abs = physical_parent_path(receipt_path)?;
     let receipt_parent = receipt_abs
@@ -495,6 +512,7 @@ fn verify_impl(receipt_str: &str, root: Option<&Path>) -> Result<(Value, u8), St
             .and_then(|o| o.get("sha256"))
             .and_then(|v| v.as_str());
         if name.is_empty()
+            || is_dir_like_path(name)
             || Path::new(name).is_absolute()
             || scope.is_none_or(|s| s.trim().is_empty())
             || sha256.is_none_or(|h| !is_lower_hex_64(h))

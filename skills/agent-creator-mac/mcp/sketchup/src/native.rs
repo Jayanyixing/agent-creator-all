@@ -74,8 +74,23 @@ impl Desktop {
                 json!({"tools":stock().iter().filter(|t|self.bridge.run_ruby || t["name"]!="run_ruby").collect::<Vec<_>>()}),
             ),
             "tools/call" => {
-                let name = params["name"].as_str().unwrap_or("");
-                let args = params
+                let Some(params_obj) = params.as_object() else {
+                    return Err((
+                        -32602,
+                        "Invalid params: tools/call requires an object params".into(),
+                    ));
+                };
+                let Some(name) = params_obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Err((
+                        -32602,
+                        "Invalid params: tools/call requires a non-empty string 'name'".into(),
+                    ));
+                };
+                let args = params_obj
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));

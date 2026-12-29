@@ -1013,6 +1013,9 @@ rl.on('line', (line) => {
 
                 for raw_req, expected_code in (
                     ({"jsonrpc": "2.0", "id": None, "method": "ping"}, -32600),
+                    ({"jsonrpc": "2.0", "id": True, "method": "ping"}, -32600),
+                    ({"jsonrpc": "2.0", "id": [1], "method": "ping"}, -32600),
+                    ({"jsonrpc": "2.0", "id": {"a": 1}, "method": "ping"}, -32600),
                     ({"jsonrpc": "2.0", "id": 201, "method": "tools/call", "params": {}}, -32602),
                     ({"jsonrpc": "2.0", "id": 202, "method": "tools/call", "params": {"name": 123, "arguments": {}}}, -32602),
                     ({"jsonrpc": "2.0", "id": 203, "method": "tools/call", "params": "not-obj"}, -32602),
@@ -1021,4 +1024,27 @@ rl.on('line', (line) => {
                     mcp.proc.stdin.flush()
                     reply = json.loads(mcp.proc.stdout.readline())
                     self.assertEqual(reply["error"]["code"], expected_code, reply)
+            # PSMCP_VISUAL=0 must also validate tools/call params and reject non-string/number id without spawning upstream,
+            # and empty AC_TOOLS_BIN="" must fail closed.
+            with _McpSession(
+                self.bin,
+                {"PHOTOSHOP_MCP_UPSTREAM": str(mock_marker2), "PSMCP_VISUAL": "0", "AC_TOOLS_BIN": ""},
+            ) as mcp0:
+                for raw_req, expected_code in (
+                    ({"jsonrpc": "2.0", "id": True, "method": "tools/list"}, -32600),
+                    ({"jsonrpc": "2.0", "id": 301, "method": "tools/call"}, -32602),
+                    ({"jsonrpc": "2.0", "id": 302, "method": "tools/call", "params": {"name": ""}}, -32602),
+                ):
+                    mcp0.proc.stdin.write(json.dumps(raw_req) + "\n")
+                    mcp0.proc.stdin.flush()
+                    reply = json.loads(mcp0.proc.stdout.readline())
+                    self.assertEqual(reply["error"]["code"], expected_code, reply)
+            with _McpSession(
+                self.bin,
+                {"PHOTOSHOP_MCP_UPSTREAM": str(mock_marker2), "PSMCP_VISUAL": "1", "AC_TOOLS_BIN": "   "},
+            ) as mcp_empty_bin:
+                mcp_empty_bin.initialize()
+                bad_env_audit = mcp_empty_bin.call_tool("photoshop_audit_psd", {"path": str(fake_psd)})
+                self.assertTrue(bad_env_audit.get("isError"), bad_env_audit)
+                self.assertIn("AC_TOOLS_BIN", bad_env_audit["structuredContent"]["error"])
             self.assertFalse(spawn_marker2.exists(), "malformed tools/call must not spawn upstream")

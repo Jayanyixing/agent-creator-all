@@ -272,6 +272,11 @@ mod javascript {
 pub(crate) struct Calculator(javascript::Context);
 
 fn path(name: &str, value: &str) -> Result<PathBuf, String> {
+    if value.trim() != value {
+        return Err(format!(
+            "{name} must not have leading or trailing whitespace"
+        ));
+    }
     if value.is_empty()
         || value.ends_with('/')
         || value.ends_with("/.")
@@ -300,9 +305,13 @@ fn earlier_csv(file: &Path) -> Result<String, String> {
     }
     let bytes = fs::read(file).map_err(|e| e.to_string())?;
     if bytes.starts_with(&[255, 254]) {
-        let units = bytes
-            .as_chunks::<2>()
-            .0
+        let (chunks, rem) = bytes.as_chunks::<2>();
+        if !rem.is_empty() {
+            return Err(
+                "compare_with: invalid or truncated UTF-16LE CSV (odd byte length)".to_string(),
+            );
+        }
+        let units = chunks
             .iter()
             .map(|v| u16::from_le_bytes([v[0], v[1]]))
             .collect::<Vec<_>>();
@@ -394,15 +403,14 @@ impl Calculator {
             ("dxf_path", "dxf"),
         ] {
             if let Some(raw) = args[key].as_str().filter(|s| !s.is_empty()) {
-                let p = path(key, raw.trim())?;
+                let p = path(key, raw)?;
                 check_target(&p, overwrite)?;
+                let p_key = crate::headless::apfs_path_key(&p);
                 if files.iter().any(|(_, other)| {
                     crate::headless::paths_refer_to_same_file(other, &p)
                         || other.starts_with(&p)
                         || p.starts_with(other)
-                        || other
-                            .to_string_lossy()
-                            .eq_ignore_ascii_case(&p.to_string_lossy())
+                        || crate::headless::apfs_path_key(other) == p_key
                 }) {
                     return Err("dxf_path and json_path are the same file: give two names.".into());
                 }
@@ -411,7 +419,7 @@ impl Calculator {
             }
         }
         let csv = if let Some(raw) = args["compare_with"].as_str().filter(|s| !s.is_empty()) {
-            let p = path("compare_with", raw.trim())?;
+            let p = path("compare_with", raw)?;
             let data = earlier_csv(&p)?;
             args["compare_with"] = json!(p);
             Some(data)

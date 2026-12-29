@@ -289,9 +289,15 @@ fn clip_polygon_to_rect(pts: &[Point2], rect: &ClipRect) -> Vec<Point2> {
 }
 
 impl PrimTarget<'_> {
-    fn push_polyline(&mut self, pl: PolylinePrim) {
+    fn push_polyline(&mut self, mut pl: PolylinePrim) {
         if pl.points.len() < 2 {
             return;
+        }
+        if !pl.points.iter().all(|p| p.is_finite()) {
+            pl.points.retain(|p| p.is_finite());
+            if pl.points.len() < 2 {
+                return;
+            }
         }
         if let Some(clip) = self.clip_cull {
             if !clip.overlaps_points(&pl.points, 0.5) {
@@ -332,6 +338,8 @@ impl PrimTarget<'_> {
     }
 
     fn push_polygon(&mut self, mut poly: PolygonPrim) {
+        poly.loops
+            .retain(|lp| lp.len() >= 3 && lp.iter().all(|p| p.is_finite()));
         if poly.loops.is_empty() {
             return;
         }
@@ -374,6 +382,9 @@ impl PrimTarget<'_> {
     }
 
     fn push_point(&mut self, pt: PointPrim) {
+        if !pt.pos.is_finite() {
+            return;
+        }
         if let Some(clip) = self.clip_cull {
             if !clip.overlaps_bounds(pt.pos.x, pt.pos.y, pt.pos.x, pt.pos.y, 1.0) {
                 return;
@@ -386,7 +397,19 @@ impl PrimTarget<'_> {
     }
 
     fn push_text(&mut self, txt: TextPrim) {
+        if !txt.pos.is_finite()
+            || !txt.height.is_finite()
+            || txt.height <= 0.0
+            || !txt.rotation_rad.is_finite()
+            || !txt.width_factor.is_finite()
+            || txt.fitted_width.is_some_and(|w| !w.is_finite())
+        {
+            return;
+        }
         let corners = text_bbox_corners(&txt);
+        if !corners.iter().all(|c| c.is_finite()) {
+            return;
+        }
         if let Some(clip) = self.clip_cull {
             let margin = txt.height.abs().max(2.0);
             if !clip.overlaps_points(&corners, margin) {
@@ -507,6 +530,17 @@ pub fn compute_viewport_projection(vp: &ViewportData) -> Result<(Transform2D, Po
         ty: vp.center.y - s * (vp.view_center.y + dot_t_up),
     };
     let z_vec = Point2::new(s * right[2], s * up[2]);
+    if !s.is_finite()
+        || !xform.a.is_finite()
+        || !xform.b.is_finite()
+        || !xform.c.is_finite()
+        || !xform.d.is_finite()
+        || !xform.tx.is_finite()
+        || !xform.ty.is_finite()
+        || !z_vec.is_finite()
+    {
+        return Err("Viewport projection scale or transform overflowed".to_string());
+    }
     Ok((xform, z_vec))
 }
 
@@ -616,6 +650,18 @@ pub fn build_scene(doc: &DxfDocument, layout_name: &str, mono: bool) -> Result<S
                     max_x: vp.center.x + hw,
                     max_y: vp.center.y + hh,
                 };
+                if !rect.min_x.is_finite()
+                    || !rect.min_y.is_finite()
+                    || !rect.max_x.is_finite()
+                    || !rect.max_y.is_finite()
+                {
+                    scene.incomplete = true;
+                    scene.warnings.push(format!(
+                        "VIEWPORT (id={}): PaperSpace bounds overflowed f64, skipped.",
+                        vp.id
+                    ));
+                    continue;
+                }
                 let corners = vec![
                     Point2::new(rect.min_x, rect.min_y),
                     Point2::new(rect.max_x, rect.min_y),
@@ -838,6 +884,49 @@ fn emit_entity(
                     color,
                     lineweight_mm: lw_mm,
                 });
+            } else if start.is_finite() && end.is_finite() {
+                // Pre-scale by inverse magnification when viewport scale s > 1 overflows +/-1e308.
+                if let Some(clip) = target.clip_cull {
+                    let mag = xform.scale_approx().max(1.0);
+                    let inv = 1.0 / (mag * 4.0);
+                    if inv.is_finite() && inv > 0.0 {
+                        let sxf = Transform2D {
+                            a: xform.a * inv,
+                            b: xform.b * inv,
+                            c: xform.c * inv,
+                            d: xform.d * inv,
+                            tx: xform.tx * inv,
+                            ty: xform.ty * inv,
+                        };
+                        let sz = Point2::new(z_vec.x * inv, z_vec.y * inv);
+                        let sp0 = apply_pt3(sxf, sz, *start);
+                        let sp1 = apply_pt3(sxf, sz, *end);
+                        let pad = (clip.max_x - clip.min_x)
+                            .max(clip.max_y - clip.min_y)
+                            .max(1e-6);
+                        let s_outer = ClipRect {
+                            min_x: (clip.min_x - pad) * inv,
+                            max_x: (clip.max_x + pad) * inv,
+                            min_y: (clip.min_y - pad) * inv,
+                            max_y: (clip.max_y + pad) * inv,
+                        };
+                        if let Some([c0, c1]) = s_outer.trim_segment(sp0, sp1) {
+                            let inv_back = 1.0 / inv;
+                            let q0 = Point2::new(c0.x * inv_back, c0.y * inv_back);
+                            let q1 = Point2::new(c1.x * inv_back, c1.y * inv_back);
+                            if q0.is_finite() && q1.is_finite() {
+                                target.push_polyline(PolylinePrim {
+                                    points: vec![q0, q1],
+                                    closed: false,
+                                    color,
+                                    lineweight_mm: lw_mm,
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    expansion.partial(ent, "coordinates overflowed f64 projection");
+                }
             }
         }
         EntityKind::Point { location } => {
@@ -1241,15 +1330,36 @@ fn emit_entity(
                                 segs[0].reverse();
                             }
                         }
-                        for mut seg in segs {
+                        for seg_idx in 0..segs.len() {
+                            let mut seg = segs[seg_idx].clone();
                             if let Some(&cur_end) = pts.last() {
                                 let d_first = pt_dist(cur_end, seg[0]);
                                 let d_last = pt_dist(cur_end, *seg.last().unwrap());
-                                if d_last + 1e-9 < d_first {
-                                    seg.reverse();
+                                if d_first.min(d_last) > 1e-3 && pts.len() >= 2 {
+                                    // Disconnected sub-loop inside a single EdgePath:
+                                    // flush current loop and start a fresh sub-loop.
+                                    loops.push(std::mem::take(&mut pts));
+                                    if let Some(next_seg) = segs.get(seg_idx + 1) {
+                                        let s0_first = seg[0];
+                                        let s0_last = *seg.last().unwrap();
+                                        let s1_first = next_seg[0];
+                                        let s1_last = *next_seg.last().unwrap();
+                                        let d_end = pt_dist(s0_last, s1_first)
+                                            .min(pt_dist(s0_last, s1_last));
+                                        let d_start = pt_dist(s0_first, s1_first)
+                                            .min(pt_dist(s0_first, s1_last));
+                                        if d_start + 1e-6 < d_end {
+                                            seg.reverse();
+                                        }
+                                    }
+                                    pts.extend(seg);
+                                } else {
+                                    if d_last + 1e-9 < d_first {
+                                        seg.reverse();
+                                    }
+                                    let start_idx = usize::from(pt_dist(cur_end, seg[0]) <= 1e-6);
+                                    pts.extend_from_slice(&seg[start_idx..]);
                                 }
-                                let start_idx = usize::from(pt_dist(cur_end, seg[0]) <= 1e-6);
-                                pts.extend_from_slice(&seg[start_idx..]);
                             } else {
                                 pts.extend(seg);
                             }
@@ -1459,7 +1569,12 @@ fn emit_entity(
                     common: ent.common.clone(),
                     kind: (**content).clone(),
                 };
-                if let Some(txt) = project_text(&inner_ent, ocs_tf, ocs_z, color, expansion) {
+                let projected = if matches!(inner_ent.kind, EntityKind::Text(_)) {
+                    project_text(&inner_ent, ocs_tf, ocs_z, color, expansion)
+                } else {
+                    project_mtext(&inner_ent, xform, z_vec, color, expansion)
+                };
+                if let Some(txt) = projected {
                     target.push_text(txt);
                 }
             }
@@ -1625,11 +1740,13 @@ fn text_metrics(
         expansion.partial(ent, "oblique text projection approximated");
     }
     let sign = det.signum();
-    (
-        (tf.c * sign).atan2(tf.a * sign),
-        height.abs() * sy,
-        sign * sx / sy,
-    )
+    let h = height.abs() * sy;
+    let wscale = sign * sx / sy;
+    if !h.is_finite() || !wscale.is_finite() {
+        expansion.partial(ent, "text projection scale overflowed, skipped");
+        return (0.0, f64::NAN, f64::NAN);
+    }
+    ((tf.c * sign).atan2(tf.a * sign), h, wscale)
 }
 
 pub(crate) fn project_text(

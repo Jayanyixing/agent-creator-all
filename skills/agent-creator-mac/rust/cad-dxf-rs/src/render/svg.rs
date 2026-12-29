@@ -79,7 +79,13 @@ pub fn apply_display_stroke(svg: &str, stroke_px: f64, display_px: f64) -> Strin
         .replace_all(svg, |scaps: &regex::Captures<'_>| {
             let replaced = sw_re.replace_all(&scaps[1], |caps: &regex::Captures<'_>| {
                 let w = caps[1].parse::<f64>().unwrap_or(min_w);
-                format!("stroke-width: {:.8}", (w * factor).max(1e-8))
+                let scaled = w * factor;
+                let safe = if scaled.is_finite() {
+                    scaled.max(1e-8)
+                } else {
+                    vb_w.max(1e-8)
+                };
+                format!("stroke-width: {safe:.8}")
             });
             format!(r#"style="{replaced}""#)
         })

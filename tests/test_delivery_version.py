@@ -443,6 +443,28 @@ class DeliveryVersionTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
         self.assertIn("AC_TOOLS_BIN", proc.stderr + proc.stdout)
 
+        # R15: Trailing "/" and "/." rejected on receipt, --review, verify, and receipt JSON keys.
+        art = self.folder / "r15_doc.pdf"
+        art.write_bytes(b"r15-doc")
+        good_rec = self.folder / "r15_good.json"
+        rec_out = self.cli(0, "record", good_rec, "--review", art, "p1")
+        sha = rec_out["files"][art.name]["sha256"]
+        tampered = self.folder / "r15_tampered.json"
+        tampered.write_text(json.dumps({
+            "schema_version": 1,
+            "files": {f"{art.name}/": {"scope": "p1", "sha256": sha}},
+        }), encoding="utf-8")
+        for disable in ("0", "1"):
+            with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                self.cli(2, "record", f"{self.folder / 'r15_dir.json'}/", "--review", art, "p1")
+                self.cli(2, "record", f"{self.folder / 'r15_dot.json'}/.", "--review", art, "p1")
+                self.cli(2, "record", self.folder / f"r15_badart_{disable}.json", "--review", f"{art}/", "p1")
+                self.cli(2, "verify", f"{good_rec}/")
+                self.cli(2, "verify", f"{good_rec}/.")
+                self.cli(2, "verify", tampered)
+        self.assertFalse((self.folder / "r15_dir.json").exists())
+        self.assertFalse((self.folder / "r15_dot.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

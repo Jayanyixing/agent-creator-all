@@ -714,12 +714,17 @@ fn accumulate_entity_bbox(
         }
         EntityKind::AttDef { constant, content } => {
             if !expansion.in_block() || *constant {
-                use crate::render::scene::{project_text, text_bbox_corners};
+                use crate::render::scene::{project_mtext, project_text, text_bbox_corners};
                 let inner_ent = Entity {
                     common: ent.common.clone(),
                     kind: (**content).clone(),
                 };
-                if let Some(label) = project_text(&inner_ent, ocs_tf, ocs_z, [0; 3], expansion) {
+                let label = if matches!(inner_ent.kind, EntityKind::Text(_)) {
+                    project_text(&inner_ent, ocs_tf, ocs_z, [0; 3], expansion)
+                } else {
+                    project_mtext(&inner_ent, xform, z_vec, [0; 3], expansion)
+                };
+                if let Some(label) = label {
                     bbox.expand_iter(text_bbox_corners(&label));
                 }
             }

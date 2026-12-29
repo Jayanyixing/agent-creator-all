@@ -280,6 +280,15 @@ fn measure(masks: &Pair, size: Size, min: usize) -> Value {
 
 fn compare(mut args: Options) -> Result<String> {
     fn resolve(p: &Path) -> Result<PathBuf> {
+        let raw = p.to_string_lossy();
+        if raw.is_empty()
+            || raw.ends_with('/')
+            || raw.ends_with("/.")
+            || raw.ends_with("/..")
+            || matches!(raw.as_ref(), "." | "..")
+        {
+            return Err(format!("Not a regular file: {}", p.display()));
+        }
         p.canonicalize()
             .map_err(|e| format!("{}: {e}", p.display()))
     }

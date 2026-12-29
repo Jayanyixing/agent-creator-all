@@ -296,6 +296,60 @@ def _in_blender(root):
     check.assertNotIn("ExcludedObj", [o["name"] for o in ex_rep["objects"]])
     with check.assertRaisesRegex(ValueError, "excluded from active view layer"):
         probe["run"](dict(out=root / "excluded_explicit", render=False, objects=["ExcludedObj"]))
+    with check.assertRaisesRegex(ValueError, "excluded from active view layer"):
+        probe["run"](dict(
+            out=root / "excluded_lm", render=False,
+            landmarks=[{"name": "ex_pt", "object": "ExcludedObj", "point": [0, 0, 0]}],
+        ))
+
+    # R15: Linked same-name object collision (`Cube` vs `Cube [lib.blend]`):
+    # filtered capture must hide unselected linked Cube, name_full must resolve linked Cube,
+    # and excluded local Cube must still fail even when linked Cube is active.
+    lib_blend = root / "lib.blend"
+    bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
+    bpy.ops.mesh.primitive_cube_add(size=1, location=(3.0, 0.0, 0.0))
+    bpy.context.object.name = "Cube"
+    bpy.ops.wm.save_as_mainfile(filepath=str(lib_blend))
+
+    bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
+    sc = bpy.context.scene
+    bpy.ops.mesh.primitive_cube_add(size=1, location=(-3.0, 0.0, 0.0))
+    local_cube = bpy.context.object
+    local_cube.name = "Cube"
+    with bpy.data.libraries.load(str(lib_blend), link=True) as (_df, dt):
+        dt.objects = ["Cube"]
+    linked_cube = dt.objects[0]
+    sc.collection.objects.link(linked_cube)
+    cam_d = bpy.data.cameras.new("Cam")
+    cam_o = bpy.data.objects.new("Cam", cam_d)
+    sc.collection.objects.link(cam_o)
+    cam_o.location = (0.0, -10.0, 0.0)
+    cam_o.rotation_euler = (math.radians(90.0), 0.0, 0.0)
+    sc.camera = cam_o
+    bpy.context.view_layer.update()
+
+    # 1. Addressing linked object by exact name_full succeeds.
+    rep_link = probe["run"](dict(out=root / "linked_full", render=False, objects=[linked_cube.name_full]))
+    check.assertEqual([o["name"] for o in rep_link["objects"]], [linked_cube.name_full])
+
+    # 2. Filtering to local `Cube` must hide linked `Cube [lib.blend]` (right half of render stays alpha=0).
+    rep_loc = probe["run"](dict(out=root / "linked_filt", width=128, height=64, samples=1, objects=["Cube"]))
+    im_f = bpy.data.images.load(rep_loc["captures"][0]["image"])
+    px_f = list(im_f.pixels)
+    right_alpha = sum(px_f[(y * 128 + x) * 4 + 3] for y in range(64) for x in range(70, 128))
+    left_alpha = sum(px_f[(y * 128 + x) * 4 + 3] for y in range(64) for x in range(0, 58))
+    check.assertGreater(left_alpha, 50.0)
+    check.assertEqual(right_alpha, 0.0, "unselected linked Cube leaked into filtered beauty render")
+
+    # 3. Excluding local `Cube` while linked `Cube [lib.blend]` remains active must reject `--objects Cube`.
+    ex_col2 = bpy.data.collections.new("ExclLocal")
+    sc.collection.children.link(ex_col2)
+    ex_col2.objects.link(local_cube)
+    sc.collection.objects.unlink(local_cube)
+    bpy.context.view_layer.layer_collection.children["ExclLocal"].exclude = True
+    bpy.context.view_layer.update()
+    with check.assertRaisesRegex(ValueError, "excluded from active view layer"):
+        probe["run"](dict(out=root / "excl_local_coll", render=False, objects=["Cube"]))
 
     print("PROBE_OK")
 

@@ -220,6 +220,53 @@ class PsdAuditTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
         self.assertIn("AC_TOOLS_BIN", proc.stderr)
 
+        # 4. Clipped Layer Group (group._record.clipping = 1) over hidden base AND chain
+        #    must fail in BOTH Rust and Python (psd-tools Group.clipping returns False under PHOTOSHOP compat).
+        from PIL import Image as _PilImage
+        from psd_tools.api.layers import Group as _PsdGroup, PixelLayer as _PsdPixel
+        p_grp = self.root / "clip_group_chain.psd"
+        psd_new = PSDImage.new("RGB", (200, 300))
+        outer = _PsdGroup.new(psd_new, name="外框")
+        l_base = _PsdPixel.frompil(_PilImage.new("RGBA", (20, 20), (200, 40, 40, 255)), outer, "x")
+        l_base.name = "隐藏底图"
+        inner = _PsdGroup.new(outer, name="裁切组")
+        l_in_bg = _PsdPixel.frompil(_PilImage.new("RGBA", (20, 20), (200, 40, 40, 255)), inner, "x")
+        l_in_bg.name = "组内底色"
+        l_in_txt = _PsdPixel.frompil(_PilImage.new("RGBA", (20, 20), (200, 40, 40, 255)), inner, "x")
+        l_in_txt.name = "组内文字"
+        l_chain = _PsdPixel.frompil(_PilImage.new("RGBA", (20, 20), (200, 40, 40, 255)), outer, "x")
+        l_chain.name = "链上文字"
+        psd_new.save(p_grp, encoding="utf-8")
+        psd_g = PSDImage.open(p_grp)
+        hidden_base, clipped_grp, chain_text = list(psd_g[0])
+        hidden_base._record.flags.visible = False
+        clipped_grp._record.clipping = 1
+        chain_text._record.clipping = 1
+        for target_layer, label in ((clipped_grp[1], "组内字"), (chain_text, "链上字")):
+            td = DescriptorBlock(items={b"Txt ": String(label)}, classID=b"TxLr")
+            target_layer.tagged_blocks.set_data(Tag.TYPE_TOOL_OBJECT_SETTING, text_version=50, text_data=td, right=20, bottom=20)
+        with p_grp.open("wb") as fh:
+            psd_g._record.write(fh)
+        chk_g = self.checklist("组内字\n链上字\n")
+        for disabled in AC_MODES:
+            pr = subprocess.run(
+                [sys.executable, str(CLI), str(p_grp), "--expected-text", str(chk_g), "--json"],
+                capture_output=True, text=True, env=dict(os.environ, AC_TOOLS_DISABLE=disabled),
+            )
+            self.assertEqual(pr.returncode, 1, (disabled, pr.stdout, pr.stderr))
+            rep_g = json.loads(pr.stdout)
+            self.assertTrue(any("组内字" in m and "链上字" in m for m in rep_g["fail"]), rep_g["fail"])
+            self.assertTrue(any("裁切" in w for w in rep_g["warn"]), rep_g["warn"])
+
+        # 5. Trailing "/" and "/." on --expected-text must exit 2 in both Rust and Python.
+        for bad_chk in (f"{chk_g}/", f"{chk_g}/."):
+            for disabled in AC_MODES:
+                pr = subprocess.run(
+                    [sys.executable, str(CLI), str(valid), "--expected-text", bad_chk, "--json"],
+                    capture_output=True, text=True, env=dict(os.environ, AC_TOOLS_DISABLE=disabled),
+                )
+                self.assertEqual(pr.returncode, 2, (bad_chk, disabled, pr.stdout, pr.stderr))
+
     def test_rle_payload_requires_complete_packbits_rows(self):
         from psd_tools import PSDImage
         path = self.build("合成图.psd", {"内容": ["图纸", "标题"]})

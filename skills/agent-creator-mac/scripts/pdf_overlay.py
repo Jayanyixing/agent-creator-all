@@ -10,10 +10,15 @@ import sys
 def main(argv):
     try:
         override = os.environ.get("AC_TOOLS_BIN")
-        candidates = [Path(override).expanduser()] if override is not None else [
-            Path.home() / ".local/bin/ac-tools",
-            Path(__file__).resolve().parents[1] / "rust/ac-tools/dist/ac-tools",
-        ]
+        if override is not None:
+            raw = override.strip()
+            is_dir_like = (not raw or raw.endswith(("/", os.sep, "/.", "/..")) or raw in (".", ".."))
+            candidates = [] if is_dir_like else [Path(override).expanduser()]
+        else:
+            candidates = [
+                Path.home() / ".local/bin/ac-tools",
+                Path(__file__).resolve().parents[1] / "rust/ac-tools/dist/ac-tools",
+            ]
         for executable in candidates:
             if executable.is_file() and os.access(executable, os.X_OK):
                 return subprocess.run([str(executable.absolute()), "pdf-overlay", *argv]).returncode

@@ -353,6 +353,8 @@ def autocad_run_lisp(
                         into the scratch dir so relative XREFs & CTBs resolve.
     """
     try:
+        if input_dwg and accore.is_dir_like_path(input_dwg):
+            raise accore.ToolError(f"Input path is a directory: {input_dwg}")
         if input_dwg and Path(input_dwg).suffix.lower() not in (".dwg", ".dxf"):
             raise accore.ToolError("Input must be a .dwg or .dxf file")
         if dwg_version.strip().upper() not in DWG_VERSIONS | {"DXF"}:

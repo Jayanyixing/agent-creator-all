@@ -332,6 +332,37 @@ class ImageCompareTest(unittest.TestCase):
         self.assertIn("AC_TOOLS_BIN", proc.stderr)
         self.assertFalse((self.root / "out_bad_bin").exists())
 
+    def test_rejects_dir_like_input_paths_and_wrapper_ac_tools_bin(self):
+        self.spec.write_text("{}", encoding="utf-8")
+        for suffix in ("/", "/."):
+            with self.subTest(field="reference", suffix=suffix):
+                self.invoke(a=f"{self.a}{suffix}", expect=2)
+            with self.subTest(field="candidate", suffix=suffix):
+                self.invoke(b=f"{self.b}{suffix}", expect=2)
+            with self.subTest(field="spec", suffix=suffix):
+                proc = subprocess.run(
+                    [str(self.tool), "img-compare",
+                     "--reference", str(self.a), "--candidate", str(self.b),
+                     "--spec", f"{self.spec}{suffix}", "--out", str(self.out)],
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertFalse(proc.stdout)
+                self.assertEqual(json.loads(proc.stderr)["status"], "error")
+        script = Path(__file__).resolve().parents[1] / "skills/agent-creator-mac/blender-workbench/scripts/compare.py"
+        for bad_bin in ("", "   ", f"{self.tool}/", f"{self.tool}/."):
+            with self.subTest(bad_bin=bad_bin):
+                env = dict(os.environ, AC_TOOLS_BIN=bad_bin)
+                proc = subprocess.run(
+                    [sys.executable, "-S", str(script),
+                     "--reference", str(self.a), "--candidate", str(self.b),
+                     "--out", str(self.root / "out_bad_bin_r15")],
+                    env=env, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertEqual(json.loads(proc.stderr)["status"], "error")
+                self.assertFalse((self.root / "out_bad_bin_r15").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

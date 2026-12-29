@@ -516,13 +516,13 @@ impl McpServer {
 
     fn handle_request(&mut self, msg: Value, enqueued_at: Instant) -> Option<Value> {
         let id = msg.get("id")?.clone();
-        if id.is_null() {
+        if !(id.is_string() || id.is_number()) {
             return Some(json!({
                 "jsonrpc": "2.0",
                 "id": Value::Null,
                 "error": {
                     "code": -32600,
-                    "message": "Invalid Request: request id must not be null"
+                    "message": "Invalid Request: request id must be a string or number"
                 }
             }));
         }
@@ -541,6 +541,33 @@ impl McpServer {
             }));
         };
         let params = msg.get("params").cloned();
+
+        if method == "tools/call" {
+            let Some(params_obj) = params.as_ref().and_then(Value::as_object) else {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32602,
+                        "message": "Invalid params: tools/call requires an object params"
+                    }
+                }));
+            };
+            if params_obj
+                .get("name")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+            {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32602,
+                        "message": "Invalid params: tools/call requires a non-empty string 'name'"
+                    }
+                }));
+            }
+        }
 
         // Pure passthrough mode (`PSMCP_VISUAL=0`): single initialize handshake, zero visual decoration.
         if !self.cfg.visual_enabled {

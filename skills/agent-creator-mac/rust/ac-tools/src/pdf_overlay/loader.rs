@@ -21,8 +21,106 @@ fn reader(buffer: &[u8]) -> Reader<'_> {
     }
 }
 
+const MAX_OBJECT_NESTING: usize = 128;
+
+fn is_pdf_delim(b: u8) -> bool {
+    space(b)
+        || matches!(
+            b,
+            b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+        )
+}
+
+/// Non-recursive pre-scan of PDF object syntax to prevent `lopdf`'s recursive
+/// parser from overflowing the stack on maliciously nested arrays/dictionaries.
+fn check_object_nesting(bytes: &[u8], stop_at_object_end: bool) -> Result<()> {
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let n = bytes.len();
+    while i < n {
+        let b = bytes[i];
+        if b == b'%' {
+            i += 1;
+            while i < n && !matches!(bytes[i], b'\r' | b'\n') {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            let mut paren = 1usize;
+            i += 1;
+            while i < n && paren > 0 {
+                match bytes[i] {
+                    b'\\' => i = (i + 2).min(n),
+                    b'(' => {
+                        paren += 1;
+                        i += 1;
+                    }
+                    b')' => {
+                        paren -= 1;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+            continue;
+        }
+        if b == b'<' {
+            if i + 1 < n && bytes[i + 1] == b'<' {
+                depth += 1;
+                if depth > MAX_OBJECT_NESTING {
+                    return Err("PDF object nesting limit exceeded".into());
+                }
+                i += 2;
+            } else {
+                // Hex string <...>
+                i += 1;
+                while i < n && bytes[i] != b'>' {
+                    i += 1;
+                }
+                if i < n {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'>' && i + 1 < n && bytes[i + 1] == b'>' {
+            depth = depth.saturating_sub(1);
+            i += 2;
+            continue;
+        }
+        if b == b'[' {
+            depth += 1;
+            if depth > MAX_OBJECT_NESTING {
+                return Err("PDF object nesting limit exceeded".into());
+            }
+            i += 1;
+            continue;
+        }
+        if b == b']' {
+            depth = depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if stop_at_object_end && depth == 0 && (i == 0 || is_pdf_delim(bytes[i - 1])) {
+            for kw in [&b"endobj"[..], &b"stream"[..]] {
+                let end = i + kw.len();
+                if bytes.get(i..end) == Some(kw) && (end == n || is_pdf_delim(bytes[end])) {
+                    return Ok(());
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 // Read one indirect object without loading the document's other streams.
 fn object_at(data: &[u8], id: ObjectId, offset: u32) -> Result<Object> {
+    let slice = data
+        .get(offset as usize..)
+        .ok_or("Invalid PDF object offset")?;
+    check_object_nesting(slice, true)?;
     let mut r = reader(data);
     r.document.reference_table.insert(
         id.0,
@@ -334,6 +432,10 @@ pub(super) fn load(data: &[u8], budget: &mut usize) -> Result<(Document, Decimal
             continue;
         };
         let id = (num, *generation);
+        let slice = data
+            .get(*offset as usize..)
+            .ok_or("Invalid PDF object offset")?;
+        check_object_nesting(slice, true)?;
         let obj = r.get_object(id, &mut HashSet::new()).map_err(error)?;
         if let Object::Stream(s) = &obj {
             if s.dict.has_type(b"ObjStm") {
@@ -355,6 +457,7 @@ pub(super) fn load(data: &[u8], budget: &mut usize) -> Result<(Document, Decimal
         if first > s.content.len() || integer(&s.dict, b"N")? as usize > first / 2 {
             return Err("Invalid PDF object stream index".into());
         }
+        check_object_nesting(&s.content[first..], false)?;
         // set_plain_content stripped the filter, so this parses already
         // bounded data and cannot start a second decompressor.
         let mut objects = ObjectStream::new(s).map_err(error)?.objects;

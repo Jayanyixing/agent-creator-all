@@ -488,3 +488,41 @@ class OverlayTest(unittest.TestCase):
             self.assertFalse(value["ok"])
             self.assertIn("AC_TOOLS_BIN", value["error"])
             self.assertFalse((self.root / "used-fallback").exists())
+
+    def test_deeply_nested_pdf_objects_fail_cleanly_without_stack_overflow(self):
+        cases = [
+            ("array_8000", b"[" * 8000 + b"]" * 8000),
+            ("dict_5000", b"<< /A " * 5000 + b"0" + b" >>" * 5000),
+        ]
+        for label, payload in cases:
+            with self.subTest(label=label):
+                plot(self.gen, "1 w 20 30 m 120 30 l S", page="/Extra 6 0 R", extras=[payload])
+                out = self.root / f"out_{label}"
+                result = self.invoke(out)
+                self.assertEqual(result.returncode, 2, f"rc={result.returncode} stderr={result.stderr}")
+                data = json.loads(result.stdout)
+                self.assertFalse(data["ok"])
+                self.assertTrue(data["review_required"])
+                self.assertFalse(out.exists())
+
+    def test_wrapper_rejects_empty_and_dir_like_ac_tools_bin(self):
+        script = self.root / "skill/scripts/pdf_overlay.py"
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_bytes((SKILL / "scripts/pdf_overlay.py").read_bytes())
+        fallback = self.root / ".local/bin/ac-tools"
+        fallback.parent.mkdir(parents=True, exist_ok=True)
+        fallback.write_text('#!/bin/sh\n: > "$HOME/used-fallback"\nexit 0\n')
+        fallback.chmod(0o700)
+        for bad_bin in ("", "   ", f"{self.binary}/", f"{self.binary}/."):
+            with self.subTest(bad_bin=bad_bin):
+                env = dict(os.environ, HOME=str(self.root), AC_TOOLS_BIN=bad_bin)
+                result = subprocess.run(
+                    [sys.executable, "-S", str(script), str(self.ref), str(self.gen),
+                     str(self.control), str(self.root / "out_bad")],
+                    env=env, text=True, capture_output=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                value = json.loads(result.stdout)
+                self.assertFalse(value["ok"])
+                self.assertIn("AC_TOOLS_BIN", value["error"])
+                self.assertFalse((self.root / "used-fallback").exists())

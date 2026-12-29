@@ -549,3 +549,60 @@ print("WEBWALK_BAKE done")
         )
         self.assertTrue((self.home / "new_b" / "demo.obj").is_file(), out_res)
         self.assertFalse((self.home / "new_a").exists())
+
+        # 4. R15: sketchup-mcp-rs MCP envelope validation, FIFO non-hang + trailing '/',
+        #    calculations.rs APFS NFD/non-ASCII case aliasing, whitespace rejection, odd UTF-16LE,
+        #    and ruby_ops symlink in-place save when file is absent on disk.
+        self.calls.clear()
+        self.call("interior_takeoff", error=True, csv_path=str(self.home / "ws.csv") + " ", overwrite=True)
+        self.call(
+            "plan_symbols",
+            error=True,
+            json_path=str(self.home / "caf\u00e9_out.out"),
+            dxf_path=str(self.home / "cafe\u0301_out.out"),
+            overwrite=True,
+        )
+        self.call(
+            "plan_symbols",
+            error=True,
+            json_path=str(self.home / "caf\u00e9_c.out"),
+            dxf_path=str(self.home / "CAF\u00c9_C.OUT"),
+            overwrite=True,
+        )
+        odd_csv = self.home / "odd_utf16.csv"
+        odd_csv.write_bytes(b"\xff\xfe" + "a,b\n1,2".encode("utf-16-le")[:-1])
+        self.call("interior_takeoff", error=True, compare_with=str(odd_csv))
+        self.assertEqual(self.calls, [], f"calculations R15 preflight must block before bridge: {self.calls}")
+
+        # JSON-RPC 2.0 envelope checks in both enhanced=1 and enhanced=0
+        for enh in ("1", "0"):
+            reqs = [
+                {"jsonrpc": "2.0", "id": None, "method": "ping"},
+                {"jsonrpc": "2.0", "id": True, "method": "ping"},
+                {"jsonrpc": "2.0", "id": 1},
+                {"jsonrpc": "2.0", "id": 2, "method": 123},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": "bad"},
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": ""}},
+            ]
+            pr = subprocess.run(
+                [str(self.binary), "--mcp"],
+                input="\n".join(json.dumps(r) for r in reqs) + "\n",
+                env=dict(self.env, SKETCHUP_MCP_ENHANCED=enh),
+                capture_output=True, text=True, timeout=10,
+            )
+            reps = [json.loads(line) for line in pr.stdout.splitlines() if line.strip()]
+            self.assertEqual([r["error"]["code"] for r in reps], [-32600, -32600, -32600, -32600, -32602, -32602], (enh, reps))
+
+        # FIFO and trailing '/' on sketchup-mcp-rs audit must fail immediately (never hang).
+        fifo = self.home / "test.fifo"
+        os.mkfifo(fifo)
+        p_fifo = subprocess.run([str(self.binary), "audit", str(fifo)], capture_output=True, text=True, timeout=5)
+        self.assertEqual(p_fifo.returncode, 2, p_fifo.stdout + p_fifo.stderr)
+        p_slash = subprocess.run([str(self.binary), "audit", f"{model_file}/"], capture_output=True, text=True, timeout=5)
+        self.assertEqual(p_slash.returncode, 2, p_slash.stdout + p_slash.stderr)
+
+        # In-place versioned save over symlinked dir when file doesn't yet exist on disk.
+        model_file.unlink()
+        self.custom_handler = handle_save
+        res_absent = self.call("save_model", version="2020", overwrite=True)
+        self.assertTrue(res_absent.get("ok"), res_absent)

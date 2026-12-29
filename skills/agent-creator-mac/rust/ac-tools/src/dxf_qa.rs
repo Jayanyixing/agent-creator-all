@@ -327,7 +327,7 @@ fn encoding_for_codepage(cp: &str) -> &'static Encoding {
     let key = cp.trim().to_ascii_uppercase();
     match key.as_str() {
         "UTF-8" | "UTF8" => encoding_rs::UTF_8,
-        "ANSI_936" | "GBK" | "GB2312" | "CP936" => encoding_rs::GBK,
+        "ANSI_936" | "GBK" | "GB2312" | "GB18030" | "CP936" => encoding_rs::GB18030,
         "ANSI_950" | "BIG5" | "CP950" => encoding_rs::BIG5,
         "ANSI_932" | "SHIFT_JIS" | "SJIS" | "CP932" => encoding_rs::SHIFT_JIS,
         "ANSI_949" | "CP949" | "KS_C_5601" => encoding_rs::EUC_KR,
@@ -432,7 +432,7 @@ fn decode_dxf_bytes(bytes: &[u8]) -> Result<String, String> {
 // Decode only semantic values used by checks. Raw tags remain intact for diff.
 fn unescape_unicode(raw: &str) -> String {
     static ESCAPE: OnceLock<Regex> = OnceLock::new();
-    let re = ESCAPE.get_or_init(|| Regex::new(r"\\[Uu]\+([0-9A-Fa-f]{4})").unwrap());
+    let re = ESCAPE.get_or_init(|| Regex::new(r"\\U\+([0-9A-Fa-f]{4})").unwrap());
     re.replace_all(raw, |c: &regex::Captures<'_>| {
         u32::from_str_radix(&c[1], 16)
             .ok()
@@ -882,6 +882,12 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
                             }
                         }
                         j = tend + 1;
+                    } else if body[j].code == 0 {
+                        return Err(format!(
+                            "Malformed DXF: unexpected record '{}' outside TABLE in TABLES section at line {}",
+                            body[j].value.trim(),
+                            body[j].code_line
+                        ));
                     } else {
                         j += 1;
                     }
@@ -941,6 +947,18 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
             }
             "ENTITIES" => {
                 loose_entities = split_into_entities(body)?;
+                for ent in &loose_entities {
+                    if matches!(
+                        ent.dxftype.as_str(),
+                        "BLOCK" | "ENDBLK" | "TABLE" | "ENDTAB"
+                    ) {
+                        let ln = ent.tags.first().map(|t| t.code_line).unwrap_or(sec_line);
+                        return Err(format!(
+                            "Malformed DXF: unexpected {} marker inside ENTITIES section at line {ln}",
+                            ent.dxftype
+                        ));
+                    }
+                }
             }
             _ => {}
         }
@@ -2004,7 +2022,7 @@ pub fn run(args: &[String]) -> u8 {
                     "rules_sha256".to_string(),
                     hex::encode(Sha256::digest(&rule_bytes)),
                 );
-                let contract: Value =
+                let crate::delivery_version::UniqueJson(contract) =
                     serde_json::from_slice(&rule_bytes).map_err(|e| e.to_string())?;
                 run_rules(&doc, &contract, &mut findings)
             })();
@@ -2086,7 +2104,7 @@ pub fn run(args: &[String]) -> u8 {
                     "policy_sha256".to_string(),
                     hex::encode(Sha256::digest(&policy_bytes)),
                 );
-                let policy: Value =
+                let crate::delivery_version::UniqueJson(policy) =
                     serde_json::from_slice(&policy_bytes).map_err(|e| e.to_string())?;
                 run_diff(&before_doc, &after_doc, &policy, &mut findings)
             })();

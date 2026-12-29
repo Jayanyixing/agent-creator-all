@@ -51,7 +51,15 @@ def _dispatch_ac_tools(argv: list[str]) -> int | None:
     return proc.returncode
 
 
+def _is_dir_like_path(raw: str) -> bool:
+    return not raw or raw.endswith(("/", os.sep, "/.", "/..")) or raw in (".", "..")
+
+
 def open_regular(path):
+    raw = os.fspath(path)
+    if isinstance(path, str) and _is_dir_like_path(raw):
+        raise ValueError(f"Expected a regular file: {raw}")
+    path = Path(raw)
     initial = path.stat()
     if not stat.S_ISREG(initial.st_mode):
         raise ValueError(f"Expected a regular file: {path}")
@@ -155,6 +163,10 @@ def review_name(filename, receipt, parent):
 
 
 def record(receipt, reviews):
+    if isinstance(receipt, str) and _is_dir_like_path(receipt):
+        raise ValueError(f"Invalid receipt path: {receipt}")
+    receipt_raw = os.fspath(receipt)
+    receipt = Path(receipt)
     files = {}
     parent = receipt.parent.resolve(strict=True)
     identities = set()
@@ -162,6 +174,8 @@ def record(receipt, reviews):
         meta = receipt.stat()
         identities.add((meta.st_dev, meta.st_ino))
     for filename, scope in reviews:
+        if isinstance(filename, str) and _is_dir_like_path(filename):
+            raise ValueError(f"Invalid artifact path: {filename}")
         name = review_name(filename, receipt, parent)
         path = parent / name
         meta = path.stat()
@@ -185,7 +199,7 @@ def record(receipt, reviews):
             # replaces an existing record; an interrupted write leaves invalid JSON that verify rejects.
             with receipt.open("x", encoding="utf-8") as stream:
                 stream.write(text)
-    return {"status": "recorded", "receipt": str(receipt), "files": files}, 0
+    return {"status": "recorded", "receipt": receipt_raw, "files": files}, 0
 
 
 def unique_object(pairs):
@@ -198,6 +212,9 @@ def unique_object(pairs):
 
 
 def verify(receipt, root=None):
+    if isinstance(receipt, str) and _is_dir_like_path(receipt):
+        raise ValueError(f"Invalid receipt path: {receipt}")
+    receipt = Path(receipt)
     if root is not None:
         if not root or not Path(root).is_dir():
             raise ValueError("Expected a directory for --root")
@@ -213,7 +230,7 @@ def verify(receipt, root=None):
     parent = receipt.parent.resolve(strict=True)
     entries = []
     for name, entry in document["files"].items():
-        if (not name or Path(name).is_absolute() or not isinstance(entry, dict)
+        if (not name or _is_dir_like_path(name) or Path(name).is_absolute() or not isinstance(entry, dict)
                 or not isinstance(entry.get("scope"), str) or not entry["scope"].strip()
                 or not isinstance(entry.get("sha256"), str) or not re.fullmatch("[0-9a-f]{64}", entry["sha256"])):
             raise ValueError(f"Invalid version entry: {name}")
@@ -255,10 +272,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     create = commands.add_parser("record", help="Record the exact files and scopes being reviewed")
-    create.add_argument("receipt", type=Path, help="New JSON record")
+    create.add_argument("receipt", help="New JSON record")
     create.add_argument("--review", nargs=2, metavar=("FILE", "SCOPE"), action="append", required=True)
     check = commands.add_parser("verify", help="Compare current files with an existing record")
-    check.add_argument("receipt", type=Path)
+    check.add_argument("receipt")
     check.add_argument("--root", help="Only verify artifacts resolved within this project directory")
     args = parser.parse_args()
     try:

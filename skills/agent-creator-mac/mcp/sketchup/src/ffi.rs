@@ -572,10 +572,17 @@ impl FileIdentity {
     }
 
     pub fn from_path(path: &Path) -> Result<Self, String> {
+        let raw = path.to_string_lossy();
+        if crate::headless::is_dir_like_path(&raw) {
+            return Err(format!("Path '{}' is not a regular file", path.display()));
+        }
         let canon = std::fs::canonicalize(path)
             .map_err(|e| format!("Failed to canonicalize '{}': {e}", path.display()))?;
         let meta = std::fs::metadata(&canon)
             .map_err(|e| format!("Failed to stat '{}': {e}", canon.display()))?;
+        if !meta.is_file() {
+            return Err(format!("Path '{}' is not a regular file", path.display()));
+        }
         Ok(Self::from_metadata(canon, &meta))
     }
 }

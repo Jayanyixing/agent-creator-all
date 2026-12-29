@@ -807,6 +807,8 @@ raise ValueError('drawing failed')
             {"jsonrpc": "2.0", "id": 101},
             {"jsonrpc": "2.0", "id": 102, "method": 123},
             {"jsonrpc": "2.0", "id": None, "method": "ping"},
+            {"jsonrpc": "2.0", "id": True, "method": "ping"},
+            {"jsonrpc": "2.0", "id": [1], "method": "ping"},
             {"jsonrpc": "2.0", "id": 103, "method": "tools/call", "params": 999},
             {"jsonrpc": "2.0", "id": 104, "method": "tools/call", "params": {"name": ""}},
         ]
@@ -816,7 +818,106 @@ raise ValueError('drawing failed')
             capture_output=True, text=True, timeout=15,
         )
         replies = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
-        self.assertEqual([r["error"]["code"] for r in replies], [-32600, -32600, -32600, -32602, -32602], replies)
+        self.assertEqual([r["error"]["code"] for r in replies], [-32600, -32600, -32600, -32600, -32600, -32602, -32602], replies)
+
+        # R15 CAD checks: multiline ATTDEF, disconnected multi-loop EdgePath HATCH, extreme viewport/text no inf/NaN,
+        # autocad_run_lisp & live open dir-like inputs, PRELUDE_MAC {inname} in CAD_WORKDIR, dxf_to_dwg.py ".",
+        # and drawings.py parent-symlink / missing/.. alias rejection.
+        doc_ml = ezdxf.new("R2018")
+        blk_ml = doc_ml.blocks.new("ML_BLK")
+        att_ml = blk_ml.add_attdef("MLTAG", insert=(50, 60), dxfattribs={"height": 12, "flags": 2})
+        mt = ezdxf.entities.MText.new(dxfattribs={"text": r"{\fSimSun;" + "A" * 260 + r"\PSECOND_LINE}", "insert": (50, 60), "char_height": 12})
+        att_ml.set_mtext(mt)
+        doc_ml.modelspace().add_blockref("ML_BLK", (0, 0))
+        ml_dxf = self.root / "ml_attdef.dxf"
+        ml_svg = self.root / "ml_attdef.svg"
+        doc_ml.saveas(ml_dxf)
+        p_ml = subprocess.run([str(CAD_DXF_BIN), "preview", str(ml_dxf), str(ml_svg)], capture_output=True, text=True, check=True)
+        self.assertTrue(json.loads(p_ml.stdout)["ok"])
+        ml_txt = ml_svg.read_text(encoding="utf-8")
+        self.assertIn("A" * 260, ml_txt)
+        self.assertIn("SECOND_LINE", ml_txt)
+        self.assertNotIn(r"\P", ml_txt)
+
+        doc_loops = ezdxf.new("R2018")
+        hl = doc_loops.modelspace().add_hatch(color=1)
+        hl.set_pattern_fill("ANSI31", scale=1.0)
+        epl = hl.paths.add_edge_path()
+        for a, b in [((0, 0), (50, 0)), ((50, 0), (50, 50)), ((50, 50), (0, 50)), ((0, 50), (0, 0)),
+                     ((100, 0), (150, 0)), ((150, 0), (150, 50)), ((150, 50), (100, 50)), ((100, 50), (100, 0))]:
+            epl.add_line(a, b)
+        loops_dxf = self.root / "two_loops_edge.dxf"
+        loops_svg = self.root / "two_loops_edge.svg"
+        doc_loops.saveas(loops_dxf)
+        subprocess.run([str(CAD_DXF_BIN), "preview", str(loops_dxf), str(loops_svg)], capture_output=True, text=True, check=True)
+        # Disconnected loops must NOT have a bridge segment between x~50 and x~100 inside one path.
+        m_subpaths = re.findall(r'<path\s+d="([^"]+)"\s+fill="none"', loops_svg.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(m_subpaths), 2, m_subpaths)
+        for path_d in m_subpaths:
+            xs = [float(x) for x in re.findall(r'[ML]\s*([+-]?\d+(?:\.\d+)?)', path_d)]
+            self.assertLess(max(xs) - min(xs), 450.0, f"Bridge segment detected between disconnected loops: {path_d}")
+
+        # Extreme aspect INSERT text + overflowing viewport scale + s=2.0 crossing +/-1e308 line must never emit inf/NaN.
+        doc_ext = ezdxf.new("R2018")
+        b_ext = doc_ext.blocks.new("BEXT")
+        b_ext.add_text("INBLK", dxfattribs={"height": 10, "insert": (0, 0)})
+        doc_ext.modelspace().add_blockref("BEXT", (0, 0), dxfattribs={"xscale": 1e308, "yscale": 1e-10})
+        doc_ext.modelspace().add_line((-1e308, 0), (1e308, 0))
+        lay_e = doc_ext.layouts.new("ZoomSheet")
+        lay_e.add_lwpolyline([(0, 0), (841, 0), (841, 594), (0, 594)], close=True)
+        lay_e.add_viewport(center=(420, 300), size=(400, 200), view_center_point=(0, 0), view_height=100)  # s = 2.0
+        ext_dxf = self.root / "extreme_r15.dxf"
+        ext_svg = self.root / "extreme_r15.svg"
+        doc_ext.saveas(ext_dxf)
+        subprocess.run([str(CAD_DXF_BIN), "preview", str(ext_dxf), str(ext_svg), "--layout", "ZoomSheet"], capture_output=True, text=True, check=True)
+        ext_svg_txt = ext_svg.read_text(encoding="utf-8")
+        self.assertNotIn("NaN", ext_svg_txt)
+        self.assertNotIn("inf", ext_svg_txt.lower())
+        self.assertIn("<g clip-path=", ext_svg_txt)
+
+        # autocad_run_lisp & live open must reject dir-like input paths, and dxf_to_dwg.py "." returns exit 2 JSON.
+        r_lisp_bad = json.loads(self.rpc([
+            ("autocad_run_lisp", {"code": '(cad-emit "x")', "input_dwg": f"{att_dxf}/"}),
+            ("autocad_live_documents", {"action": "open", "path": f"{att_dxf}/"}),
+        ])[0]["content"][0]["text"])
+        self.assertFalse(r_lisp_bad["ok"], r_lisp_bad)
+        r_live_bad = json.loads(self.rpc([
+            ("autocad_live_documents", {"action": "open", "path": f"{att_dxf}/."}),
+        ])[0]["content"][0]["text"])
+        self.assertFalse(r_live_bad["ok"], r_live_bad)
+        if HAS_MCP:
+            import server, live as py_live_mod
+            self.assertFalse(server.autocad_run_lisp('(cad-emit "x")', input_dwg=f"{att_dxf}/")["ok"])
+            self.assertFalse(py_live_mod.documents("open", path=f"{att_dxf}/")["ok"])
+        p_dot = subprocess.run(
+            [sys.executable, str(skill_dir / "scripts/dxf_to_dwg.py"), "."],
+            env=dict(os.environ, AC_TOOLS_DISABLE="1"), capture_output=True, text=True,
+        )
+        self.assertEqual(p_dot.returncode, 2, p_dot.stdout + p_dot.stderr)
+        self.assertEqual(json.loads(p_dot.stdout)["status"], "error")
+        p_miss_in = subprocess.run(
+            [sys.executable, str(skill_dir / "scripts/dxf_to_dwg.py"), str(self.root / "no_dir" / ".." / att_dxf.name), str(self.root / "m_out.dwg")],
+            env=dict(os.environ, AC_TOOLS_DISABLE="1"), capture_output=True, text=True,
+        )
+        self.assertEqual(p_miss_in.returncode, 2, p_miss_in.stdout + p_miss_in.stderr)
+        for disable in ("0", "1"):
+            p_empty_acc = subprocess.run(
+                [sys.executable, str(skill_dir / "scripts/dxf_to_dwg.py"), str(att_dxf), str(self.root / "e_out.dwg")],
+                env=dict(os.environ, AC_TOOLS_BIN=str(ac_tools_bin), AC_TOOLS_DISABLE=disable, ACCORECONSOLE_BIN=""),
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p_empty_acc.returncode, 2, (disable, p_empty_acc.stdout, p_empty_acc.stderr))
+
+        # drawings.py alias guard must reject parent-dir symlink and missing/.. overwriting source.
+        import drawings
+        src_alias = self.root / "SourceCase.dxf"
+        shutil.copyfile(att_dxf, src_alias)
+        dir_link = self.root / "dir_link_alias"
+        dir_link.symlink_to(self.root)
+        r_al1 = drawings.run("msp.add_line((0,0),(9,9))", path=str(src_alias), save_as=str(dir_link / src_alias.name))
+        self.assertFalse(r_al1["ok"], r_al1)
+        r_al2 = drawings.run("msp.add_line((0,0),(9,9))", path=str(src_alias), save_as=str(self.root / "miss_sub" / ".." / src_alias.name))
+        self.assertFalse(r_al2["ok"], r_al2)
 
         sock_path = self.root / "bad_live.sock"
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

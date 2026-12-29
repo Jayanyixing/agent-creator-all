@@ -49,17 +49,20 @@ pub fn expected_dwg_magic(dwg_version: &str) -> Option<&'static str> {
     }
 }
 
-const PRELUDE_MAC: &str = r#"(setvar "FILEDIA" 0)
-(setvar "CMDDIA" 0)
-(setq cad-dir "{gdir}/")
-(setq cad-in  "{gdir}/{inname}")
-(setq cad-out "{gdir}/{outname}")
-(setq cad-save {save})
-(defun cad-emit (s)
-  (setq s (if (= (type s) 'STR) s (vl-princ-to-string s)))
-  (setq s (vl-string-translate (strcat (chr 10) (chr 13)) "  " s))
-  (princ (strcat (chr 10) "CADMCP|" s (chr 10))))
-"#;
+fn format_prelude_mac(gdir: &str, in_name: &str, out_name: &str, save_flag: &str) -> String {
+    format!(
+        "(setvar \"FILEDIA\" 0)\n\
+         (setvar \"CMDDIA\" 0)\n\
+         (setq cad-dir \"{gdir}/\")\n\
+         (setq cad-in  \"{gdir}/{in_name}\")\n\
+         (setq cad-out \"{gdir}/{out_name}\")\n\
+         (setq cad-save {save_flag})\n\
+         (defun cad-emit (s)\n\
+           (setq s (if (= (type s) 'STR) s (vl-princ-to-string s)))\n\
+           (setq s (vl-string-translate (strcat (chr 10) (chr 13)) \"  \" s))\n\
+           (princ (strcat (chr 10) \"CADMCP|\" s (chr 10))))\n"
+    )
+}
 
 const EPILOGUE: &str = r#"
 (if cad-save
@@ -644,6 +647,12 @@ pub fn autocad_run_lisp(code: &str, opts: &RunLispOptions) -> Value {
     if !(1..=MAX_TIMEOUT).contains(&opts.timeout) {
         return json!({"ok":false,"error":"Invalid timeout"});
     }
+    if !opts.input_dwg.is_empty() && is_dir_like_path(&opts.input_dwg) {
+        return json!({
+            "ok": false,
+            "error": format!("Input path is a directory: {}", opts.input_dwg)
+        });
+    }
     if !opts.input_dwg.is_empty()
         && !matches!(
             Path::new(&opts.input_dwg)
@@ -750,11 +759,7 @@ fn run_lisp_in_workdir(accore_bin: &str, code: &str, opts: &RunLispOptions, wdir
     } else {
         "T"
     };
-    let prelude = PRELUDE_MAC
-        .replace("{gdir}", &gdir)
-        .replace("{inname}", &in_name)
-        .replace("{outname}", out_name)
-        .replace("{save}", save_flag);
+    let prelude = format_prelude_mac(&gdir, &in_name, out_name, save_flag);
     let epilogue = EPILOGUE
         .replace("{ver}", &ver_upper)
         .replace("{prec}", DXF_PRECISION);

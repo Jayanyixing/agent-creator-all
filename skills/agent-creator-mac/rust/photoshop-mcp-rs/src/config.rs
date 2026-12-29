@@ -177,16 +177,24 @@ pub fn find_node_binary(override_path: Option<&PathBuf>) -> Option<PathBuf> {
 pub fn find_ac_tools_binary() -> Result<PathBuf, String> {
     if let Ok(explicit) = env::var("AC_TOOLS_BIN") {
         let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if p.is_file() {
-                return Ok(p);
-            }
+        let is_dir_like = trimmed.is_empty()
+            || trimmed.ends_with('/')
+            || trimmed.ends_with("/.")
+            || trimmed.ends_with("/..")
+            || matches!(trimmed, "." | "..");
+        if is_dir_like {
             return Err(format!(
-                "AC_TOOLS_BIN is set to '{}' but the file does not exist",
-                p.display()
+                "AC_TOOLS_BIN is set to an invalid path: '{explicit}'"
             ));
         }
+        let p = PathBuf::from(trimmed);
+        if p.is_file() {
+            return Ok(p);
+        }
+        return Err(format!(
+            "AC_TOOLS_BIN is set to '{}' but the file does not exist",
+            p.display()
+        ));
     }
 
     if let Ok(exe) = env::current_exe() {
