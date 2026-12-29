@@ -609,7 +609,31 @@ impl DxfDocument {
 
         let mut out = Vec::with_capacity(sorted.len());
         for ly in sorted {
-            let br_key = ly.block_record_handle.to_ascii_uppercase();
+            let resolved_br_handle = if !ly.block_record_handle.is_empty() {
+                ly.block_record_handle.clone()
+            } else {
+                let by_layout_ref = (!ly.handle.is_empty())
+                    .then(|| {
+                        self.block_records
+                            .iter()
+                            .find(|br| br.layout_handle.eq_ignore_ascii_case(&ly.handle))
+                            .map(|br| br.handle.clone())
+                    })
+                    .flatten();
+                by_layout_ref
+                    .or_else(|| {
+                        if ly.name.eq_ignore_ascii_case("Model") {
+                            self.block_records
+                                .iter()
+                                .find(|br| br.name.eq_ignore_ascii_case("*Model_Space"))
+                                .map(|br| br.handle.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_default()
+            };
+            let br_key = resolved_br_handle.to_ascii_uppercase();
             let block_name = br_by_handle
                 .get(&br_key)
                 .map(|br| br.name.clone())
@@ -637,12 +661,7 @@ impl DxfDocument {
             } else {
                 None
             };
-            out.push((
-                ly.name.clone(),
-                ly.block_record_handle.clone(),
-                block_name,
-                paper,
-            ));
+            out.push((ly.name.clone(), resolved_br_handle, block_name, paper));
         }
         out
     }

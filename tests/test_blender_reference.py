@@ -478,6 +478,27 @@ def _in_blender(root):
     check.assertTrue(rep_simp["objects"][0]["render_geometry_may_differ"], rep_simp)
     sc_r23.render.use_simplify = False
 
+    # 13. R24 (M4 P2): scene_probe.py must detect viewport/render data resolution divergence on META and CURVE.
+    bpy.ops.object.metaball_add(type="BALL", location=(0, 0, 0))
+    mb_obj = bpy.context.active_object
+    mb_obj.name = "R24Meta"
+    mb_obj.data.resolution = 0.8
+    mb_obj.data.render_resolution = 0.2
+    rep_mb = probe["run"](dict(out=root / "r24_mb", render=False, objects=["R24Meta"]))
+    check.assertTrue(rep_mb["objects"][0]["render_geometry_may_differ"], rep_mb)
+    check.assertIn("data_resolution_divergence", rep_mb["objects"][0])
+
+    bpy.ops.curve.primitive_bezier_circle_add(location=(0, 0, 0))
+    cv_obj = bpy.context.active_object
+    cv_obj.name = "R24Curve"
+    cv_obj.data.resolution_u = 2
+    cv_obj.data.render_resolution_u = 16
+    rep_cv = probe["run"](dict(out=root / "r24_cv", render=False, objects=["R24Curve"]))
+    check.assertTrue(rep_cv["objects"][0]["render_geometry_may_differ"], rep_cv)
+    cv_obj.data.render_resolution_u = 0  # 0 means use viewport resolution_u -> no divergence
+    rep_cv0 = probe["run"](dict(out=root / "r24_cv0", render=False, objects=["R24Curve"]))
+    check.assertFalse(rep_cv0["objects"][0]["render_geometry_may_differ"], rep_cv0)
+
     print("PROBE_OK")
 
 

@@ -788,6 +788,26 @@ class NativeDxfQaTest(unittest.TestCase):
             with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
                 self.cli("passed", "check", ss_dxf, "--rules", ss_rules)
 
+        # R24 (C3 & C4 P2): lone surrogate \U+D800 produces valid JSON (no UnicodeEncodeError) & undefined custom DIMSTYLE is pending in BOTH modes.
+        sur_dxf = self.root / "r24_surrogate_and_dimstyle.dxf"
+        sur_dxf.write_text(
+            "  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1027\n  9\n$INSUNITS\n 70\n4\n  0\nENDSEC\n"
+            "  0\nSECTION\n  2\nENTITIES\n"
+            "  0\nTEXT\n  5\n100\n  8\n0\n 10\n0\n 20\n0\n 40\n10\n  1\nX\\U+D800Y\n"
+            "  0\nDIMENSION\n  5\n201\n  8\n0\n  3\nCUSTOM_MISSING\n 70\n0\n  1\n3000\n 13\n0\n 23\n0\n 33\n0\n 14\n3000\n 24\n0\n 34\n0\n"
+            "  0\nENDSEC\n  0\nEOF\n",
+            encoding="utf-8",
+        )
+        sur_rules = self.root / "r24_sur_rules.json"
+        sur_rules.write_text(json.dumps({"units": 4, "checks": [{"kind": "text", "handle": "100", "expected": "__NO_MATCH__"}]}), encoding="utf-8")
+        dim_rules = self.root / "r24_dim_rules.json"
+        dim_rules.write_text(json.dumps({"units": 4, "checks": [{"kind": "dimension", "handle": "201", "expected": 3000, "tolerance": 0.1}]}), encoding="utf-8")
+        for disable in ("0", "1"):
+            with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                res_sur = self.cli("failed", "check", sur_dxf, "--rules", sur_rules)
+                self.assertEqual(res_sur["findings"][0]["actual"], "X\\U+D800Y", (disable, res_sur))
+                self.cli("pending", "check", sur_dxf, "--rules", dim_rules)
+
         for disable in ("0", "1"):
             with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
                 self.cli("pending", "check", f"{gb_dxf}/", "--rules", gb_rules)

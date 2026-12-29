@@ -202,6 +202,27 @@ def audit_object(obj, depsgraph):
             modifier.show_viewport != modifier.show_render or diff_levels or diff_steps or diff_ocean
         )
         modifiers.append(item)
+    data = getattr(obj, "data", None)
+    data_divergence = {}
+    if data is not None:
+        if obj.type in ("CURVE", "SURFACE", "FONT"):
+            ru = getattr(data, "resolution_u", None)
+            rru = getattr(data, "render_resolution_u", None)
+            if ru is not None and rru is not None and rru > 0 and rru != ru:
+                data_divergence["resolution_u"] = ru
+                data_divergence["render_resolution_u"] = rru
+            if obj.type == "SURFACE":
+                rv = getattr(data, "resolution_v", None)
+                rrv = getattr(data, "render_resolution_v", None)
+                if rv is not None and rrv is not None and rrv > 0 and rrv != rv:
+                    data_divergence["resolution_v"] = rv
+                    data_divergence["render_resolution_v"] = rrv
+        elif obj.type == "META":
+            res = getattr(data, "resolution", None)
+            rres = getattr(data, "render_resolution", None)
+            if res is not None and rres is not None and abs(float(res) - float(rres)) > 1e-9:
+                data_divergence["resolution"] = float(res)
+                data_divergence["render_resolution"] = float(rres)
     result = {
         "name": obj.name_full, "type": obj.type,
         "library": obj.library.filepath if obj.library else None,
@@ -214,8 +235,10 @@ def audit_object(obj, depsgraph):
         "world_determinant": matrix.to_3x3().determinant(),
         "hide_render": obj.hide_render, "hide_viewport": obj.hide_viewport,
         "visible_in_view_layer": obj.visible_get(), "modifiers": modifiers,
-        "render_geometry_may_differ": any(m["viewport_render_divergence"] for m in modifiers),
+        "render_geometry_may_differ": any(m["viewport_render_divergence"] for m in modifiers) or bool(data_divergence),
     }
+    if data_divergence:
+        result["data_resolution_divergence"] = data_divergence
     if obj.type not in MESH_TYPES:
         result["geometry"] = {"status": "not_audited", "reason": "Object type is not supported for mesh conversion."}
         return result

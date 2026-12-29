@@ -114,10 +114,18 @@ def _normalize_path_best_effort(path: Path) -> Path:
                         raise ValueError(f"Cannot resolve symlink '{base}': {exc}") from exc
                     if not canon.is_dir():
                         raise ValueError(f"Not a directory: '{base}'")
+                    try:
+                        os.lstat(canon / "..")
+                    except OSError as exc:
+                        raise ValueError(f"Cannot traverse '{base}': {exc}") from exc
                     base = canon.parent
                 elif not stat.S_ISDIR(st.st_mode):
                     raise ValueError(f"Not a directory: '{base}'")
                 else:
+                    try:
+                        os.lstat(base / "..")
+                    except OSError as exc:
+                        raise ValueError(f"Cannot traverse '{base}': {exc}") from exc
                     base = base.parent
                 continue
             try:

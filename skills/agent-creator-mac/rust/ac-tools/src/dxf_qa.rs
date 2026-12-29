@@ -386,11 +386,14 @@ impl DxfDoc {
         out
     }
 
-    fn dimstyle(&self, name: &str) -> DimStyle {
-        self.dimstyles
-            .get(&name.to_uppercase())
-            .cloned()
-            .unwrap_or_default()
+    fn dimstyle(&self, name: &str) -> Result<DimStyle, String> {
+        if let Some(ds) = self.dimstyles.get(&name.to_lowercase()) {
+            return Ok(ds.clone());
+        }
+        if name.is_empty() || name.eq_ignore_ascii_case("STANDARD") {
+            return Ok(DimStyle::default());
+        }
+        Err(format!("Undefined DIMSTYLE '{name}'"))
     }
 }
 
@@ -1108,7 +1111,7 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
                                             dimalt: ent.i64_group(170)?.unwrap_or(0),
                                             dimlunit: ent.i64_group(277)?.unwrap_or(2),
                                         };
-                                        dimstyles.insert(name.to_uppercase(), ds);
+                                        dimstyles.insert(name.to_lowercase(), ds);
                                     }
                                 }
                             }
@@ -1710,7 +1713,7 @@ fn linear_dimension(
     };
 
     let style_name = entity.str_group(3).unwrap_or("STANDARD");
-    let mut style = doc.dimstyle(style_name);
+    let mut style = doc.dimstyle(style_name)?;
     let overrides = entity.acad_dstyle_overrides()?;
     if let Some(tag) = overrides.get(&144) {
         style.dimlfac = parse_strict_f64(&tag.value)

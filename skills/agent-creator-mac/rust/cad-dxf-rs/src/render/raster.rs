@@ -12,6 +12,48 @@ use crate::dxf::geom::Point2;
 use crate::render::font::draw_text_pixmap;
 use crate::render::scene::{PointPrim, PolygonPrim, PolylinePrim, Scene, TextPrim};
 
+const SCAN_BANDS: usize = 64;
+const MAX_STROKE_CHUNK_SEGS: usize = 512;
+
+/// Estimate scanline active-edge complexity in O(E + SCAN_BANDS) across horizontal bands
+/// so single-vertex bbox spikes cannot dilute dense narrow-strip edge concentrations.
+fn estimate_band_scan_work(
+    canvas_h: f32,
+    pad_y: f32,
+    edges: impl Iterator<Item = (f32, f32)>,
+) -> u64 {
+    let ch = canvas_h.max(1.0);
+    let band_h = (ch / (SCAN_BANDS as f32)).max(1.0);
+    let mut cross_diff = [0i64; SCAN_BANDS + 1];
+    let mut dy_diff = [0.0_f64; SCAN_BANDS + 1];
+    for (ya, yb) in edges {
+        let y_lo = (ya.min(yb) - pad_y).clamp(0.0, ch);
+        let y_hi = (ya.max(yb) + pad_y).clamp(0.0, ch);
+        let dy = f64::from(y_hi - y_lo).max(0.5);
+        let b0 = ((y_lo / band_h) as usize).min(SCAN_BANDS - 1);
+        let b1 = ((y_hi / band_h) as usize).min(SCAN_BANDS - 1);
+        cross_diff[b0] += 1;
+        cross_diff[b1 + 1] -= 1;
+        let share = dy / ((b1 - b0 + 1) as f64);
+        dy_diff[b0] += share;
+        dy_diff[b1 + 1] -= share;
+    }
+    let mut cur_cross = 0i64;
+    let mut cur_dy = 0.0_f64;
+    let mut scan_work = 0.0_f64;
+    for b in 0..SCAN_BANDS {
+        cur_cross += cross_diff[b];
+        cur_dy += dy_diff[b];
+        let c = cur_cross.max(0) as f64;
+        let d = cur_dy.max(0.0);
+        if c > 0.0 {
+            let avg_active = (d / f64::from(band_h)).max(1.0);
+            scan_work += d * (1.0 + avg_active) + c * c * 0.25;
+        }
+    }
+    (scan_work.min(u64::MAX as f64) as u64).max(1)
+}
+
 struct RasterBudget {
     canvas_w: f32,
     canvas_h: f32,
@@ -20,6 +62,7 @@ struct RasterBudget {
     fill_scan_work_left: u64,
     stroke_segs_left: usize,
     stroke_pixels_left: u64,
+    stroke_scan_work_left: u64,
     text_pixels_left: u64,
     texts_left: usize,
     glyphs_left: usize,
@@ -37,6 +80,7 @@ impl RasterBudget {
             fill_scan_work_left: 40_000_000,
             stroke_segs_left: 120_000,
             stroke_pixels_left: 150_000_000,
+            stroke_scan_work_left: 60_000_000,
             text_pixels_left: 80_000_000,
             texts_left: 3_000,
             glyphs_left: 10_000,
@@ -81,7 +125,6 @@ where
         let mut max_x = f32::NEG_INFINITY;
         let mut max_y = f32::NEG_INFINITY;
         let mut poly_edges = 0usize;
-        let mut sum_dy = 0.0_f64;
         for lp in &poly.loops {
             let mapped: Vec<(f32, f32)> = lp
                 .iter()
@@ -102,13 +145,6 @@ where
                 max_x = max_x.max(x);
                 max_y = max_y.max(y);
             }
-            for i in 0..mapped.len() {
-                let a = mapped[i];
-                let b = mapped[(i + 1) % mapped.len()];
-                let y0 = a.1.clamp(0.0, budget.canvas_h);
-                let y1 = b.1.clamp(0.0, budget.canvas_h);
-                sum_dy += f64::from((y1 - y0).abs()).max(0.5);
-            }
             loops_mapped.push(mapped);
         }
         if poly_edges > budget.fill_edges_left {
@@ -123,9 +159,14 @@ where
         let cy0 = min_y.clamp(0.0, budget.canvas_h);
         let cy1 = max_y.clamp(0.0, budget.canvas_h);
         let area = ((((cx1 - cx0).max(1.0) as f64) * ((cy1 - cy0).max(1.0) as f64)) as u64).max(1);
-        let span_y = f64::from((cy1 - cy0).max(1.0));
-        let avg_active = (sum_dy / span_y).max(1.0);
-        let scan_work = ((sum_dy * (1.0 + avg_active)).min(u64::MAX as f64) as u64).max(1);
+        let scan_work = estimate_band_scan_work(
+            budget.canvas_h,
+            0.0,
+            loops_mapped.iter().flat_map(|mapped| {
+                let n = mapped.len();
+                (0..n).map(move |i| (mapped[i].1, mapped[(i + 1) % n].1))
+            }),
+        );
         if budget.fill_pixels_left < area
             || budget.fill_edges_left < poly_edges
             || budget.fill_scan_work_left < scan_work
@@ -196,33 +237,56 @@ where
                 .min(f64::from(budget.canvas_w + budget.canvas_h));
         }
         let stroke_px = (total_len * f64::from(sw)).max(segs as f64) as u64;
-        if let Some(rem) = budget.stroke_pixels_left.checked_sub(stroke_px.max(1)) {
-            budget.stroke_pixels_left = rem;
-            budget.stroke_segs_left -= segs;
-        } else {
+        let close_edge = pl.closed.then(|| (mapped[mapped.len() - 1].1, mapped[0].1));
+        let stroke_scan_work = estimate_band_scan_work(
+            budget.canvas_h,
+            sw,
+            (0..mapped.len() - 1)
+                .map(|i| (mapped[i].1, mapped[i + 1].1))
+                .chain(close_edge),
+        );
+        if budget.stroke_pixels_left < stroke_px.max(1)
+            || budget.stroke_scan_work_left < stroke_scan_work
+        {
             budget.capped = true;
             break;
         }
-        let mut pb = PathBuilder::new();
-        let (x0, y0) = mapped[0];
-        pb.move_to(x0, y0);
-        for &(x, y) in &mapped[1..] {
-            pb.line_to(x, y);
-        }
-        if pl.closed {
-            pb.close();
-        }
-        if let Some(path) = pb.finish() {
-            let mut paint = Paint::default();
-            paint.set_color_rgba8(pl.color[0], pl.color[1], pl.color[2], 255);
-            paint.anti_alias = true;
-            let stroke = Stroke {
-                width: sw,
-                line_cap: LineCap::Round,
-                line_join: LineJoin::Round,
-                ..Stroke::default()
-            };
-            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), clip_mask);
+        budget.stroke_pixels_left -= stroke_px.max(1);
+        budget.stroke_scan_work_left -= stroke_scan_work;
+        budget.stroke_segs_left -= segs;
+
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(pl.color[0], pl.color[1], pl.color[2], 255);
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width: sw,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        // Stroke in bounded chunks so tiny-skia never runs quadratic active-edge
+        // sorts across tens of thousands of segments and deadlines stay responsive.
+        let mut start = 0usize;
+        while start + 1 < mapped.len() {
+            budget.check_deadline()?;
+            let end = (start + MAX_STROKE_CHUNK_SEGS).min(mapped.len() - 1);
+            let mut pb = PathBuilder::new();
+            let (x0, y0) = mapped[start];
+            pb.move_to(x0, y0);
+            for &(x, y) in &mapped[start + 1..=end] {
+                pb.line_to(x, y);
+            }
+            if pl.closed && end == mapped.len() - 1 {
+                if start == 0 {
+                    pb.close();
+                } else {
+                    pb.line_to(mapped[0].0, mapped[0].1);
+                }
+            }
+            if let Some(path) = pb.finish() {
+                pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), clip_mask);
+            }
+            start = end;
         }
     }
 

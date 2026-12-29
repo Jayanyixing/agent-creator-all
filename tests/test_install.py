@@ -235,8 +235,17 @@ from pathlib import Path
 args = sys.argv[1:]
 assert '--locked' in args and '--release' in args
 assert '--message-format=json-render-diagnostics' in args
-crate = Path(args[args.index('--manifest-path') + 1]).parent
-target = Path(args[args.index('--target-dir') + 1])
+def opt(flag):
+    prefix = flag + '='
+    for i, a in enumerate(args):
+        if a == flag:
+            return args[i + 1]
+        if a.startswith(prefix):
+            return a[len(prefix):]
+    raise ValueError(f'{flag!r} is not in list')
+
+crate = Path(opt('--manifest-path')).parent
+target = Path(opt('--target-dir'))
 assert target == Path(os.environ.get('CARGO_TARGET_DIR', crate / 'target'))
 name = args[args.index('--bin') + 1]
 mode = os.environ['TEST_OUTPUT']
@@ -473,3 +482,57 @@ STUB
             self.assertTrue((dash_crate / "dist" / "ac-tools").is_file())
             self.assertFalse((dash_parent / "dist" / "ac-tools").exists())
             self.assertTrue((dash_parent / "-dash_home" / ".local" / "bin" / "ac-tools").is_file())
+
+            # R24 (O1/O2/O3):
+            # 1. APFS case-aliased CODEX_HOME == ~/.CLAUDE must deduplicate to 1 client and keep V1 backup unpoisoned.
+            r24_root = real_td / "r24_out"
+            r24_home = r24_root / "home"
+            r24_state = r24_root / "state"
+            claude_skill = r24_home / ".claude" / "skills" / "agent-creator-mac"
+            claude_skill.mkdir(parents=True)
+            (claude_skill / "SKILL.md").write_text("---\nname: agent-creator-mac\n---\nOLD_V1_MARKER\n", encoding="utf-8")
+            p_case = subprocess.run(
+                ["bash", str(dash_parent / "-dash_repo" / "install.sh")],
+                env=dict(os.environ, HOME=str(r24_home), XDG_STATE_HOME=str(r24_state), CODEX_HOME=str(r24_home / ".CLAUDE")),
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p_case.returncode, 0, p_case.stdout + p_case.stderr)
+            self.assertIn("共同步 1 个客户端", p_case.stdout)
+            case_bks = list((r24_state / "agent-creator-mac" / "backups").glob("*/*/agent-creator-mac/SKILL.md"))
+            self.assertEqual(len(case_bks), 1, case_bks)
+            self.assertIn("OLD_V1_MARKER", case_bks[0].read_text(encoding="utf-8"))
+
+            # 2. XDG_STATE_HOME overlapping $dst or $src must fail closed without destroying backup or polluting $src.
+            p_ov_dst = subprocess.run(
+                ["bash", str(dash_parent / "-dash_repo" / "install.sh"), "--client", "claude"],
+                env=dict(os.environ, HOME=str(r24_home), XDG_STATE_HOME=str(claude_skill / "state")),
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(p_ov_dst.returncode, 0, p_ov_dst.stdout + p_ov_dst.stderr)
+            self.assertIn("备份目录与源目录或目标目录重叠", p_ov_dst.stderr)
+
+            p_ov_src = subprocess.run(
+                ["bash", "../install.sh", "--client", "claude"],
+                cwd=dash_parent / "-dash_repo" / "skills",
+                env=dict(os.environ, HOME=str(r24_home), XDG_STATE_HOME="."),
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(p_ov_src.returncode, 0, p_ov_src.stdout + p_ov_src.stderr)
+            self.assertFalse((dash_parent / "-dash_repo" / "skills" / "agent-creator-mac" / "backups").exists())
+
+            # 3. Relative leading-dash CARGO_TARGET_DIR passes --target-dir=-dash_target cleanly.
+            stub_cargo_arg = stub_bin / "cargo"
+            stub_cargo_arg.write_text(
+                "#!/bin/sh\n"
+                "case \" $* \" in *' --target-dir=-dash_target '*) ;; *) echo 'missing = target-dir' >&2; exit 2 ;; esac\n"
+                f"printf '{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"ac-tools\",\"kind\":[\"bin\"]}},\"executable\":\"{fake_exe}\"}}\\n'\n",
+                encoding="utf-8",
+            )
+            stub_cargo_arg.chmod(0o755)
+            p_td = subprocess.run(
+                ["bash", "--", "-dash_crate/build_and_install.sh"],
+                cwd=dash_parent,
+                env=dict(os.environ, HOME="-dash_home", CARGO_TARGET_DIR="-dash_target", PATH=f"{stub_bin}:{os.environ['PATH']}"),
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p_td.returncode, 0, p_td.stdout + p_td.stderr)

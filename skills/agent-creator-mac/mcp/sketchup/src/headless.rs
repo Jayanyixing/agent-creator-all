@@ -567,22 +567,31 @@ pub(crate) fn normalize_dir_target(dir: &Path) -> Result<PathBuf, String> {
             Component::CurDir => {}
             Component::Normal(part) => {
                 if !cur.as_os_str().is_empty() {
-                    if let Ok(lm) = fs::symlink_metadata(&cur) {
-                        if lm.file_type().is_symlink() {
-                            match fs::metadata(&cur) {
-                                Ok(m) if m.is_dir() => {}
-                                Ok(_) => {
-                                    return Err(format!("Not a directory: '{}'", cur.display()));
+                    match fs::symlink_metadata(&cur) {
+                        Ok(lm) => {
+                            if lm.file_type().is_symlink() {
+                                match fs::metadata(&cur) {
+                                    Ok(m) if m.is_dir() => {}
+                                    Ok(_) => {
+                                        return Err(format!(
+                                            "Not a directory: '{}'",
+                                            cur.display()
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        return Err(format!(
+                                            "Cannot traverse symlink '{}': {e}",
+                                            cur.display()
+                                        ));
+                                    }
                                 }
-                                Err(e) => {
-                                    return Err(format!(
-                                        "Cannot traverse symlink '{}': {e}",
-                                        cur.display()
-                                    ));
-                                }
+                            } else if !lm.is_dir() {
+                                return Err(format!("Not a directory: '{}'", cur.display()));
                             }
-                        } else if !lm.is_dir() {
-                            return Err(format!("Not a directory: '{}'", cur.display()));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(format!("Cannot traverse '{}': {e}", cur.display()));
                         }
                     }
                 }
@@ -599,14 +608,24 @@ pub(crate) fn normalize_dir_target(dir: &Path) -> Result<PathBuf, String> {
                     if !canon.is_dir() {
                         return Err(format!("Not a directory: '{}'", cur.display()));
                     }
+                    fs::symlink_metadata(canon.join(".."))
+                        .map_err(|e| format!("Cannot traverse '{}': {e}", cur.display()))?;
                     cur = canon;
                     cur.pop();
                 }
                 Ok(m) if !m.is_dir() => {
                     return Err(format!("Not a directory: '{}'", cur.display()));
                 }
-                Ok(_) | Err(_) => {
+                Ok(_) => {
+                    fs::symlink_metadata(cur.join(".."))
+                        .map_err(|e| format!("Cannot traverse '{}': {e}", cur.display()))?;
                     cur.pop();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    cur.pop();
+                }
+                Err(e) => {
+                    return Err(format!("Cannot traverse '{}': {e}", cur.display()));
                 }
             },
         }

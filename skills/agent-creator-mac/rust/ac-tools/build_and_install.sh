@@ -19,8 +19,8 @@ echo "Building $bin_name (release)..."
 target_dir="${CARGO_TARGET_DIR:-$dir/target}"
 # Cargo can put the binary under a target triple selected by environment or
 # .cargo/config.toml. The usual release/ directory may contain an older build.
-events="$(cargo build --release --locked --bin "$bin_name" --target-dir "$target_dir" \
-  --manifest-path "$dir/Cargo.toml" --message-format=json-render-diagnostics)"
+events="$(cargo build --release --locked --bin "$bin_name" --target-dir="$target_dir" \
+  --manifest-path="$dir/Cargo.toml" --message-format=json-render-diagnostics)"
 built=""
 while IFS= read -r event; do
   # Cargo build scripts have crate type "bin" but no executable field value.

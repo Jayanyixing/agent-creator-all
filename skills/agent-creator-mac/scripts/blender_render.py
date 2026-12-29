@@ -161,15 +161,28 @@ def _to_f32(val: float) -> float:
     return f
 
 
+def _f32_len(v) -> float:
+    s0 = _to_f32(v[0] * v[0])
+    s1 = _to_f32(v[1] * v[1])
+    s2 = _to_f32(v[2] * v[2])
+    return _to_f32(math.sqrt(_to_f32(_to_f32(s0 + s1) + s2)))
+
+
 def _validate_f32_camera_pose(eye, target, up=(0.0, 0.0, 1.0)) -> None:
     e = tuple(_to_f32(c) for c in eye)
     t = tuple(_to_f32(c) for c in target)
     u = tuple(_to_f32(c) for c in up)
     try:
+        u_len = _f32_len(u)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError("Camera up vector overflows float32 precision") from exc
+    if not math.isfinite(u_len) or u_len < 1e-6:
+        raise ValueError("Camera up vector collapses or overflows in float32 precision")
+    try:
         dx = _to_f32(t[0] - e[0])
         dy = _to_f32(t[1] - e[1])
         dz = _to_f32(t[2] - e[2])
-        dlen = _to_f32(math.sqrt(dx * dx + dy * dy + dz * dz))
+        dlen = _f32_len((dx, dy, dz))
     except (OverflowError, ValueError) as exc:
         raise ValueError(
             "Camera eye and target collapse or overflow in float32 precision; use distinct finite points"
@@ -178,25 +191,27 @@ def _validate_f32_camera_pose(eye, target, up=(0.0, 0.0, 1.0)) -> None:
         raise ValueError(
             "Camera eye and target collapse or overflow in float32 precision; use distinct finite points"
         )
-    fx, fy, fz = dx / dlen, dy / dlen, dz / dlen
+    fx, fy, fz = _to_f32(dx / dlen), _to_f32(dy / dlen), _to_f32(dz / dlen)
 
     def _cross(a, b):
         return (
-            _to_f32(a[1] * b[2] - a[2] * b[1]),
-            _to_f32(a[2] * b[0] - a[0] * b[2]),
-            _to_f32(a[0] * b[1] - a[1] * b[0]),
+            _to_f32(_to_f32(a[1] * b[2]) - _to_f32(a[2] * b[1])),
+            _to_f32(_to_f32(a[2] * b[0]) - _to_f32(a[0] * b[2])),
+            _to_f32(_to_f32(a[0] * b[1]) - _to_f32(a[1] * b[0])),
         )
 
     try:
-        rx, ry, rz = _cross((fx, fy, fz), u)
-        rlen = _to_f32(math.sqrt(rx * rx + ry * ry + rz * rz))
-    except (OverflowError, ValueError):
-        rlen = 0.0
-    if not math.isfinite(rlen) or rlen < 1e-6:
+        r = _cross((fx, fy, fz), u)
+        rlen = _f32_len(r)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError("Camera orientation overflows float32 precision") from exc
+    if not math.isfinite(rlen):
+        raise ValueError("Camera orientation overflows float32 precision")
+    if rlen < 1e-6:
         fallback = (1.0, 0.0, 0.0) if abs(fy) > 0.9 else (0.0, 1.0, 0.0)
         try:
-            rx, ry, rz = _cross((fx, fy, fz), fallback)
-            rlen = _to_f32(math.sqrt(rx * rx + ry * ry + rz * rz))
+            r = _cross((fx, fy, fz), fallback)
+            rlen = _f32_len(r)
         except (OverflowError, ValueError) as exc:
             raise ValueError("Camera orientation overflows or collapses in float32 precision") from exc
     if not math.isfinite(rlen) or rlen < 1e-6:
@@ -278,8 +293,9 @@ def _validate_lights_payload(lights_path: Path) -> list:
     return lights
 
 
-def _check_metadata_files(args, src: Path | None = None):
+def _check_metadata_files(args, src: Path | None = None) -> list:
     # Only automatically discovered OBJ sidecars are optional.
+    incoming_cameras: list = []
     for key in ("cameras", "lights", "sun"):
         path = getattr(args, key)
         if path is not None:
@@ -291,7 +307,7 @@ def _check_metadata_files(args, src: Path | None = None):
             if not path.is_file():
                 raise FileNotFoundError(f"--{key} requires a regular file: {path}")
             if key == "cameras":
-                _validate_cameras_payload(path)
+                incoming_cameras = _validate_cameras_payload(path)
             elif key == "lights":
                 _validate_lights_payload(path)
             elif key == "sun":
@@ -300,7 +316,7 @@ def _check_metadata_files(args, src: Path | None = None):
         if args.cameras is None:
             auto_cams = src.with_name(f"{src.stem}_cameras.json")
             if auto_cams.is_file():
-                _validate_cameras_payload(auto_cams)
+                incoming_cameras = _validate_cameras_payload(auto_cams)
         if args.lights is None:
             auto_lights = src.with_name(f"{src.stem}_lights.json")
             if auto_lights.is_file():
@@ -309,6 +325,58 @@ def _check_metadata_files(args, src: Path | None = None):
             auto_sun = src.with_name(f"{src.stem}_sun.json")
             if auto_sun.is_file():
                 _load_sun_angles(auto_sun, explicit=False)
+    return incoming_cameras
+
+
+def _prevalidate_camera_and_resolution(bpy, args, src, ext: str, live: bool, replace_scene: bool, incoming_cameras: list) -> None:
+    """Validate explicit camera selection and derived render height BEFORE wiping or mutating a live session."""
+    keep_live = (src is None) or (live and not replace_scene)
+    live_cams = (
+        [(o.name, o.get("_su_aspect")) for o in bpy.context.scene.objects if o.type == "CAMERA"]
+        if keep_live
+        else []
+    )
+    inc_cams = [(c["name"], c.get("aspect") or 1.7778) for c in incoming_cameras]
+    eff_aspect = None
+    if args.eye and args.target:
+        eff_aspect = 16.0 / 9.0
+    else:
+        req = args.camera.strip()
+        low = req.lower()
+        if low == "birdseye":
+            eff_aspect = None
+        elif low == "auto":
+            if inc_cams:
+                eff_aspect = inc_cams[0][1]
+            elif keep_live and bpy.context.scene.camera is not None:
+                eff_aspect = bpy.context.scene.camera.get("_su_aspect")
+            elif live_cams:
+                eff_aspect = live_cams[0][1]
+        else:
+            matched = None
+            for candidates in (inc_cams, live_cams):
+                matches = [item for item in candidates if item[0] == req]
+                if not matches:
+                    matches = [item for item in candidates if item[0].casefold() == req.casefold()]
+                if len(matches) > 1:
+                    raise ValueError(f"Ambiguous camera {req!r}: {[n for n, _ in matches]}")
+                if matches:
+                    matched = matches[0]
+                    break
+            if matched is None:
+                if src is None or ext == ".obj":
+                    avail = [n for n, _ in inc_cams] + [n for n, _ in live_cams]
+                    raise ValueError(f"Camera {args.camera!r} not found. Available: {avail}")
+            else:
+                eff_aspect = matched[1]
+    if args.height is None:
+        aspect_val = eff_aspect or (16.0 / 9.0)
+        try:
+            req_h = round(args.width / aspect_val)
+        except (OverflowError, ZeroDivisionError, ValueError) as exc:
+            raise ValueError(f"Camera aspect {aspect_val!r} produces an unrepresentable render height") from exc
+        if not (4 <= req_h <= 65536):
+            raise ValueError(f"Blender cannot represent the requested {args.width} × {req_h} resolution")
 
 
 def _check_no_nondir_parent_traversal(path: Path) -> Path:
@@ -722,7 +790,7 @@ def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False
         src = None
     if src is not None and not src.is_file():
         raise FileNotFoundError(f"Input file not found: {src}")
-    _check_metadata_files(args, src=src)
+    incoming_cameras = _check_metadata_files(args, src=src)
     active = Path(bpy.data.filepath) if live and bpy.data.filepath else None
     _check_outputs(args, src, active)
     if bool(args.eye) != bool(args.target):
@@ -738,6 +806,11 @@ def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False
 
     ext = src.suffix.lower() if src else ""
     is_blend = ext == ".blend"
+    pre_flags = {opt.partition("=")[0] for opt in raw_argv if opt.startswith("--")}
+    pre_sky_flags = {"--sky-strength", "--sun-elevation", "--sun-rotation", "--sun"}
+    pre_preserve_append = live and not replace_scene and pre_flags <= {"--save-blend", "--allow-in-place", "--cameras", "--lights", "--no-sky"} | pre_sky_flags
+    if not args.info and not pre_preserve_append:
+        _prevalidate_camera_and_resolution(bpy, args, src, ext, live, replace_scene, incoming_cameras)
     if live and src and args.info:
         # Inspect external files in their own process, without touching the artist's session.
         proc = subprocess.run(_blender_command(bpy.app.binary_path, [str(src), "--info"]),
@@ -922,12 +995,16 @@ def _tune_obj_materials(materials) -> None:
 def _look_at(obj, eye, target, up, Matrix, Vector) -> None:
     if not all(math.isfinite(c) for vec in (eye, target, up) for c in vec):
         raise ValueError("Camera eye, target, or up overflows float32 precision")
+    if not all(math.isfinite(c) for c in up) or not math.isfinite(up.length) or up.length < 1e-6:
+        raise ValueError("Camera up vector collapses or overflows in float32 precision")
     diff = target - eye
     if not all(math.isfinite(c) for c in diff) or not math.isfinite(diff.length) or diff.length < 1e-6:
         raise ValueError("Camera eye and target collapse or overflow in float32 precision; use distinct finite points")
     f = diff.normalized()
     r = f.cross(up)
-    if not all(math.isfinite(c) for c in r) or not math.isfinite(r.length) or r.length < 1e-6:
+    if not all(math.isfinite(c) for c in r) or not math.isfinite(r.length):
+        raise ValueError("Camera orientation overflows float32 precision")
+    if r.length < 1e-6:
         fallback = Vector((1.0, 0.0, 0.0)) if abs(f.y) > 0.9 else Vector((0.0, 1.0, 0.0))
         r = f.cross(fallback)
     if not all(math.isfinite(c) for c in r) or not math.isfinite(r.length) or r.length < 1e-6:

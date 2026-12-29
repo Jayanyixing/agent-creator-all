@@ -16,13 +16,24 @@ from pathlib import Path
 
 try:
     import ezdxf
-    from ezdxf.lldxf.encoding import decode_dxf_unicode
     from ezdxf.lldxf.types import TYPE_TABLE
     from ezdxf.tools.text import plain_mtext, plain_text
     from ezdxf.lldxf.tagwriter import TagCollector
 except ImportError:  # pragma: no cover
     ezdxf = None  # type: ignore[assignment]
     TagCollector = None  # type: ignore[assignment]
+
+_DXF_UNICODE_RE = re.compile(r"\\U\+([0-9A-Fa-f]{4})")
+
+
+def _safe_decode_dxf_unicode(raw: str) -> str:
+    """Decode valid DXF \\U+XXXX escapes while leaving lone UTF-16 surrogates literal."""
+    def _sub(match: re.Match[str]) -> str:
+        cp = int(match.group(1), 16)
+        if 0xD800 <= cp <= 0xDFFF:
+            return match.group(0)
+        return chr(cp)
+    return _DXF_UNICODE_RE.sub(_sub, raw)
 
 
 def _find_ac_tools() -> Path | None:
@@ -463,7 +474,7 @@ def run_rules(doc, contract, findings):
             checked_fields(rule, ("kind", "expected", "type", "layer"))
             if not all(isinstance(rule[k], str) and rule[k] for k in ("type", "layer")) or type(expected) is not int or not (0 <= expected <= I64_MAX):
                 raise ValueError("count requires a type, layer and nonnegative integer")
-            actual = sum(e.dxftype() == rule["type"].upper() and decode_dxf_unicode(e.dxf.layer).casefold() == rule["layer"].casefold() for e in model)
+            actual = sum(e.dxftype() == rule["type"].upper() and _safe_decode_dxf_unicode(e.dxf.layer).casefold() == rule["layer"].casefold() for e in model)
             ok = actual == expected
         elif kind in ("length", "dimension", "closed", "endpoints", "radius", "text"):
             exact = kind in ("closed", "text")
@@ -500,7 +511,7 @@ def run_rules(doc, contract, findings):
                     actual = [[finite(c) for c in p] for p in (entity.dxf.start, entity.dxf.end)]
                 elif kind == "text" and dtype in ("TEXT", "MTEXT"):
                     decode = plain_mtext if dtype == "MTEXT" else plain_text
-                    actual = decode(decode_dxf_unicode(entity.text if dtype == "MTEXT" else entity.dxf.text))
+                    actual = decode(_safe_decode_dxf_unicode(entity.text if dtype == "MTEXT" else entity.dxf.text))
                 elif kind == "dimension" and dtype == "DIMENSION":
                     actual, display_ok = linear_dimension(entity, rule["tolerance"])
                     item["manual_text_consistent"] = display_ok

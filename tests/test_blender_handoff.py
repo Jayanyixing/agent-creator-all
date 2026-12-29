@@ -970,6 +970,29 @@ def _in_blender(root):
         check.assertEqual(bpy.context.scene.render.engine, "BLENDER_EEVEE")
         check.assertEqual(bpy.context.scene.eevee.taa_render_samples, 11)
 
+    # R24 (M2/M3): float32 squared-sum overflow (2e19 diff & 2e19 up), extreme camera aspect,
+    # and missing explicit camera on OBJ/live sidecar must all fail BEFORE wiping or mutating live scene.
+    f32_sq_cams = root / "r24_sq_cams.json"
+    f32_sq_cams.write_text(json.dumps([{"name": "HugeCam", "eye": [2e22, 0, 0], "target": [0, 0, 0]}]), encoding="utf-8")
+    f32_up_cams = root / "r24_up_cams.json"
+    f32_up_cams.write_text(json.dumps([{"name": "HugeUp", "eye": [0, -5000, 2000], "target": [0, 0, 0], "up": [0, 0, 2e19]}]), encoding="utf-8")
+    bad_asp_cams = root / "r24_asp_cams.json"
+    bad_asp_cams.write_text(json.dumps([{"name": "AspCam", "eye": [0, -5000, 2000], "target": [0, 0, 0], "aspect": 1e-10}]), encoding="utf-8")
+    good_r24_cams = root / "r24_good_cams.json"
+    good_r24_cams.write_text(json.dumps([{"name": "CamA", "eye": [0, -5000, 2000], "target": [0, 0, 0]}]), encoding="utf-8")
+    for src_in, repl, kw in (
+        (tile, True, {"eye": "2e19,0,0", "target": "0,0,0", "output": root / "r24_1.png", "width": 64}),
+        (tile, True, {"cameras": f32_sq_cams, "output": root / "r24_2.png", "width": 64}),
+        (tile, True, {"cameras": f32_up_cams, "output": root / "r24_3.png", "width": 64}),
+        (tile, True, {"cameras": bad_asp_cams, "output": root / "r24_4.png", "width": 64}),
+        (tile, True, {"camera": "NoSuchCam", "output": root / "r24_5.png", "width": 64}),
+        (None, False, {"cameras": good_r24_cams, "camera": "NoSuchCam", "output": root / "r24_6.png", "width": 64}),
+    ):
+        with check.assertRaises(ValueError):
+            br.run(src_in, replace_scene=repl, **kw)
+        check.assertEqual([o.name for o in bpy.context.scene.objects], ["R23Guard"])
+        check.assertEqual(bpy.context.scene.world.name, "R23ArtistWorld")
+
     print("HANDOFF_OK")
 
 

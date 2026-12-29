@@ -1605,3 +1605,47 @@ raise ValueError('drawing failed')
         sum_no = json.loads(subprocess.run([str(CAD_DXF_BIN), "summary", str(no_obj_330)], capture_output=True, text=True, check=True).stdout)
         self.assertEqual(sum_no["total_entities"], 1, sum_no)
         self.assertEqual(sum_no["layouts"], [], sum_no)
+
+        # R24 CAD checks:
+        # 1. C1/C2: 40k-vertex crisscrossing LWPOLYLINE & 40k-vertex narrow-strip-with-spike solid HATCH cap quickly.
+        zz_pl = self.root / "r24_zz_poly.dxf"
+        pl_n = 40000
+        pl_p = [f"0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n5\nP1\n8\n0\n90\n{pl_n}\n70\n0\n"]
+        for i in range(pl_n):
+            x = 500.0 + ((i * 7919) % 200) * 0.1 * (1 if i % 2 == 0 else -1)
+            y = 700.0 if (i % 2) else 0.0
+            pl_p.append(f"10\n{x:.2f}\n20\n{y:.1f}\n")
+        pl_p.append("0\nENDSEC\n0\nEOF\n")
+        zz_pl.write_text("".join(pl_p), encoding="utf-8")
+        res_zzpl = json.loads(subprocess.run([str(CAD_DXF_BIN), "preview", str(zz_pl), str(self.root / "r24_zzpl.png")], capture_output=True, text=True, check=True, timeout=5).stdout)
+        self.assertTrue(res_zzpl.get("incomplete"), res_zzpl)
+
+        spike_h = self.root / "r24_hatch_spike.dxf"
+        sh_n = 40000
+        sh_p = [f"0\nSECTION\n2\nENTITIES\n0\nHATCH\n5\nH1\n8\n0\n2\nSOLID\n70\n1\n71\n0\n91\n1\n92\n2\n72\n0\n73\n1\n93\n{sh_n + 2}\n"]
+        for i in range(sh_n):
+            x = (1000.0 - i / sh_n * 1000.0) if (i % 2 == 0) else (i / sh_n * 1000.0)
+            y = 1.5 if (i % 2) else 0.0
+            sh_p.append(f"10\n{x:.3f}\n20\n{y:.2f}\n")
+        sh_p.append("10\n1000.0\n20\n1000.0\n10\n0.0\n20\n1000.0\n97\n0\n75\n0\n76\n1\n0\nENDSEC\n0\nEOF\n")
+        spike_h.write_text("".join(sh_p), encoding="utf-8")
+        res_sh = json.loads(subprocess.run([str(CAD_DXF_BIN), "preview", str(spike_h), str(self.root / "r24_sh.png")], capture_output=True, text=True, check=True, timeout=5).stdout)
+        self.assertTrue(res_sh.get("incomplete"), res_sh)
+
+        # 2. C5: OBJECTS/LAYOUT present with Model LAYOUT omitting 330 still resolves *Model_Space from BLOCK_RECORD.
+        no_m330 = self.root / "r24_model_layout_no330.dxf"
+        no_m330.write_text(
+            "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n"
+            "0\nBLOCK_RECORD\n5\n1F\n2\n*Model_Space\n340\n20\n"
+            "0\nBLOCK_RECORD\n5\n1B\n2\n*Paper_Space\n340\n21\n0\nENDTAB\n0\nENDSEC\n"
+            "0\nSECTION\n2\nENTITIES\n"
+            "0\nLINE\n5\n100\n330\n1F\n67\n1\n8\n0\n10\n0\n20\n0\n11\n100\n21\n0\n"
+            "0\nENDSEC\n0\nSECTION\n2\nOBJECTS\n"
+            "0\nLAYOUT\n5\n20\n100\nAcDbLayout\n1\nModel\n71\n0\n"
+            "0\nLAYOUT\n5\n21\n100\nAcDbLayout\n1\nLayout1\n71\n1\n330\n1B\n"
+            "0\nENDSEC\n0\nEOF\n",
+            encoding="utf-8",
+        )
+        sum_nm = json.loads(subprocess.run([str(CAD_DXF_BIN), "summary", str(no_m330)], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(sum_nm["total_entities"], 1, sum_nm)
+        self.assertEqual(sum_nm["layouts"][0]["entity_count"], 0, sum_nm)

@@ -561,6 +561,23 @@ class SkpAuditTest(unittest.TestCase):
                 self.assertFalse(rep_empty["ok"], rep_empty)
                 self.assertIn("expected_version", [c["code"] for c in rep_empty["checks"] if c["status"] == "FAIL"])
 
+                # 6. R24 (M1 P1): chmod 000 `<no_access>/../out.png` & `<symlink>/../out.png` rejected in BOTH modes.
+                no_acc = root / f"r24_noacc_{force_py}"
+                no_acc.mkdir()
+                sym_no_acc = root / f"r24_sym_noacc_{force_py}"
+                sym_no_acc.symlink_to(no_acc)
+                no_acc.chmod(0o000)
+                try:
+                    for bad_thumb in (no_acc / ".." / f"esc_dir_{force_py}.png", sym_no_acc / ".." / f"esc_sym_{force_py}.png"):
+                        pr_na = subprocess.run(
+                            [sys.executable, str(SCRIPT), str(skp), "--min-bytes", "64", "--extract-thumbnail", str(bad_thumb)],
+                            env=env, capture_output=True, text=True, timeout=10,
+                        )
+                        self.assertEqual(pr_na.returncode, 2, (force_py, bad_thumb, pr_na.stdout, pr_na.stderr))
+                        self.assertFalse((root / bad_thumb.name).exists())
+                finally:
+                    no_acc.chmod(0o755)
+
 
 if __name__ == "__main__":
     unittest.main()
