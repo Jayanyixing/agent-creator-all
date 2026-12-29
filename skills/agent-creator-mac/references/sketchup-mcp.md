@@ -3,7 +3,7 @@
 在 macOS 上通过技能内置的原生 **Rust 双引擎 MCP**（[mcp/sketchup/](../mcp/sketchup/)，`sketchup-mcp-rs v2.0.0`，安装至 `~/.local/bin/sketchup-mcp-rs`）统一操作 SketchUp：
 
 1. **无头引擎**。`skp_headless_*` 通过本地 `SketchUpAPI.framework` 读取磁盘模型，可查询、检索、审计、导出 OBJ 或另存旧版，无需打开 SketchUp 桌面。正式验收用 `skp_headless_info` 或 `audit --verify-sdk` 核实模型能否重新打开。
-2. **桌面实时引擎（`127.0.0.1:9876`）**：懒加载对接上游 [2ez4gcx/sketchup-mcp](https://github.com/2ez4gcx/sketchup-mcp)（推荐 **v1.10.0+**，带 `token_<port>.txt` 鉴权）+ 12 项高频建筑增强工具（结构树、实体检索、构件深查、百场景过滤与无动画切换、自由相机/局部聚焦、标签显隐、日照时刻读写、批量多视角 JPEG/PNG 截图、材质贴图/清子面、反面修复与无弹窗导 CAD）。仅调用 `skp_headless_*` 时**不会拉起 Node 或连接桌面端**；设置 `SKETCHUP_MCP_ENHANCED=0` 可回退到上游原版。
+2. **桌面实时引擎**。默认零 Node，Rust 通过 `127.0.0.1:9876` 按行收发 JSON。40 项基础工具与 12 项增强工具共用同一连接实现。磁盘工具与清单查询不会连接 SketchUp。保留 1.10.0 的输入 Schema、标签与工程量规则、场景、渲染包和网页漫游功能。
 
 ---
 
@@ -14,13 +14,19 @@
    bash "$skill_dir/mcp/sketchup/build_and_install.sh"
    ```
    产物自动安装到 `~/.local/bin/sketchup-mcp-rs` 与 `$skill_dir/mcp/sketchup/dist/sketchup-mcp-rs`。运行时自动探测最新年份 `/Applications/SketchUp YYYY/.../SketchUpAPI.framework/SketchUpAPI`（可用环境变量 `SKETCHUP_API_FRAMEWORK` 覆盖）。
-2. **安装上游桌面桥接（仅桌面实时编辑需要，v1.10.0+）**：从 [2ez4gcx/sketchup-mcp Releases](https://github.com/2ez4gcx/sketchup-mcp/releases) 解包 `.mcpb` 至 `~/.local/share/sketchup-mcp/`，调用 `install_sketchup_bridge`（或手动安装同版 `su_mcp-*.rbz`）并重启 SketchUp，确认 **Extensions → SU MCP Bridge → Status** 为最新版且开启 `Require access token`。
-3. **注册客户端 MCP**：将各客户端的 `sketchup` MCP `command` 直接指向 `/Users/<user>/.local/bin/sketchup-mcp-rs`（详见[客户端配置](client-setup.md#mcp-注册)），配置 `SKETCHUP_MCP_TIMEOUT=600` 与 `SKETCHUP_MCP_UPSTREAM=~/.local/share/sketchup-mcp/server/index.mjs`。
+2. 桌面模式使用随附的 [SU MCP Bridge 1.10.0](../mcp/sketchup/assets/bridge/)。先通过 `install_sketchup_bridge(dry_run=true)` 核对目录，再根据需要安装。也可用扩展管理器安装 [su_mcp.rbz](../mcp/sketchup/assets/bridge/su_mcp.rbz)。更新后重启 SketchUp，在 Extensions → SU MCP Bridge → Status 检查版本，保持令牌验证启用。
+3. [注册客户端](client-setup.md#mcp-注册)时运行 `~/.local/bin/sketchup-mcp-rs`。可用 `SKETCHUP_MCP_HOST`、`SKETCHUP_MCP_PORT`、`SKETCHUP_MCP_TIMEOUT` 覆盖默认地址、端口和 120 秒超时。对本机桥接，令牌失效时会查找安装目录内对应端口的令牌。只有桥在执行前明确拒绝令牌时才允许重新认证。请求发出后超时或丢失回执，先查实际状态，不自动重复写入或撤销。
 4. **开工连接检查**：
    - **纯查图/审计/转存/导出 OBJ**：直接调 `skp_headless_info` / `skp_headless_scenes` / `skp_headless_find` / `skp_headless_export_obj` / `skp_headless_save_version`，**不需要先开桌面 SketchUp**。
    - **需要桌面交互建模或视口截图**：未打开 SketchUp 时调用 `ensure_sketchup(path="/abs/target.skp")` 直接拉起本机最新版 SketchUp 打开目标文件并等待 `9876` 端口就绪；随后调用 `ping` 与 `model_info` 核对版本、完整路径与 `modified` 状态。
 
 ---
+
+### 客户端处理与兼容方式
+
+- 原生程序内置工具定义和桥接资产。Rust 负责 TCP、参数校验、标签、输出与回滚。室内算量、模型与设计检查、家具布置及平立面符号复用 [SketchUp MCP 的 MIT 计算规则](../mcp/sketchup/assets/LICENSE)，在进程内用系统 JavaScriptCore 按需计算，无需 Node 服务或网络下载。
+- 显式设 `SKETCHUP_MCP_NATIVE_BRIDGE=1` 强制原生。仅设置 `SKETCHUP_MCP_UPSTREAM` 才启用旧 Node 代理。两种模式均可设 `SKETCHUP_MCP_ENHANCED=0` 只使用基础接口。设置 `SKETCHUP_MCP_RUN_RUBY=0` 时不暴露 `run_ruby`，需要执行 Ruby 的增强操作也会报告不可用。
+- 本机 release 版从启动到列出 60 个工具的 11 轮中位数从 195.2 ms 降至 13.9 ms。测试使用独立随机端口模拟桥，未计真实模型计算耗时。
 
 ## 2. 无头引擎工具与 CLI 速查（`skp_headless_*`，零桌面依赖）
 

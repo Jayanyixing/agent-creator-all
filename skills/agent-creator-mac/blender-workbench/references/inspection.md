@@ -68,10 +68,10 @@ Probe pixels use a top-left origin and continuous image-edge coordinates, `x=ndc
 
 ## Compare a reference and a render
 
-`compare.py` uses `uv` and inline pinned NumPy, OpenCV and Pillow dependencies. The first run may download them; subsequent runs reuse the cache.
+Use `ac-tools img-compare` directly or the Python 3 wrapper with the same arguments. The wrapper looks for an executable in `AC_TOOLS_BIN`, then `~/.local/bin/ac-tools`, then `rust/ac-tools/dist/ac-tools` under the parent skill. It needs only the Python standard library. The native command reads PNG, JPEG, BMP, GIF, TIFF and WebP. Each source and the fitted comparison canvas must fit within 100 million pixels.
 
 ```sh
-uv run --python 3.12 "$WORKBENCH/scripts/compare.py" \
+python3 "$WORKBENCH/scripts/compare.py" \
   --reference reference.png --candidate review/capture-01/00-Camera_Reference.png \
   --out review/compare-01
 ```
@@ -91,9 +91,9 @@ Save this as `comparison.json` and add `--spec comparison.json`. The orange HSV 
 
 - Mask paths resolve relative to the spec; each mask must match its original image dimensions. Grayscale values above 127 are foreground.
 - Alpha above 127 is foreground. Explicit `alpha:true` trusts that channel even if the entire image is opaque.
-- OpenCV HSV uses H=0..179 and S/V=0..255. Bounds are inclusive, lower must not exceed upper, and hue wrapping is unsupported. Fully transparent pixels are excluded.
+- OpenCV HSV uses H=0..179 and S/V=0..255. Bounds are inclusive, lower must not exceed upper, and hue wrapping is unsupported. Only pixels with alpha above 127 are included.
 - Region rectangles are normalized `[x0,y0,x1,y1]` in each original image. They inherit that side's global mask, or accept independent `reference`/`candidate` selectors. Use matching views so a common rectangle identifies the intended feature.
-- Region counts describe segmented **2D connected components and enclosed background holes**, excluding areas below `min_component_area` (default 4 comparison pixels). They do not prove mesh hole counts. Cropping a shape can change its apparent topology.
+- Region counts describe segmented **8-connected foreground components and 4-connected enclosed background holes**, excluding areas below `min_component_area` (default 4 comparison pixels). They do not prove mesh hole counts. Cropping a shape can change its apparent topology.
 - Landmarks use original image pixel coordinates. Deltas are candidate minus reference. Names are labels supplied by the agent, not automatically discovered semantic features.
 
 ## Alignment, outputs and interpretation
@@ -101,6 +101,8 @@ Save this as `comparison.json` and add `--spec comparison.json`. The orange HSV 
 Different image dimensions require an explicit `--fit pad` or `--fit reference`. `pad` preserves original pixels at the top-left of a larger common canvas. `reference` resizes the candidate to the reference dimensions and can distort aspect ratio; prefer matching render resolution or an intentional common canvas when measuring shape.
 
 `--align bbox` additionally fits the candidate foreground bounding box using **uniform scale and translation**. The report retains `raw` statistics and adds `aligned` statistics plus the affine transform. Raw means before bbox alignment, but after any explicit dimension fitting. This removes framing/scale discrepancies; it does not calibrate a camera or prove perspective agreement. Keep the reference and evaluation settings fixed across model revisions.
+
+The contour distance pools nearest Euclidean distances in both directions, with each boundary pixel counted once per side. The mean and interpolated 95th percentile are in comparison-canvas pixels.
 
 Each successful comparison emits strict JSON to stdout and writes:
 
@@ -112,7 +114,7 @@ Inspect the visual evidence before trusting numbers. Empty masks are explicit di
 
 Prefer a fresh output directory for every revision. The probe rejects an existing directory unless `overwrite:true`/`--overwrite`; comparison rejects existing named artifacts unless `--overwrite`. Explicit overwrite replaces matching artifacts and can leave older unrelated files, so a fresh directory provides cleaner evidence. The comparator additionally rejects output paths, including hard links, that would replace any input image, mask or spec. Input images are read only.
 
-For argument discovery, use `uv run --python 3.12 "$WORKBENCH/scripts/compare.py" --help` or `"$BLENDER" -b --python-exit-code 1 --python "$WORKBENCH/scripts/scene_probe.py" -- --help`. Keep `--python-exit-code 1` before Blender's `--python` so a script failure produces a failing shell exit status. Compare runtime errors exit 2 with JSON on stderr; CLI syntax errors use argparse output.
+For argument discovery, use `python3 "$WORKBENCH/scripts/compare.py" --help` or `"$BLENDER" -b --python-exit-code 1 --python "$WORKBENCH/scripts/scene_probe.py" -- --help`. Keep `--python-exit-code 1` before Blender's `--python` so a script failure produces a failing shell exit status. Invalid arguments and comparison errors exit 2 with JSON on stderr.
 
 ## Primary references
 
@@ -120,4 +122,3 @@ For argument discovery, use `uv run --python 3.12 "$WORKBENCH/scripts/compare.py
 - [Blender camera projection](https://docs.blender.org/api/current/bpy_extras.object_utils.html#bpy_extras.object_utils.world_to_camera_view): normalized camera coordinates.
 - [Blender command-line arguments](https://docs.blender.org/manual/en/latest/advanced/command_line/arguments.html): background mode and Python execution.
 - [OpenCV structural analysis](https://docs.opencv.org/4.x/d3/dc0/group__imgproc__shape.html): contours and connected components.
-- [uv scripts](https://docs.astral.sh/uv/guides/scripts/): inline dependencies and isolated execution.

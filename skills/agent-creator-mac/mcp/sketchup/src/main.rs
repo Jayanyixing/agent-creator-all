@@ -1,9 +1,14 @@
 //! `sketchup-mcp-rs` — Native macOS Rust SketchUp Headless + Desktop Dual-Engine MCP Server & CLI.
 
+mod bridge;
+mod calculations;
 mod ffi;
 mod headless;
 mod mcp;
+mod native;
+mod native_exports;
 mod ruby_ops;
+mod tags;
 mod tools;
 mod version;
 
@@ -24,7 +29,8 @@ fn print_help() {
         "sketchup-mcp-rs {SERVER_VERSION} — Rust SketchUp Headless (SketchUpAPI.framework) + Desktop Dual-Engine MCP\n\
 \n\
 USAGE:\n\
-  sketchup-mcp-rs [--mcp] [--upstream <index.mjs>]     Run unified MCP stdio server (default)\n\
+  sketchup-mcp-rs [--mcp]           Run MCP over stdio. Desktop defaults to direct Ruby TCP.\n\
+  SKETCHUP_MCP_UPSTREAM=<index.mjs> opts into the Node compatibility proxy. SKETCHUP_MCP_NATIVE_BRIDGE=1 overrides it.\n\
   sketchup-mcp-rs audit <file.skp> [--expected-version V] [--min-bytes N] [--require-thumbnail] [--verify-sdk] [--extract-thumbnail PATH [--overwrite]]\n\
   sketchup-mcp-rs info <file.skp> [--expected-version V] [--require-thumbnail] [--no-verify-sdk] [--bypass-cache]\n\
   sketchup-mcp-rs extract-thumbnail <file.skp> <out.png> [--overwrite]\n\
@@ -408,6 +414,13 @@ fn main() -> ExitCode {
                     _ => {}
                 }
                 i += 1;
+            }
+            if upstream.is_some()
+                && bridge::setting("SKETCHUP_MCP_UPSTREAM").is_none()
+                && bridge::setting("SKETCHUP_MCP_NATIVE_BRIDGE").as_deref() != Some("1")
+            {
+                eprintln!("--upstream requires explicit SKETCHUP_MCP_UPSTREAM for the Node compatibility proxy");
+                return ExitCode::from(2);
             }
             let cfg = McpConfig::resolve(upstream);
             match run_mcp_stdio(cfg) {

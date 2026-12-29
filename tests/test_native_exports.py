@@ -1,0 +1,333 @@
+"""Offline fixtures only. Do not use an installed SketchUp, Node, or a user's home directory."""
+from __future__ import annotations
+
+import http.client
+import json
+import os
+from pathlib import Path
+import socketserver
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import uuid
+import zipfile
+from urllib.parse import urlsplit
+
+from rust_checks import CARGO, build_binary
+from test_sketchup_mcp import _McpSession
+
+ASSETS = Path(__file__).resolve().parents[1] / "skills/agent-creator-mac/mcp/sketchup/assets"
+
+
+def _reply(cmd, params, home):
+    folder = Path(params["folder"]).resolve()
+    if home not in folder.parents:
+        raise ValueError("mock export outside test root")
+    folder.mkdir(exist_ok=True, parents=True)
+    cameras = [dict(name="Hall", eye=[1500, 2500, 1650], target=[0, 0, 1100], fov=40, perspective=True),
+               dict(name="Plan", eye=[0, 0, 1270000], target=[0, 0, 0], height_mm=2000, perspective=False)]
+    lights = [dict(name="Lamp", tag="LT-01", center=[400, 600, 2200], bottom=2150, plan_size=[600, 80], yaw=90)]
+    common = dict(folder=str(folder), cameras=cameras, lights=lights, missing_scenes=["Missing"])
+    if cmd == "export_for_render":
+        stem = params.get("name", "House")
+        obj = folder / (stem + ".obj")
+        mtl = folder / (stem + ".mtl")
+        obj.write_text(f"mtllib {mtl.name}\nv 0 0 0\nv 1 0 0\nv 0 0 -1\nusemtl Clay\nf 1 2 3\n")
+        mtl.write_text("newmtl Clay\nKd 0.7 0.5 0.4\n")
+        (folder / stem).mkdir(exist_ok=True)
+        (folder / stem / "clay.jpg").write_bytes(b"fixture texture")
+        return dict(common, name=stem, units="m", up_axis="Y", obj=str(obj), mtl=str(mtl),
+                    faces_given_inherited_material=3)
+    if cmd != "export_web_walk":
+        raise ValueError("unexpected bridge command: " + cmd)
+    model = folder / "model"
+    (model / "tex").mkdir(parents=True, exist_ok=True)
+    (model / "scene.bin").write_bytes(b"demo")
+    (model / "scene.gltf").write_text('{"asset":{"version":"2.0"},"buffers":[{"uri":"scene.bin","byteLength":4}]}')
+    return dict(common, title="House", gltf=str(model / "scene.gltf"), sun=[.5, -.125, .75], north_angle=14,
+                rooms=[dict(name="Phòng khách", min=[1000, -1000, 0], max=[3000, 5000, 2400])],
+                stats=dict(triangles_drawn=200001, draw_calls=301, largest_texture_px=4096,
+                           texture_bytes=44 * 1048576, bin_bytes=4, min_m=[0, 0, -2], max_m=[1, 1, 2],
+                           lightmap=dict(size=params["lightmap_size"]) if params.get("lightmap") else None),
+                heavy_components=[dict(component="Chair", triangles=20000, placements=6)])
+
+
+@unittest.skipUnless(CARGO, "requires Rust")
+class NativeExportTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.binary = build_binary("sketchup-mcp-rs")
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+        self.calls = []
+        self.blender = self.home / "fake blender"
+        home, calls = self.home, self.calls
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self):
+                req = json.loads(self.rfile.readline())
+                calls.append((req["cmd"], req["params"]))
+                try:
+                    result = _reply(req["cmd"], req["params"], home)
+                    reply = dict(id=req["id"], ok=True, result=result)
+                except Exception as exc:
+                    reply = dict(id=req["id"], ok=False, error=str(exc))
+                self.wfile.write((json.dumps(reply) + "\n").encode())
+
+        server = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        port = server.server_address[1]
+        self.assertNotEqual(port, 9876)
+        thread = threading.Thread(target=server.serve_forever, args=(.02,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 1)
+        self.addCleanup(server.shutdown)
+        env = dict(HOME=str(home), TMPDIR=str(home), PATH="/usr/bin:/bin", SKETCHUP_MCP_HOST="127.0.0.1",
+                   SKETCHUP_MCP_PORT=str(port), SKETCHUP_MCP_NATIVE_BRIDGE="1", SKETCHUP_MCP_TIMEOUT="5",
+                   SKETCHUP_MCP_UPSTREAM=str(home / "missing.mjs"), SKETCHUP_MCP_NODE=str(home / "missing-node"),
+                   SKETCHUP_MCP_BLENDER=str(self.blender))
+        self.env = env
+        self.start_session()
+
+    def start_session(self, **overrides):
+        self.mcp = _McpSession(self.binary, env=dict(self.env, **overrides), timeout=12)
+        self.addCleanup(self.mcp.close)
+        self.mcp.request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        self.request_id = 1
+
+    def call(self, tool, *, error=False, **args):
+        self.request_id += 1
+        reply = self.mcp.request({"jsonrpc": "2.0", "id": self.request_id, "method": "tools/call",
+                                  "params": {"name": tool, "arguments": args}})
+        result = reply["result"]
+        self.assertEqual(result.get("isError", False), error, reply)
+        text = result["content"][0]["text"]
+        return text if error else json.loads(text)
+
+    def test_install_dry_run_update_unchanged(self):
+        root = self.home / "Library/Application Support"
+        plugins = root / "SketchUp 2026/SketchUp/Plugins"
+        plugins.parents[1].mkdir(parents=True)
+        (root / "SketchUp 20xx").mkdir()
+        dry = self.call("install_sketchup_bridge", versions=["2026", "2023"], dry_run=True)
+        self.assertEqual([r["status"] for r in dry["results"]], ["would_install", "skipped"])
+        self.assertFalse(plugins.exists())
+        reply = self.call("install_sketchup_bridge")
+        self.assertEqual([r["status"] for r in reply["results"]], ["installed"])
+        with zipfile.ZipFile(reply["rbz_path"]) as zf:
+            for name in ("su_mcp.rb", "su_mcp/main.rb"):
+                expected = (ASSETS / "bridge" / name).read_bytes()
+                self.assertEqual((plugins / name).read_bytes(), expected)
+                self.assertEqual(zf.read(name), expected)
+            self.assertEqual(zf.read("su_mcp/LICENSE"), (ASSETS / "LICENSE").read_bytes())
+        token = plugins / "su_mcp/token_test.txt"
+        token.write_text("unchanged")
+        self.assertEqual(self.call("install_sketchup_bridge")["results"][0]["status"], "unchanged")
+        (plugins / "su_mcp.rb").write_text("old")
+        self.assertEqual(self.call("install_sketchup_bridge", dry_run=True)["results"][0]["status"], "would_update")
+        self.assertEqual(self.call("install_sketchup_bridge")["results"][0]["status"], "updated")
+        self.assertEqual(token.read_text(), "unchanged")
+        self.assertEqual(self.calls, [])
+
+    def test_install_rejects_redirected_paths_and_links(self):
+        root = self.home / "Library/Application Support"
+        plugins = root / "SketchUp 2026/SketchUp/Plugins"
+        outside = self.home / "unrelated"
+        outside.mkdir()
+        plugins.parent.mkdir(parents=True)
+        plugins.symlink_to(outside, target_is_directory=True)
+        self.assertEqual(self.call("install_sketchup_bridge")["results"][0]["status"], "error")
+        self.assertEqual(list(outside.iterdir()), [])
+        plugins.unlink()
+        plugins.mkdir()
+        original = outside / "original"
+        original.write_text("keep")
+        (plugins / "su_mcp.rb").symlink_to(original)
+        self.assertEqual(self.call("install_sketchup_bridge")["results"][0]["status"], "error")
+        self.assertEqual(original.read_text(), "keep")
+        self.assertFalse((plugins / "su_mcp").exists())
+        self.call("install_sketchup_bridge", versions=["../../"], error=True)
+        self.assertEqual(self.calls, [])
+
+    def test_render_bundle_and_disabled_files(self):
+        folder = self.home / "效果 图"
+        args = dict(folder=str(folder), name="客厅", scenes=["Hall", "Missing"], current_view=True,
+                    blender_script=True, export_sun=False)
+        result = self.call("export_for_render", **args)
+        self.assertEqual(result["cameras"], ["Hall", "Plan"])
+        self.assertEqual(result["missing_scenes"], ["Missing"])
+        self.assertEqual(result["lights"], 1)
+        self.assertEqual(result["faces_given_inherited_material"], 3)
+        cmd, raw = self.calls[0]
+        self.assertEqual(cmd, "export_for_render")
+        self.assertEqual(set(raw), {"folder", "name", "scenes", "current_view", "overwrite"})
+        self.assertEqual(raw["scenes"], args["scenes"])
+        for key, value in result["files"].items():
+            self.assertEqual(Path(value).parent, folder, key)
+            self.assertTrue(Path(value).is_file())
+        self.assertEqual(json.loads(Path(result["files"]["lights"]).read_text())[0]["yaw"], 90)
+        script = Path(result["files"]["blender_script"])
+        self.assertNotIn(raw["folder"], script.read_text())
+        compile(script.read_text(), str(script), "exec")
+        self.call("export_for_render", error=True, **args)
+        updated = self.call("export_for_render", overwrite=True, export_cameras=False, export_lights=False, **args)
+        self.assertEqual(set(updated["files"]), {"obj", "mtl", "blender_script"})
+        self.assertFalse(Path(result["files"]["cameras"]).exists())
+        self.assertFalse(Path(result["files"]["lights"]).exists())
+        self.assertNotIn("open(CAMERAS", script.read_text())
+        self.assertNotIn("open(LIGHTS", script.read_text())
+        compile(script.read_text(), str(script), "exec")
+
+    def test_unenhanced_render_publishes_the_whole_bundle_or_nothing(self):
+        self.mcp.close()
+        self.start_session(SKETCHUP_MCP_ENHANCED="0")
+        folder = self.home / "Render 目录"
+        folder.mkdir()
+        args = dict(folder=str(folder), name="Studio", blender_script=True)
+        conflict = folder / "Studio_lights.json"
+        conflict.write_bytes(b"original")
+        self.call("export_for_render", error=True, **args)
+        self.assertEqual(list(folder.iterdir()), [conflict])
+        self.assertEqual(conflict.read_bytes(), b"original")
+        self.assertNotEqual(self.calls[0][1]["folder"], str(folder))
+        result = self.call("export_for_render", overwrite=True, **args)
+        stage = Path(self.calls[-1][1]["folder"])
+        self.assertFalse(stage.exists())
+        self.assertEqual((folder / "Studio/clay.jpg").read_bytes(), b"fixture texture")
+        self.assertEqual(json.loads(conflict.read_text())[0]["tag"], "LT-01")
+        for path in result["files"].values():
+            self.assertEqual(Path(path).parent, folder)
+            self.assertTrue(Path(path).is_file())
+        script = Path(result["files"]["blender_script"])
+        self.assertEqual(result["run"], f'blender -b -P "{script}"')
+        self.assertNotIn(str(stage), script.read_text())
+        self.assertIn("os.path.abspath(__file__)", script.read_text())
+        compile(script.read_text(), str(script), "exec")
+
+    def test_viewer_coordinates_preview_and_conflicts(self):
+        folder = self.home / "网页"
+        args = dict(folder=str(folder), title='Hall <"&>', preview=True)
+        out = self.call("export_web_walk", **args)
+        self.assertEqual(self.calls, [("export_web_walk", dict(folder=str(folder), instancing=True,
+                                                             current_view=False, overwrite=False))])
+        self.assertEqual(out["language"], "vi")
+        self.assertEqual(out["views"], ["Hall"])
+        self.assertEqual(len(out["warnings"]), 6)
+        self.assertIn("Hall &lt;&quot;&amp;&gt;", (folder / "index.html").read_text())
+        for author in ("Khuong Doan", "three.js authors", "Garrett Johnson"):
+            self.assertIn(author, (folder / "LICENSES.txt").read_text())
+        cfg = json.loads((folder / "model/walk.json").read_text())
+        self.assertEqual(uuid.UUID(cfg["export_id"]).version, 4)
+        self.assertEqual(cfg["rooms"][0]["min"], [1, 0, -5])
+        self.assertEqual(cfg["rooms"][0]["max"], [3, 2.4, 1])
+        self.assertEqual(cfg["lights"][0]["pos"], [.4, 2.15, -.6])
+        self.assertEqual(cfg["sun"]["dir"], [.5, .75, .125])
+        self.assertEqual(cfg["stops"][0]["pos"], [1.5, 1.65, -2.5])
+        url = urlsplit(out["preview_url"])
+        self.assertEqual(url.hostname, "127.0.0.1")
+        self.assertNotEqual(url.port, 9876)
+        secret = self.home / "unrelated"
+        secret.write_text("private")
+        (folder / "alias").symlink_to(secret)
+
+        def fetch(path, method="GET", headers=None):
+            conn = http.client.HTTPConnection(url.hostname, url.port, timeout=3)
+            try:
+                conn.request(method, path, headers=headers or {})
+                r = conn.getresponse()
+                return r.status, r.getheader("Content-Type"), r.read()
+            finally:
+                conn.close()
+
+        self.assertEqual(fetch("/?v=1")[2], (folder / "index.html").read_bytes())
+        self.assertEqual(fetch("/model/scene.gltf", "HEAD"), (200, "model/gltf+json", b""))
+        self.assertEqual(fetch("/missing")[0], 404)
+        self.assertEqual(fetch("/alias")[0], 403)
+        self.assertEqual(fetch("/%2e%2e/unrelated")[0], 403)
+        self.assertEqual(fetch("/", "POST")[0], 403)
+        self.assertEqual(fetch("/", headers={"Host": "wrong.test"})[0], 403)
+        self.call("export_web_walk", error=True, **args)
+        self.assertEqual(len(self.calls), 1)
+        (folder / "model/lightmap.jpg").write_bytes(b"old")
+        second = self.call("export_web_walk", overwrite=True, **args)
+        self.assertFalse((folder / "model/lightmap.jpg").exists())
+        self.assertEqual(second["preview_url"], out["preview_url"])
+        self.assertNotEqual(json.loads((folder / "model/walk.json").read_text())["export_id"], cfg["export_id"])
+        os.link(secret, folder / "model/tex/t00_link.png")
+        self.call("export_web_walk", error=True, overwrite=True, **args)
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(secret.read_text(), "private")
+        self.mcp.close()
+        with self.assertRaises(OSError):
+            fetch("/")
+
+    def test_lighting_modes_and_background_completion(self):
+        folder = self.home / "walk"
+        opts = dict(folder=str(folder), lightmap_size=1024, bake=True, bake_samples=4, bake_wait=4)
+        out = self.call("export_web_walk", **opts)
+        self.assertEqual(out["bake"]["state"], "blender_not_found")
+        script = Path(out["bake"]["script"])
+        body = script.read_text()
+        self.assertIn("sc.compositing_node_group", body)
+        self.assertNotIn("shutil.rmtree", body)
+        compile(body, str(script), "exec")
+        self.assertEqual(self.calls[0][1]["lightmap_size"], 1024)
+        self.assertTrue(self.calls[0][1]["lightmap"])
+        self.assertNotIn("bake", self.calls[0][1])
+        self.blender.write_text(f"#!{sys.executable}\n" + """
+import json, os, sys, time
+from pathlib import Path
+assert sys.argv[1:3] == ["-b", "-P"]
+assert sys.argv[-3:] == ["--", "--samples", "4"]
+mode = Path("mode").read_text()
+if mode == "failed":
+    print("fixture failed")
+    sys.exit(7)
+if mode == "wait":
+    Path("started").write_text(str(os.getpid()))
+    for _ in range(200):
+        if Path("finish").exists():
+            break
+        time.sleep(.025)
+    else:
+        sys.exit(8)
+Path("model/lightmap.jpg").write_bytes(b"map")
+Path("model/lightmap.json").write_text(json.dumps({"samples": 4}))
+print("WEBWALK_BAKE done")
+""")
+        self.blender.chmod(0o755)
+        mode = folder / "mode"
+        opts["overwrite"] = True
+        mode.write_text("done")
+        baked = self.call("export_web_walk", **opts)["bake"]
+        self.assertEqual(baked["state"], "done", baked)
+        self.assertEqual(baked["result"]["samples"], 4)
+        mode.write_text("failed")
+        failed = self.call("export_web_walk", **opts)["bake"]
+        self.assertEqual(failed["state"], "failed")
+        self.assertEqual(failed["exit_code"], 7)
+        self.assertIn("fixture failed", failed["log_tail"])
+        mode.write_text("wait")
+        opts["bake_wait"] = 0
+        self.assertEqual(self.call("export_web_walk", **opts)["bake"]["state"], "running")
+        for _ in range(100):
+            if (folder / "started").is_file() and (folder / "started").stat().st_size:
+                break
+            time.sleep(.025)
+        first_pid = int((folder / "started").read_text())
+        self.call("export_web_walk", folder=str(folder), overwrite=True)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(first_pid, 0)  # Check that the superseded mock was reaped.
+        self.assertEqual(self.call("export_web_walk", **opts)["bake"]["state"], "running")
+        self.mcp.close()
+        (folder / "finish").touch()
+        for _ in range(100):
+            if (folder / "model/lightmap.json").exists():
+                break
+            time.sleep(.025)
+        self.assertTrue((folder / "model/lightmap.json").is_file())

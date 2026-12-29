@@ -1,6 +1,9 @@
 mod delivery_version;
 mod dxf_qa;
 mod dxf_to_dwg;
+mod img_compare;
+mod pdf_overlay;
+mod protected_io;
 mod psd_audit;
 
 use std::process::ExitCode;
@@ -19,6 +22,8 @@ fn print_usage() {
            psd-audit         Audit an exhibition-board PSD/PSB without loading pixel data\n\
            delivery-version  Record and verify SHA-256 delivery review receipts\n\
            dxf-to-dwg        Convert DXF to DWG headlessly via AutoCAD AcCoreConsole\n\
+           pdf-overlay       Register two PDF pages and report geometry and stroke differences\n\
+           img-compare       Compare explicit masks, silhouettes and reference images\n\
            dxf-qa            Run read-only geometry/text/dimension checks and diffs on DXF\n\
          \n\
          Options:\n\
@@ -30,7 +35,7 @@ fn print_usage() {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("usage: ac-tools <psd-audit|delivery-version|dxf-to-dwg|dxf-qa> [args...]");
+        eprintln!("usage: ac-tools <psd-audit|delivery-version|dxf-to-dwg|dxf-qa|pdf-overlay|img-compare> [args...]");
         return ExitCode::from(2);
     }
 
@@ -46,9 +51,11 @@ fn main() -> ExitCode {
         "psd-audit" => psd_audit::run(&args[1..]),
         "delivery-version" => delivery_version::run(&args[1..]),
         "dxf-to-dwg" => dxf_to_dwg::run(&args[1..]),
+        "pdf-overlay" => pdf_overlay::run(&args[1..]),
+        "img-compare" => img_compare::run(&args[1..]),
         "dxf-qa" => dxf_qa::run(&args[1..]),
         other => {
-            eprintln!("ac-tools: unknown subcommand '{other}' (expected psd-audit, delivery-version, dxf-to-dwg, or dxf-qa)");
+            eprintln!("ac-tools: unknown subcommand '{other}' (expected psd-audit, delivery-version, dxf-to-dwg, dxf-qa, pdf-overlay, or img-compare)");
             2
         }
     };

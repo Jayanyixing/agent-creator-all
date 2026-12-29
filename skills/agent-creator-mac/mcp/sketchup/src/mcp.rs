@@ -1,6 +1,6 @@
 //! Unified JSON-RPC 2.0 MCP stdio server combining:
 //! 1. Native Rust Headless Engine (`skp_headless_*`) via `SketchUpAPI.framework` (never spawns Node or desktop SketchUp).
-//! 2. Lazy upstream `2ez4gcx/sketchup-mcp` Node bridge + 12 enhanced desktop live tools,
+//! 2. Direct Rust TCP transport, 12 enhanced desktop tools and an opt-in Node compatibility proxy,
 //!    with bounded timeouts, dead-child recovery (no auto-replay of writes), single-handshake passthrough,
 //!    and strict receipt validation.
 
@@ -42,25 +42,18 @@ pub const SERVER_VERSION: &str =
     concat!(env!("CARGO_PKG_VERSION"), "+", env!("SKETCHUP_MCP_GIT_SHA"));
 
 pub struct McpConfig {
-    pub upstream_path: PathBuf,
+    pub upstream_path: Option<PathBuf>,
     pub enhanced: bool,
     pub upstream_timeout_sec: u64,
 }
 
 impl McpConfig {
     pub fn resolve(upstream_override: Option<PathBuf>) -> Self {
-        let upstream_path = upstream_override
-            .or_else(|| {
-                env::var("SKETCHUP_MCP_UPSTREAM")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from)
+        let upstream_path = crate::bridge::setting("SKETCHUP_MCP_UPSTREAM")
+            .filter(|_| {
+                crate::bridge::setting("SKETCHUP_MCP_NATIVE_BRIDGE").as_deref() != Some("1")
             })
-            .unwrap_or_else(|| {
-                let home = env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-                PathBuf::from(home).join(".local/share/sketchup-mcp/server/index.mjs")
-            });
+            .map(|path| upstream_override.unwrap_or_else(|| PathBuf::from(path)));
         let enhanced = env::var("SKETCHUP_MCP_ENHANCED")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
@@ -207,6 +200,11 @@ fn normalize_args(name: &str, raw: Option<Value>) -> Result<Value, String> {
             }
         }
     } else if matches!(name, "save_model" | "export_for_render" | "screenshot") {
+        for (tool, key) in [("screenshot", "view"), ("export_for_render", "name")] {
+            if name == tool && map.get(key).is_some_and(Value::is_null) {
+                map.remove(key);
+            }
+        }
         if name == "save_model"
             && map.get("path").is_some_and(|path| {
                 path.is_null() || path.as_str().is_some_and(|s| s.trim().is_empty())
@@ -246,6 +244,18 @@ fn normalize_args(name: &str, raw: Option<Value>) -> Result<Value, String> {
                 .is_some_and(|v| v.trim().is_empty())
         {
             map.remove("view");
+        }
+        if name == "screenshot" {
+            if map
+                .get("format")
+                .is_some_and(|x| !matches!(x.as_str(), Some("png" | "jpeg")))
+                || map
+                    .get("quality")
+                    .is_some_and(|x| !x.as_f64().is_some_and(|q| (0.3..=1.).contains(&q)))
+            {
+                return Err("Invalid screenshot format or quality".into());
+            }
+            crate::native::validate_screenshot(&args)?;
         }
     }
     Ok(args)
@@ -335,7 +345,7 @@ fn rel_within_dir(path: &Path, dir_raw: &Path, dir_canon: &Path) -> Option<PathB
     Some(rel)
 }
 
-fn collect_staged_files(
+pub(crate) fn collect_staged_files(
     base_canon: &Path,
     cur: &Path,
     out: &mut Vec<PathBuf>,
@@ -666,12 +676,17 @@ struct McpServer {
     cfg: McpConfig,
     init_params: Value,
     upstream: Option<UpstreamClient>,
+    native: Option<crate::native::Desktop>,
     upstream_has_run_ruby: Option<bool>,
 }
 
 impl McpServer {
     fn new(cfg: McpConfig) -> Self {
         Self {
+            native: cfg
+                .upstream_path
+                .is_none()
+                .then(|| crate::native::Desktop::new(cfg.enhanced)),
             cfg,
             init_params: json!({
                 "protocolVersion": "2025-03-26",
@@ -690,11 +705,16 @@ impl McpServer {
 
     fn ensure_upstream(&mut self, method: &str) -> Result<&mut UpstreamClient, String> {
         if self.upstream.is_none() {
+            let path = self
+                .cfg
+                .upstream_path
+                .as_deref()
+                .ok_or("Node compatibility proxy not configured")?;
             let client = if self.cfg.enhanced || method != "initialize" {
-                UpstreamClient::spawn_handshaked(&self.cfg.upstream_path, &self.init_params)?
+                UpstreamClient::spawn_handshaked(path, &self.init_params)?
             } else {
                 // Passthrough mode: do NOT pre-send initialize; let client handshake pass 1-to-1.
-                UpstreamClient::spawn_raw(&self.cfg.upstream_path)?
+                UpstreamClient::spawn_raw(path)?
             };
             self.upstream = Some(client);
         }
@@ -709,6 +729,11 @@ impl McpServer {
         params: Option<Value>,
         timeout: Duration,
     ) -> Result<Value, UpstreamErr> {
+        if let Some(native) = &mut self.native {
+            return native
+                .request(method, params)
+                .map_err(|(code, message)| UpstreamErr::Rpc { code, message });
+        }
         let up = self
             .ensure_upstream(method)
             .map_err(UpstreamErr::Transport)?;
@@ -1143,10 +1168,10 @@ impl McpServer {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let spec = version.map(parse_version_spec).transpose()?;
-        let explicit = args["path"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let explicit = args["path"].as_str().filter(|s| !s.is_empty());
+        if explicit.is_some_and(|s| s.trim() != s) {
+            return Err("Explicit save path has leading or trailing whitespace".into());
+        }
         let overwrite = args["overwrite"].as_bool().unwrap_or(false);
         // Ordinary Save keeps the upstream convention. Converting the active
         // file to the legacy binary format can discard newer model features.
@@ -1179,7 +1204,9 @@ impl McpServer {
         }
         let before = match fs::symlink_metadata(&target) {
             Ok(_) => {
-                if !target.is_file() {
+                if !target.is_file()
+                    || (explicit.is_some() && crate::native::linked_output(&target)?)
+                {
                     return Err(format!(
                         "Output '{}' is not a regular file",
                         target.display()
@@ -1506,7 +1533,9 @@ impl McpServer {
             "undo" => {
                 // Only fall back to upstream `undo` if we know BEFORE execution that `run_ruby` is unavailable.
                 // NEVER automatically send a second undo after `run_ruby` was dispatched with an ambiguous/missing receipt!
-                if self.upstream_has_run_ruby == Some(false) {
+                if self.upstream_has_run_ruby == Some(false)
+                    || self.native.as_ref().is_some_and(|n| !n.bridge.run_ruby)
+                {
                     return self.call_upstream_tool("undo", args);
                 }
                 let res = self.call_upstream_tool(
@@ -1520,7 +1549,7 @@ impl McpServer {
                         || low.contains("tool run_ruby not found")
                         || low.contains("run_ruby is disabled")
                         || low.contains("allow run_ruby");
-                    if not_executed_unavailable {
+                    if self.native.is_none() && not_executed_unavailable {
                         self.upstream_has_run_ruby = Some(false);
                         return self.call_upstream_tool("undo", args);
                     }

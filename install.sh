@@ -75,8 +75,8 @@ rust_crate_fingerprint() {
   [ -f "$base/Cargo.toml" ] || { echo ""; return; }
   (
     cd "$base"
-    for p in Cargo.toml Cargo.lock build.rs build_and_install.sh src; do
-      [ -e "$p" ] && find "$p" -type f
+    for p in Cargo.toml Cargo.lock build.rs build_and_install.sh src assets native_data; do
+      if [ -e "$p" ]; then find "$p" -type f; fi
     done | LC_ALL=C sort | while IFS= read -r f; do
       printf '%s\n' "$f"
       cksum < "$f"

@@ -19,7 +19,7 @@ license: MIT
 
 将 `skill_dir` 设为上级 `agent-creator-mac` 安装目录。使用保存文件时优先独立后台进程。需要未保存的现场数据时先确认当前窗口和对象，见 [MCP](../references/blender-mcp.md)。
 
-- [拍摄、遮罩和特征点](references/inspection.md)给出 `scene_probe.py` 和 `compare.py` 的完整用法。只复查几何时用 `--no-render`。对照透明轮廓或人工核对的遮罩，用 `regions` 单独检查问题区，用 `landmarks` 对照可见点。检查实际的 `overlay.png` 和 `side_by_side.png`。无有效遮罩时保留图像审阅，缺失指标留空。重排包围盒会掩盖尺寸或偏移，保留原始结果。
+- [拍摄、遮罩和特征点](references/inspection.md)给出 `scene_probe.py` 和 `compare.py` 的完整用法。图像比较可直接运行 `ac-tools img-compare`，也可用 `python3 "$skill_dir/blender-workbench/scripts/compare.py"` 传入相同参数。只复查几何时用 `--no-render`。对照透明轮廓或人工核对的遮罩，用 `regions` 单独检查问题区，用 `landmarks` 对照可见点。检查实际的 `overlay.png` 和 `side_by_side.png`。无有效遮罩时保留图像审阅，缺失指标留空。重排包围盒会掩盖尺寸或偏移，保留原始结果。
 - [局部剖面](scripts/section_probe.py)适用于能沿对象局部 +Z 看到的口沿、凸缘和肩部。在局部 XY 面给定中心和递增半径，先在边界内取样，再跨过怀疑的凸起延伸到外侧稳定面。以下仅为示例坐标。
 
 ```sh
@@ -45,4 +45,4 @@ python3 "$runner" --blend model.blend --tool check_export --require-pass -- \
 
 替换示例对象为本次完整导出集合，按实际材质约定选检查项。用于工程制造时另核对实测尺寸、壁厚及工艺约束。
 
-`scene_probe.py`、`compare.py` 与检查参考来自 [1Pio/blender-workbench](https://github.com/1Pio/blender-workbench/tree/540a658915cd345748a7eb7cece6a57bc0e670cb)，保留 [MIT 许可](LICENSE)。局部剖面工具由本项目实现。
+`scene_probe.py`、图像比较的原版接口与检查参考来自 [1Pio/blender-workbench](https://github.com/1Pio/blender-workbench/tree/540a658915cd345748a7eb7cece6a57bc0e670cb)，保留 [MIT 许可](LICENSE)。原生图像比较与局部剖面工具由本项目实现。

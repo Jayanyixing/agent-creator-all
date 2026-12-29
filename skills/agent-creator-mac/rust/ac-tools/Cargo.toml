@@ -2,7 +2,7 @@
 name = "ac-tools"
 version = "1.0.0"
 edition = "2021"
-description = "High-performance native Rust CLI toolkit for agent-creator-mac (psd-audit, delivery-version, dxf-to-dwg, dxf-qa)"
+description = "High-performance native Rust CLI toolkit for agent-creator-mac (psd-audit, delivery-version, dxf-to-dwg, dxf-qa, pdf-overlay, img-compare)"
 publish = false
 
 [[bin]]
@@ -20,6 +20,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = { version = "0.10", features = ["asm"] }
 tempfile = "3"
+lopdf = { version = "0.38", default-features = false }
+tiny-skia = "0.11"
+png = "0.17"
+rayon = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "tiff", "webp"] }
+ttf-parser = "0.25"
 
 [profile.release]
 opt-level = 3

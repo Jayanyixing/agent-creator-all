@@ -25,7 +25,7 @@
 
 - **按目标选方法**。核查按问题读取，探索可比较多种方案。可组合专用工具和脚本。定稿模板先验证样板再批量执行，逐份检查实际成果。
 - **跨软件同源一致**：统一管理 `DXF/DWG → SketchUp → Blender → PPT / PSD` 的单位、原点、大坐标归零、材质烘焙与日光角度同步（`_sun.json`）。
-- **全栈原生 Rust 引擎矩阵**：4 个 ARM64 原生二进制（`sketchup-mcp-rs`、`cad-dxf-rs`、`photoshop-mcp-rs`、`ac-tools`，一键构建 `skills/agent-creator-mac/rust/build_all.sh`）取代冷启动慢、依赖重的脚本/代理，实测提速 **5x–82x**；各宿主内嵌运行时（Blender `bpy`、AutoCAD `AcMcpBridge.cpp` CRX 插件、PPTX `python-pptx` 及 `drawing_run` 懒加载 `ezdxf` Worker）仍保留在对应宿主原生环境中。
+- **四个本机 Rust 程序**。用 `skills/agent-creator-mac/rust/build_all.sh` 构建 SketchUp、CAD、Photoshop 与 `ac-tools`。各应用仍使用对应宿主功能，Photoshop 桌面代理保留原有 Node 上游。
 - **硬性 L1–L4 验收门禁**：所有交付物均有原生 Rust 加速的独立落盘审计（`ac-tools` / `sketchup-mcp-rs audit --verify-sdk` / `photoshop_audit_psd` 及同名 Python 兼容入口 `dxf_qa.py`、`skp_audit.py`、`psd_audit.py`、`delivery_version.py`、`blender-asset-qa`），未执行的检查绝不写成通过。
 
 ---
@@ -35,7 +35,7 @@
 | 软件域 | 注册名 | 技能内置组件 | 核心能力亮点与实测性能 | 专项指南 |
 | :--- | :--- | :--- | :--- | :--- |
 | **AutoCAD / DXF** | `cad-dxf` | [rust/cad-dxf-rs/](skills/agent-creator-mac/rust/cad-dxf-rs/) + [mcp/autocad/](skills/agent-creator-mac/mcp/autocad/)（原生 Rust `cad-dxf-rs`，13 工具） | **Rust 三引擎合一**：① 纯 Rust DXF 解析与白纸 PNG/SVG 矢量渲染（1,191 图元建筑图 `summary` **3.9 ms / 62.7x**、`preview` 2400×1800 PNG **28.5 ms / 32.7x**、SVG **6.4 ms**）+ 懒加载 `ezdxf` 隔离子进程（`drawing_run`）；② macOS 原生 `AcCoreConsole` 无界面转存回读；③ 原生 Unix Socket 直连 ARM64 `AcMcpBridge.bundle` 桌面桥（免抢焦点、单步 `Cmd+Z` 撤销组、无损选区） | [headless-dxf.md](skills/agent-creator-mac/references/headless-dxf.md) |
-| **SketchUp** | `sketchup` | [mcp/sketchup/](skills/agent-creator-mac/mcp/sketchup/)（原生 Rust `sketchup-mcp-rs v2.0.0`，60 工具） | **无头 + 桌面双引擎合一**：① **无头 Rust FFI 引擎**（8 工具，动态 `dlopen` 本机 `SketchUpAPI.framework` + 热缓存，534 万面模型场景查询 **0.4 ms** / 结构树 **0.2 ms**）：严格只读盘点、容器 + `--verify-sdk` SDK 可读性双校验、全帧 PNG 缩略图解码与防别名覆盖、事务性备份/回滚发布 OBJ/MTL/贴图/相机/灯光/`_sun.json`、统一别名旧版转存与回读；② **桌面实时引擎**（懒加载上游 v1.10.0+ 40 工具 + 12 项增强建筑工具，含真实图像解码校验的 `capture_views`、暂存原子发布的 `export_for_render`、断线自愈与防双撤销保护） | [sketchup-mcp.md](skills/agent-creator-mac/references/sketchup-mcp.md) |
+| **SketchUp** | `sketchup` | [Rust 双引擎](skills/agent-creator-mac/mcp/sketchup/) | 8 项磁盘工具通过本机 SDK 运行。40 项桌面工具及 12 项增强工具默认由 Rust 直连 Ruby 桥，无需 Node。保留截图解码、导出回滚、保存回读和撤销防重放。 | [SketchUp 指南](skills/agent-creator-mac/references/sketchup-mcp.md) |
 | **Blender 5.2/5.3** | `blender` / `blender_lab` | [scripts/blender_render.py](skills/agent-creator-mac/scripts/blender_render.py) + 32 项子技能 + 12 篇建筑可视化指南 | Apple Silicon **Metal Cycles** 后台渲染（原生 `bpy` 运行时）、自动同步 SketchUp 相机/灯光/`_sun.json` 日光、sRGB→线性色值与玻璃 Thin Wall 修补；内置 `blender-skills` v2.0.0、`blender-workbench` 实物剖面复核与 `blender-reference-scene` 空间尺寸复刻 | [blender-render.md](skills/agent-creator-mac/references/blender-render.md) |
 | **Photoshop** | `photoshop` | [rust/photoshop-mcp-rs/](skills/agent-creator-mac/rust/photoshop-mcp-rs/) + [mcp/photoshop/](skills/agent-creator-mac/mcp/photoshop/)（原生 Rust `photoshop-mcp-rs`） | **原生 Rust 视觉反馈 MCP 代理**（stdio 启动 **2.25 ms vs 140.2 ms / 62.2x**，零 `prototype` monkey-patch）：懒加载 `@alisaitteke/photoshop-mcp` 1.7.38，编辑后自动返回经 Rust 严格 PNG/JPEG 解码校验的整板预览与 1:1 局部裁图（`photoshop_inspect_canvas`），并内置零 Photoshop/零 Node 的离线 PSD 审计工具 `photoshop_audit_psd`（底层直调 `ac-tools psd-audit`） | [photoshop-mcp.md](skills/agent-creator-mac/references/photoshop-mcp.md) |
 
@@ -51,7 +51,7 @@
 | 原生 DWG 保留布局/外参改图、读选区、打印 PDF | `cad-dxf` 桌面桥（`autocad_live_*` + `AcMcpBridge.bundle`） | [autocad-operations.md](skills/agent-creator-mac/references/autocad-operations.md) · L1–L4 门禁 |
 | 规则 DXF ↔ DWG 批量互转、无界面 AutoLISP | `autocad_convert` / [dxf_to_dwg.py](skills/agent-creator-mac/scripts/dxf_to_dwg.py) | 只读回读比对单位、布局与实体数 |
 | SketchUp 无头盘点、审计、检索、降版本与无头导出 OBJ | `sketchup` 无头 Rust 引擎（`skp_headless_*` / `sketchup-mcp-rs` CLI） | 不开桌面软件，534 万面大模型热缓存场景查询 `0.4 ms` · [sketchup-mcp.md](skills/agent-creator-mac/references/sketchup-mcp.md#2-无头引擎工具与-cli-速查skp_headless_零桌面依赖) |
-| SketchUp 桌面方案建模、建筑改版、分析图、算量与 SKP 交付 | `sketchup` 桌面实时引擎（`sketchup-mcp-rs` + 上游 v1.10+） | `check_model` + `skp_headless_info` / `sketchup-mcp-rs audit` + `capture_views` |
+| SketchUp 桌面方案建模、建筑改版、分析图、算量与 SKP 交付 | `sketchup` 桌面实时引擎（Rust 直连 Ruby 桥） | `check_model` + `skp_headless_info` / `sketchup-mcp-rs audit` + `capture_views` |
 | 建筑与室内效果图 | 单张氛围探索可用图生图。多视角、材质迭代或精确光影可直接用三维渲染 | 定稿逐张核对几何和机位 · [渲染路线](skills/agent-creator-mac/references/pipeline-handoff.md#渲染路线) |
 | SKP → Blender 导入、渲染与复刻 | [blender_render.py](skills/agent-creator-mac/scripts/blender_render.py) 和 Blender MCP | [渲染指南](skills/agent-creator-mac/references/blender-render.md) · [资产核验](skills/agent-creator-mac/blender-skills/blender-asset-qa/SKILL.md) |
 | 建筑分析图 | 依据勘测资料、批准图模和项目条件按需表达 | [建筑分析图制作规范](skills/agent-creator-mac/references/pipeline-handoff.md#建筑分析图制作规范) |
@@ -107,8 +107,8 @@ bash "<skill_dir>/rust/build_all.sh"
 ### 1. SketchUp Rust 无头 + 桌面双引擎 MCP（`sketchup`）
 
 1. **单独重编（可选）**：`bash "<skill_dir>/mcp/sketchup/build_and_install.sh"`，产物安装至 `~/.local/bin/sketchup-mcp-rs`（动态 `dlopen` 本机 `SketchUpAPI.framework`，纯无头工具 `skp_headless_*` 无需 Node 也无需启动桌面 SketchUp）。
-2. **启用桌面实时建模工具（可选，上游 v1.10.0+）**：将 [2ez4gcx/sketchup-mcp](https://github.com/2ez4gcx/sketchup-mcp/releases) 解包至 `~/.local/share/sketchup-mcp/` 并装入 `su_mcp.rb` / `su_mcp/main.rb` 后重启 SketchUp；
-3. 将客户端的 `sketchup` MCP `command` 指向 `~/.local/bin/sketchup-mcp-rs`，配置 `SKETCHUP_MCP_TIMEOUT=600` 与 `SKETCHUP_MCP_UPSTREAM=~/.local/share/sketchup-mcp/server/index.mjs`（设 `SKETCHUP_MCP_ENHANCED=0` 可回退上游原版）。
+2. 桌面建模使用[随附的 Ruby 桥](skills/agent-creator-mac/mcp/sketchup/assets/bridge/)。可先用 `install_sketchup_bridge(dry_run=true)` 查看安装计划。安装或更新插件后重启 SketchUp，保留访问令牌验证。
+3. 客户端启动 `~/.local/bin/sketchup-mcp-rs`。桌面端默认零 Node，直连 `127.0.0.1:9876`。Rust 负责协议、输入检查、文件读写及导出，部分复杂计算在进程内用 macOS JavaScriptCore 运行随包的 MIT 算法。只在显式指定 `SKETCHUP_MCP_UPSTREAM` 且未设 `SKETCHUP_MCP_NATIVE_BRIDGE=1` 时启动旧 Node 代理。见[配置与兼容开关](skills/agent-creator-mac/references/client-setup.md#mcp-注册)。
 
 ### 2. AutoCAD / DXF 原生 Rust MCP 与桌面桥接（`cad-dxf`）
 
@@ -144,11 +144,26 @@ node --test feedback.test.mjs
 
 ## 自动化验收与交付工具
 
-所有 CLI 验收脚本现均自动分发至原生 Rust 二进制（`ac-tools` / `sketchup-mcp-rs`），输出机器可读 JSON 与统一退出码（`0` 通过 / `1` 失败 / `2` 环境或输入错误）：
+### 本机实测
+
+下表按 release 版本的端到端耗时中位数计算。测试负载、图像复杂度和机器状态会影响结果。
+
+| 样本 | 原路径 | 新路径 | 倍数 |
+| --- | ---: | ---: | ---: |
+| SketchUp 新进程启动至收到完整 60 项工具清单，交替 11 轮 | Node 代理 195.2 ms | Rust 直连 13.9 ms | 14.1× |
+| A1 尺寸矢量页，800 条线、10 条移动，3 轮 | OmniCAD 1.3.0 734 ms | `pdf-overlay` 28 ms | 26.2× |
+| 4000 × 3000 PNG，HSV、透明度、局部区域、标记点、包围盒对齐并写出三份成果，3 轮 | 已装依赖的 OpenCV 脚本 3.294 s | `img-compare` 0.352 s | 9.36× |
+
+SketchUp 使用随机端口的模拟桥。从进程启动到首次工具 `ping` 回执的中位数为 201.8 ms 和 15.0 ms。PDF 两版均检出 10 条缺失和 10 条新增，默认 PNG 分别为 1400 × 1011 和 2328 × 1652。两种对比都不需要安装旧版 Python 图像或 PDF 依赖。
+
+
+以下工具可直接调用 Rust 程序或使用对应的 Python 入口。PDF 叠图沿用需复核时返回 2 的约定，其他工具的退出码见各自说明。
 
 | 工具 / Python 兼容入口 | 原生 Rust 引擎与实测提速 | 示例命令 |
 | :--- | :--- | :--- |
 | `sketchup-mcp-rs` / [skp_audit.py](skills/agent-creator-mac/scripts/skp_audit.py) | 原生 Rust 容器 + PNG 全帧解码 + `--verify-sdk`（`SketchUpAPI.framework` 可读性验证） | `sketchup-mcp-rs audit model.skp --expected-version 2021+ --require-thumbnail --verify-sdk` |
+| `ac-tools pdf-overlay` / [pdf_overlay.py](skills/agent-creator-mac/scripts/pdf_overlay.py) | [仿射配准、线段与线宽差异](skills/agent-creator-mac/references/pdf-overlay.md) | `ac-tools pdf-overlay 改前.pdf 改后.pdf controls.json 图纸对比 --reference-page 1 --generated-page 1` |
+| `ac-tools img-compare` / [compare.py](skills/agent-creator-mac/blender-workbench/scripts/compare.py) | [掩码、轮廓、质心、连通域与孔洞](skills/agent-creator-mac/blender-workbench/references/inspection.md) | `ac-tools img-compare --reference 原图.png --candidate 渲染.png --spec spec.json --align bbox --out 轮廓对比` |
 | `ac-tools dxf-qa` / [dxf_qa.py](skills/agent-creator-mac/scripts/dxf_qa.py) | 纯 Rust 流式 DXF 解析（零 `ezdxf`）：`check` **4.5 ms（37.9x）** / `diff` **6.9 ms（30.8x）** | `ac-tools dxf-qa check delivery.dxf --rules rules.json` |
 | `ac-tools dxf-to-dwg` / [dxf_to_dwg.py](skills/agent-creator-mac/scripts/dxf_to_dwg.py) | 原生 Rust 封装 macOS `AcCoreConsole`，纯 ASCII 隔离 + `/readonly` 回读 + 进程组超时清理 | `ac-tools dxf-to-dwg input.dxf output.dwg --version 2018` |
 | `ac-tools psd-audit` / [psd_audit.py](skills/agent-creator-mac/scripts/psd_audit.py) | 纯 Rust PSD v1/PSB v2 跳过像素直读（零 `psd-tools`）：103–126 MB 展板 **3.5–4.3 ms（57–82x）**；500 MB **3.0 ms** | `ac-tools psd-audit board.psd --expected-text labels.txt --json` |

@@ -195,6 +195,13 @@ class InstallTest(unittest.TestCase):
             out_clean = self.install('--client', 'codex')
             self.assertNotIn('build_and_install.sh', out_clean)
 
+        # The executable embeds both the Ruby plugin and offline tool definitions.
+        for name in ('assets/bridge/su_mcp.rb', 'native_data/tools.json'):
+            (dst / 'mcp/sketchup' / name).write_text('old bundled resource')
+            out = self.install('--client', 'codex')
+            self.assertIn('mcp/sketchup/build_and_install.sh', out)
+            self.assertNotIn('rust/ac-tools/build_and_install.sh', out)
+
         # Upgrading from an older install that lacks build.rs must succeed under pipefail and prompt rebuild
         (dst / 'mcp/sketchup/build.rs').unlink()
         out_missing_build_rs = self.install('--client', 'codex')

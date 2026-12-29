@@ -1,0 +1,3856 @@
+[
+  {
+    "name": "ping",
+    "description": "Check the connection to SketchUp: returns the SketchUp and Ruby versions, the open model name, and the versions of the bridge in SketchUp and of the MCP server (warns if the bridge is older than the bundled one).",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {}
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "model_info",
+    "description": "Overview of the open model: path, units, bounding box size (mm), number of top-level groups/components/\nfaces/edges, and number of tags, materials, definitions, scenes and selected entities.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {}
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "list_tags",
+    "description": "List tags (layers): name, visible/hidden, color, folder (SketchUp 2021+) and number of entities using the tag (including inside definitions).",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {}
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "list_components",
+    "description": "List component definitions and their instance counts (sorted descending) - use it to count\nequipment/furniture. include_groups=true also lists groups.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "include_groups": {
+          "default": false,
+          "type": "boolean"
+        }
+      }
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "list_materials",
+    "description": "List the materials in the model: name, RGB color, transparency, texture file.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {}
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "selection_info",
+    "description": "Info on the selected entities: id, type, name, tag, material, bounding box (mm),\nface area (m2), solid volume (m3). The ids are used by the edit/delete tools.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "limit": {
+          "default": 200,
+          "description": "Maximum number of entities returned in detail",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      }
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "quantity_takeoff",
+    "description": "Quantity takeoff: walks the whole model recursively (or only the selection) and totals by tag or material:\nface area (m2, one side), face count, total edge length (m), solid volume (m3) and\ninstance count per component. Untagged/unpainted entities inherit from their parent group.\nRaw totals only (face area counts every face of a solid): for a bill of quantities use interior_takeoff.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "group_by": {
+          "default": "tag",
+          "description": "Group by \"tag\" (layer) or by \"material\"",
+          "type": "string",
+          "enum": [
+            "tag",
+            "material"
+          ]
+        },
+        "selection_only": {
+          "default": false,
+          "type": "boolean"
+        },
+        "include_hidden": {
+          "default": false,
+          "type": "boolean"
+        }
+      }
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "setup_tags",
+    "description": "Create tags in one Undo step, following the interior tag standard \"<CODE>-<NN> <description>\", codes: FL floor finishes, SK skirting, WL wall finishes, PA partitions, CL ceilings, CO cornices and trims, DR doors, WN windows, GL glass partitions, JN built-in joinery, FN loose furniture, LT lighting, SN sanitary ware, EQ equipment and appliances, CU curtains and blinds, DE decor and accessories, EX existing structure, RF reference (not measured). Each tag goes into its category folder (SketchUp 2021+, e.g. \"FL Floor finishes\") and gets its category color (Tags panel > Color by tag). Use it to create every tag of a finish schedule at once, before modelling. Existing tags keep their folder and color unless update_existing=true. Tags without a known code get no folder/color unless given.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "tags": {
+          "description": "Tag names, e.g. [\"FL-01 Engineered oak floor 12mm\", \"WL-01 Paint, white matt\"], or objects {name, color \"#RRGGBB\", folder}",
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "color": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "folder": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              }
+            ]
+          }
+        },
+        "language": {
+          "description": "Language of NEW category folder names; default: Vietnamese when the tag name has Vietnamese diacritics, else English",
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "en",
+                "vi"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "update_existing": {
+          "default": false,
+          "description": "true = also move EXISTING tags into their category folder and recolor them",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "tags"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "idempotentHint": true
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "interior_takeoff",
+    "description": "Bill of quantities (BOQ) for interior work, measured on the real surfaces of the model: one row per tag (= one specification), with the unit its category needs:\nFL floors -> the surfaces looking up plus the vertical parts between them (risers, platform fronts), m²; CL ceilings -> the undersides plus the drops of stepped ceilings and exposed fascias, m² (sloped parts at their real area); WL wall finishes -> ONE side of each thin upright piece plus its returns and reveals (niche sides, panels turned into an opening, heads and sills), m²; PA partitions, GL glass -> one side, m²; SK skirting, CO cornices -> length m (runs with returns or made with Follow Me, and boards running up a stair, at their real length); CU curtains -> width x height m²; EX existing structure -> volume m³; DR, WN, JN, FN, LT, SN, EQ, DE -> count (outermost group/component per tag, by definition).\nArea rows show their workings: gross_m2 - deducted_m2 (openings found in the pieces: holes and notches cut into an edge) = main_m2, + vertical_m2 / reveals_m2 = quantity. rules=\"vn\" applies Vietnamese practice (openings under 0.25 m² are not deducted, 3 decimals); min_deduction_m2 and decimals set them one by one; surfaces=\"main\" leaves the vertical parts and reveals out (the quantities of version 1.5). by_room=true adds the quantity of every row per room (a room = a named group WITHOUT a tag, e.g. \"Living room\"; otherwise taken from object names \"<code> <room> - <location>\"); the rooms add up to the row. RF reference tags are skipped. Warnings list geometry in no tagged object, parts that could not be measured, finishes drawn twice in the same place and doors standing in a wall that is not cut; checks compares floor and ceiling per room and what create_room built with what is measured now. detail=true lists the pieces behind every row. csv_path also writes the table to a CSV file for Excel (with by_room: one column per room). compare_with = the CSV of an earlier takeoff: what changed since (added, removed, increased, decreased lines), also in the new CSV.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "selection_only": {
+          "default": false,
+          "description": "Only the selected objects (e.g. one room)",
+          "type": "boolean"
+        },
+        "include_hidden": {
+          "default": false,
+          "description": "Also measure hidden objects and objects on hidden tags/folders (they are listed in warnings otherwise)",
+          "type": "boolean"
+        },
+        "by_room": {
+          "default": false,
+          "description": "Also split every row by room (rooms = named groups without a tag)",
+          "type": "boolean"
+        },
+        "measures": {
+          "description": "Unit override per tag name, per code-number (\"LT-05\") or per code (\"JN\"), e.g. {\"LT-05\": \"length\", \"JN\": \"elevation_area\"}",
+          "anyOf": [
+            {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {
+                "type": "string",
+                "enum": [
+                  "plan_area",
+                  "wall_area",
+                  "sheet_area",
+                  "side_area",
+                  "length",
+                  "elevation_area",
+                  "count",
+                  "volume"
+                ]
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "surfaces": {
+          "default": "real",
+          "description": "real = floors and ceilings with their vertical parts, wall finishes with returns and reveals; main = without them",
+          "type": "string",
+          "enum": [
+            "real",
+            "main"
+          ]
+        },
+        "rules": {
+          "description": "Measuring rule set: \"vn\" = openings under 0.25 m² not deducted, 3 decimals",
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "vn"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min_deduction_m2": {
+          "description": "Openings smaller than this stay in the quantity (default 0: every opening is deducted)",
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "decimals": {
+          "description": "Decimals of lengths and areas (default 2; volumes always 3)",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 2,
+              "maximum": 3
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "detail": {
+          "default": false,
+          "description": "List the pieces behind every row (id, size, one side, openings, vertical parts)",
+          "type": "boolean"
+        },
+        "thin_ratio": {
+          "default": 0.5,
+          "description": "A piece is thin when its thickness <= thin_ratio x its smaller in-plane size",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "exclusiveMaximum": 1
+        },
+        "max_thickness_mm": {
+          "default": 600,
+          "description": "Thicker pieces are never taken for a wall/board (e.g. a corridor drawn as one box)",
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "language": {
+          "default": "en",
+          "description": "Language of category names, room placeholder and CSV headers/units",
+          "type": "string",
+          "enum": [
+            "en",
+            "vi"
+          ]
+        },
+        "csv_path": {
+          "description": "Absolute path of a .csv file to write, e.g. 'D:/BOQ/takeoff.csv' (UTF-8, opens in Excel)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "csv_format": {
+          "default": "comma",
+          "description": "semicolon = \";\" separators and decimal commas, for Excel with Vietnamese/European regional settings",
+          "type": "string",
+          "enum": [
+            "comma",
+            "semicolon"
+          ]
+        },
+        "overwrite": {
+          "default": false,
+          "description": "Replace csv_path if it already exists",
+          "type": "boolean"
+        },
+        "compare_with": {
+          "description": "Absolute path of a CSV written by an earlier interior_takeoff (another day, or another version of the model): the result lists what changed since, per line and per room. Use the same rules and surfaces as then",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "create_room",
+    "description": "Build a finished interior room in one Undo step, ready for interior_takeoff. The outline is the bare inner face of the walls, [x,y] in mm, either winding (z is ignored: use level). Edges are numbered from 1: edge 1 runs from point 1 to point 2, edge k from point k to point k+1, the last edge from the last point back to point 1. Creates an untagged group named after the room holding: the floor finish (top = level), one wall-finish panel per edge built inward from the outline with the openings cut through (also full-height ones), the ceiling board (underside = level + height), skirting inside the wall finish (interrupted at doors), and a door leaf / glass pane for each opening with a tag (tag a door shared by two rooms in one of them only). Each part is a group with its tag, named \"<code> <room> - <location>\"; wall, skirting, door and window groups have their own axes (origin at the start of their edge, x along it, y into the room), so geometry added inside one later must be given in those axes (transform model points by the inverse of the group transformations). Leave a part out to skip it. Returns {room, parts:[{id, kind, name, tag}], quantities:{floor_area_m2, perimeter_m, wall_area_gross_m2, wall_area_net_m2, ceiling_area_m2, skirting_m, reveal_area_m2}} (the same figures interior_takeoff measures on the room, kept on it for a cross-check).",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Room name, e.g. \"Living room\""
+        },
+        "points": {
+          "description": "Outline [[x,y],...] mm, in order around the room",
+          "minItems": 3,
+          "type": "array",
+          "items": {
+            "minItems": 2,
+            "maxItems": 3,
+            "type": "array",
+            "items": {
+              "type": "number"
+            }
+          }
+        },
+        "level": {
+          "default": 0,
+          "description": "Finished floor level (mm)",
+          "type": "number"
+        },
+        "height": {
+          "default": 2700,
+          "description": "Clear height from the finished floor to the ceiling (mm)",
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "floor": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "tag": {
+                  "description": "Tag \"<CODE>-<NN> <description>\" (see setup_tags)",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "material": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "color": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "thickness": {
+                  "description": "mm, default 12",
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "walls": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "tag": {
+                  "description": "Tag \"<CODE>-<NN> <description>\" (see setup_tags)",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "material": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "color": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "thickness": {
+                  "description": "mm, default 10",
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "height": {
+                  "description": "mm, default the room height",
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "by_edge": {
+                  "description": "Per edge, e.g. {\"2\": {\"tag\": \"WL-02 Oak panel\"}} for a feature wall, {\"4\": {\"none\": true}} for an open side",
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "propertyNames": {
+                        "type": "string",
+                        "pattern": "^[1-9]\\d*$"
+                      },
+                      "additionalProperties": {
+                        "type": "object",
+                        "properties": {
+                          "tag": {
+                            "description": "Tag \"<CODE>-<NN> <description>\" (see setup_tags)",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "material": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "color": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "none": {
+                            "description": "true = no wall finish and no skirting on this edge (an open side)",
+                            "type": [
+                              "boolean",
+                              "null"
+                            ]
+                          }
+                        },
+                        "additionalProperties": false
+                      }
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ceiling": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "tag": {
+                  "description": "Tag \"<CODE>-<NN> <description>\" (see setup_tags)",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "material": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "color": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "thickness": {
+                  "description": "mm, default 9",
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "skirting": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "tag": {
+                  "description": "Tag \"<CODE>-<NN> <description>\" (see setup_tags)",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "material": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "color": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "height": {
+                  "description": "mm, default 80",
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "thickness": {
+                  "description": "mm, default 12",
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "openings": {
+          "description": "Doors and windows cut through the wall finish",
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "edge": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9007199254740991,
+                    "description": "Edge number, counted from 1: edge 1 runs from point 1 to point 2, the last edge from the last point back to point 1"
+                  },
+                  "offset": {
+                    "default": 0,
+                    "description": "mm from the START of that edge to the opening",
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "width": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "description": "mm"
+                  },
+                  "height": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "description": "Opening height in mm, from the sill up to the head (not the head height above the floor)"
+                  },
+                  "sill": {
+                    "default": 0,
+                    "description": "mm above the finished floor",
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "type": {
+                    "description": "What fills it: door (40 mm leaf), window or glass (10 mm pane, e.g. a full-height glass wall), opening (a hole only). Default: from the tag code (DR door, WN window, GL glass), else a door when the sill is under 50 mm, else a window",
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "enum": [
+                          "door",
+                          "window",
+                          "glass",
+                          "opening"
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "tag": {
+                    "description": "e.g. \"DR-01 Oak door 900x2100\", \"WN-01 ...\", \"GL-01 Glass wall\": the leaf/pane gets it and counts as an item; empty = a hole only",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "material": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "color": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "name": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "reveal": {
+                    "description": "Depth in mm of the wall the opening goes through: its jambs and head (and its sill, above the floor) are lined with the wall finish of that edge, measured with the reveals of that finish",
+                    "anyOf": [
+                      {
+                        "type": "number",
+                        "minimum": 0
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "edge",
+                  "width",
+                  "height"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "language": {
+          "description": "Built-in part names; default: Vietnamese when the names look Vietnamese, else English",
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "en",
+                "vi"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "labels": {
+          "description": "Part names in any language, e.g. {\"wall\": \"Wand\", \"floor\": \"Boden\"}",
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "floor": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "wall": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "ceiling": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "skirting": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "door": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "window": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "glass": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "reveal": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "points"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "check_model",
+    "description": "Health check of the open model (read only), e.g. before sending it or taking off quantities: geometry outside groups or without a tag, raw faces carrying tags, inside-out solids, stacked duplicate copies (they double quantities), loose and tiny edges, unused components/materials/tags (purge_unused removes them), heavy textures and components, units, hidden objects, tags without a standard code. Issues name the objects, with their ids where they apply (select_entities shows them).",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {}
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "purge_unused",
+    "description": "Remove the component definitions, materials and tags that nothing in the model uses (like SketchUp Purge Unused), in one Undo step. Empty tags of the tag standard (made by setup_tags and not used yet) are kept unless keep_standard_tags=false. Returns how many of each were removed.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "keep_standard_tags": {
+          "default": true,
+          "type": "boolean"
+        }
+      }
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "create_scenes",
+    "description": "Create documentation scenes in one Undo step from the tag standard and the rooms (named groups without a tag): furniture plan (cut at cut_height_mm above the finished floor, ceilings hidden), reflected ceiling plan (ceilings, lights, equipment, walls and openings, seen from above in X-ray so it keeps the plan's orientation; the scene gets a style of its own with the current display settings and X-ray), floor finish plan (FL/SK with walls and doors), 4 elevations per room (A looks towards +Y, B +X, C -Y, D -X; cut just inside the room) and an eye-level perspective per room. With levels (named groups that hold rooms) the plans are made per level. Re-running replaces the scenes (and their section planes) an earlier call made for the same kinds and rooms, and keeps the others and the user's own scenes (replace=false keeps all). The section planes stay in the model on a hidden tag of their own (they still cut); the current view, style and tag visibility are restored.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "kinds": {
+          "description": "Which scenes; default all: plan, ceiling, floor, elevations, perspectives",
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "plan",
+                  "ceiling",
+                  "floor",
+                  "elevations",
+                  "perspectives"
+                ]
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rooms": {
+          "description": "Only these rooms (elevations and perspectives); default all",
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cut_height_mm": {
+          "default": 1200,
+          "description": "Plan section height above the finished floor",
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "language": {
+          "description": "Built-in scene names; default: Vietnamese when the room names look Vietnamese, else English",
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "en",
+                "vi"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "labels": {
+          "description": "Scene names (and the section planes tag) in any language, e.g. {\"plan\": \"Grundriss\", \"elevation\": \"Ansicht\"}",
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "plan": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "ceiling": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "floor": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "elevation": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "perspective": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "looking": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "section_tag": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "replace": {
+          "default": true,
+          "description": "Remove the scenes and section planes an earlier create_scenes call made for the same kinds and rooms",
+          "type": "boolean"
+        }
+      }
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "check_design",
+    "description": "Design checks on the tagged objects (read only), with limits you can change: clear ceiling height per room (FL top to CL underside, and the lowest point under bulkheads), overall door size (DR), clashes between furniture/joinery/equipment/sanitary ware (FN, JN, EQ, SN) and walls (WL, PA, GL, EX; furniture against furniture is info only, built-in EQ/SN in JN are allowed), tight passages between large pieces and walls in a room, furniture in a door swing zone (sliding doors skipped), and the kitchen work triangle (sink, hob and fridge found by name in several languages). Limits are common reference values, not a building-code check: set them to the project's rules. Every issue lists the object ids (select_entities + screenshot to show it). Objects are compared by their bounding boxes.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "checks": {
+          "description": "Default all: ceiling_height, doors, clashes, passages, door_clearance, kitchen",
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "ceiling_height",
+                  "doors",
+                  "clashes",
+                  "passages",
+                  "door_clearance",
+                  "kitchen"
+                ]
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "limits": {
+          "description": "Defaults: {\"min_ceiling_height_mm\":2400,\"min_local_height_mm\":2100,\"min_door_width_mm\":700,\"min_door_height_mm\":1950,\"min_passage_mm\":600,\"min_passage_low_mm\":300,\"ignore_gap_mm\":100,\"clash_tolerance_mm\":10,\"max_wall_thickness_mm\":600,\"kitchen_triangle_mm\":[3600,7900],\"kitchen_leg_mm\":[1200,2700]}",
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "min_ceiling_height_mm": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "min_door_width_mm": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "min_door_height_mm": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "min_passage_mm": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "min_local_height_mm": {
+                  "description": "Lowest point under a bulkhead or lowered ceiling",
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "min_passage_low_mm": {
+                  "description": "Passage when one piece is low (under 550 mm, e.g. a coffee table or bed)",
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "max_wall_thickness_mm": {
+                  "description": "Thicker wall objects (a whole flat in one group) are listed, not checked",
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "kitchen_leg_mm": {
+                  "anyOf": [
+                    {
+                      "minItems": 2,
+                      "maxItems": 2,
+                      "type": "array",
+                      "items": {
+                        "type": "number",
+                        "exclusiveMinimum": 0
+                      }
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "ignore_gap_mm": {
+                  "description": "Gaps smaller than this are taken as \"placed against\" (not a passage)",
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "clash_tolerance_mm": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "kitchen_triangle_mm": {
+                  "anyOf": [
+                    {
+                      "minItems": 2,
+                      "maxItems": 2,
+                      "type": "array",
+                      "items": {
+                        "type": "number",
+                        "exclusiveMinimum": 0
+                      }
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kitchen_words": {
+          "description": "Extra words naming the sink, hob and fridge in your component names (any language)",
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "sink": {
+                  "anyOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "hob": {
+                  "anyOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "fridge": {
+                  "anyOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sliding_words": {
+          "description": "Extra words naming sliding/pocket doors (no swing zone check)",
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "include_hidden": {
+          "default": false,
+          "description": "Also check hidden objects and objects on hidden tags",
+          "type": "boolean"
+        }
+      }
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "insert_furniture",
+    "description": "Insert a detailed piece of furniture or a plant built from smooth meshes (rounded upholstery, puffy cushions, turned and lofted shapes), as one group: one item for interior_takeoff. Types and default sizes (mm): sofa_track_arm (track-arm sofa with seat and back cushions and two scatter pillows; width 2200, depth 950, height 820 = the back, the pillows stand about 85 above it; seats 1-5), swivel_lounge_chair (round swivel chair with a shell back; width 780, height 830), round_glass_coffee_table (glass top on a column and cross base; diameter 900, height 430; decor=true adds three magazines), potted_tree_ficus (ficus in a tall pot, about 360 leaf instances of one leaf component; height 2050; seed varies the leaves), pillow (width 440, height 420, thickness 150). The furniture of a home, built from eased boards and soft shapes: bed (the mattress width 1600 x length 2000, headboard height 1100; platform, duvet, pillows, a throw), nightstand (480 x 400 x 480; decor=true adds a table lamp), wardrobe (1800 x 600 x 2400, doors about 500 wide with handles), dining_table (1600 x 850 x 750), dining_chair (height 820), bar_stool (height 680), kitchen_run (width 3000, depth 600, height 2250 = the top of the wall units: base units, worktop, sink and tap, hob, splashback, wall units, hood; options fridge left/right, sink, hob, wall_cabinets), kitchen_island (1800 x 900 x 900, stools go on its front), tv_unit (1800 x 400 x 480 hung console, wall panel and screen; options tv=false, decor=true adds a vase and books), rug (2400 x 1600), floor_lamp (height 1600), pendant_lamp (position = the point on the ceiling, drop 900 below it), toilet, vanity (900 x 500 x 850 with a basin, a tap and a mirror; options mirror=false), shower (900 x 900 x 2000, its walls at +X and +Y), desk (1400 x 600 x 750, drawers on the right), curtain (width 2000, height 2600, hangs in its own plane: put it about 80 mm off the wall), wall_art (900 x 600; position z = the height of its lower edge, its back on the wall). position = the point on the floor under its centre; the front faces -Y before rotation_deg (counter-clockwise about Z), so the back (+Y) goes against a wall. Materials by role (fabric, metal, glass, wood, wood_dark, front = cabinet fronts, stone = worktops, linen, duvet, throw, ceramic, mirror, steel, screen, rug, shade, curtain, canvas, pillow, pillow2, pot, soil, bark, leaf, paper, paper2): a name given is used as it is when it exists, else created; roles not given get a default material. Give it its tag, e.g. \"FN-01 Sofa\", \"JN-02 Kitchen units\", \"SN-01 Toilet\". To furnish a whole room in one step use furnish_room. Returns: {id, persistent_id, type, name, tag, material, bounds_mm{min,max,size}}.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "sofa_track_arm",
+            "swivel_lounge_chair",
+            "round_glass_coffee_table",
+            "potted_tree_ficus",
+            "pillow",
+            "bed",
+            "nightstand",
+            "wardrobe",
+            "dining_table",
+            "dining_chair",
+            "bar_stool",
+            "kitchen_run",
+            "kitchen_island",
+            "tv_unit",
+            "rug",
+            "floor_lamp",
+            "pendant_lamp",
+            "toilet",
+            "vanity",
+            "shower",
+            "desk",
+            "curtain",
+            "wall_art"
+          ]
+        },
+        "position": {
+          "description": "[x,y,z] mm, the floor point under its centre; default the origin",
+          "anyOf": [
+            {
+              "minItems": 2,
+              "maxItems": 3,
+              "type": "array",
+              "items": {
+                "type": "number"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rotation_deg": {
+          "default": 0,
+          "type": "number"
+        },
+        "size": {
+          "description": "Only the sizes of its type are used (see above)",
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "width": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "depth": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "height": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "length": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "drop": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "diameter": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "thickness": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "seats": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 5
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "options": {
+          "description": "kitchen_run, tv_unit, vanity: see above",
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "fridge": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "enum": [
+                        "left",
+                        "right",
+                        "none"
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "sink": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "hob": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "wall_cabinets": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "tv": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "mirror": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "materials": {
+          "description": "Material names by role, e.g. {\"fabric\": \"FN-01 Fabric warm grey\", \"metal\": \"Brushed steel\"}",
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "fabric": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "metal": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "glass": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "pot": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "soil": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "bark": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "leaf": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "pillow": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "pillow2": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "paper": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "paper2": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "wood": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "wood_dark": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "front": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "stone": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "linen": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "duvet": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "throw": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "ceramic": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "mirror": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "steel": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "screen": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "rug": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "shade": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "curtain": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "canvas": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tag": {
+          "description": "Tag \"<CODE>-<NN> <description>\" (see setup_tags)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "decor": {
+          "default": false,
+          "description": "round_glass_coffee_table: three magazines on the top; nightstand: a table lamp; tv_unit: a vase and books",
+          "type": "boolean"
+        },
+        "seed": {
+          "default": 11,
+          "description": "potted_tree_ficus: another seed gives other leaves",
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "language": {
+          "description": "Part and default material names; default: Vietnamese when the names look Vietnamese",
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "en",
+                "vi"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "type"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "furnish_room",
+    "description": "Furnish a rectangular room in one step, for people who are not designers: give the kind of room, its 4 corners and its door and windows, and the furniture is chosen, sized and placed by layout rules (the bed head on a wall without a door when one takes it, nothing tall in front of a window, the sofa facing the TV wall, 1000 mm kept free in front of each door, passages in front of wardrobes and kitchen units, curtains at the windows...). Rooms: living (TV unit, sofa, rug, coffee table, lounge chair, floor lamp, plant, wall art), dining (table, 4/6/8 chairs, pendant lamps), kitchen (units with sink, hob, wall units and fridge; an island with stools and pendants when there is room), bedroom and master_bedroom (bed, nightstands with lamps, wardrobe, rug, wall art), bathroom (shower, toilet, vanity with mirror), study (desk, chair, cupboard). Styles give the colours of wood, fronts, stone, fabrics and metal: modern_warm, scandinavian, japandi, luxury_dark, indochine. ALWAYS call it first with dry_run=true and show the user the plan: the pieces, the assumptions and what could not be placed; build it (dry_run=false) when they agree. Use the same points, level and openings as create_room (build the room with create_room first: the furniture goes into the room group of the same name). Every piece gets a standard tag (FN furniture, JN joinery, SN sanitary ware, LT lighting, CU curtains, DE decor), so interior_takeoff counts it by room; tags = {type: tag} keeps the tags of the model. One Undo step. After building, take a screenshot and run check_design.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "room": {
+          "type": "string",
+          "enum": [
+            "living",
+            "dining",
+            "kitchen",
+            "bedroom",
+            "master_bedroom",
+            "bathroom",
+            "study"
+          ]
+        },
+        "points": {
+          "description": "The 4 corners in order, [[x,y],...] mm, as for create_room (a rectangle)",
+          "minItems": 4,
+          "maxItems": 4,
+          "type": "array",
+          "items": {
+            "minItems": 2,
+            "maxItems": 3,
+            "type": "array",
+            "items": {
+              "type": "number"
+            }
+          }
+        },
+        "name": {
+          "description": "Room name, as given to create_room, e.g. \"Master bedroom\"; default: the kind of room",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "openings": {
+          "description": "The door and windows, as for create_room: {edge 1-4, offset from the start of that edge, width, sill, type or a DR/WN/GL tag}",
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "edge": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 4
+                  },
+                  "offset": {
+                    "default": 0,
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "width": {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                  },
+                  "height": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                        "exclusiveMinimum": 0
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "sill": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                        "minimum": 0
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "type": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "enum": [
+                          "door",
+                          "window",
+                          "glass",
+                          "opening"
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "tag": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "edge",
+                  "width"
+                ],
+                "additionalProperties": {}
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "level": {
+          "default": 0,
+          "description": "Finished floor level (mm)",
+          "type": "number"
+        },
+        "wall_finish": {
+          "default": 10,
+          "description": "Thickness of the wall finish inside the outline (walls.thickness of create_room): the furniture stands against its face",
+          "type": "number",
+          "minimum": 0
+        },
+        "height": {
+          "description": "Clear height to the ceiling (mm); default 2700",
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "style": {
+          "description": "Default modern_warm",
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "modern_warm",
+                "scandinavian",
+                "japandi",
+                "luxury_dark",
+                "indochine"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "seats": {
+          "description": "dining: 4, 6 or 8; default from the size of the room, fewer when the table would not fit",
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "const": 4
+                },
+                {
+                  "type": "number",
+                  "const": 6
+                },
+                {
+                  "type": "number",
+                  "const": 8
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "bed_width": {
+          "description": "bedroom: 1200, 1400, 1600 or 1800; default from the room",
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 800,
+              "maximum": 2200
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tags": {
+          "description": "Tag by furniture type, e.g. {\"bed\": \"FN-12 Bed oak 1600\", \"wardrobe\": \"JN-03 Wardrobe\"}",
+          "anyOf": [
+            {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "language": {
+          "description": "Names of tags, parts and materials; default: Vietnamese when the room name looks Vietnamese",
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "en",
+                "vi"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "dry_run": {
+          "default": true,
+          "description": "true = only return the plan (nothing is built); false = build it",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "room",
+        "points"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "export_for_render",
+    "description": "Export the model for rendering (Blender Cycles or another renderer) into a folder: <name>.obj with its .mtl and texture files (metres, Y up, triangulated; faces get the material they inherit from their group or component, so textures and UVs come through; the model itself is not changed), <name>_cameras.json (one camera per scene: eye, target, up in mm in SketchUp axes, vertical field of view in degrees, aspect, hidden tags), <name>_lights.json (objects tagged LT: centre, plan size, yaw, bottom and top in mm) and <name>_blender.py, which builds a Blender scene from them (cameras, a soft area light under each LT fitting, Cycles) and saves <name>.blend (a new file if one exists). Tell the user how to run it: blender -b -P <script>.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "folder": {
+          "type": "string",
+          "description": "Output folder, a full path, e.g. \"D:/Render/Showroom\" (created if missing)"
+        },
+        "name": {
+          "description": "File name without extension; default the model name",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scenes": {
+          "description": "Only these scenes as cameras; default every scene (the current view when there is none)",
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "current_view": {
+          "default": false,
+          "description": "Also a camera for the current view",
+          "type": "boolean"
+        },
+        "blender_script": {
+          "default": true,
+          "description": "Write <name>_blender.py",
+          "type": "boolean"
+        },
+        "overwrite": {
+          "default": false,
+          "description": "Replace an earlier export of the same name (ask the user first)",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "folder"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "export_web_walk",
+    "description": "Export the visible model as a web page the visitor walks through in first person (three.js, WebGL 2): a self-contained static folder with index.html, app.js, walk.css, LICENSES.txt, README.txt, model/scene.gltf + scene.bin + tex/ (metres, Y up, geometry merged by material, repeated components instanced, inherited materials kept) and model/walk.json (the perspective scenes as a list of views, rooms, LT lights, sun). The visitor collides with every surface; doors (tag DR, a tag or name with door / cửa, or an upright panel of the size of a door with a floor on both sides) open and close: E, click or tap. Desktop: mouse + W A S D, touch: a joystick. Lighting is direct light only (sun, sky, the nearest LT fittings) unless bake=true: then every face gets its place in one lightmap atlas (repeated components are no longer instanced) and Blender (3.6+, found on this computer, or its path in the extension settings or the BLENDER variable) bakes sun, sky and the LT fittings with Cycles into model/lightmap.jpg, in the background: soft shadows and bounced light, close to a render; the bake takes minutes (state running: tell the user, check model/lightmap.json later). Faces must look out of their solids (the front side is the lit one). The model is not changed. The folder must be served over http (any static host); preview=true serves it on 127.0.0.1 while this server runs and returns the address. Report stats and warnings to the user.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "folder": {
+          "type": "string",
+          "description": "Output folder, a full path, e.g. \"D:/Web/Showroom\" (created if missing)"
+        },
+        "title": {
+          "description": "Page title; default the model name",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "language": {
+          "description": "Language of the page controls; default from the names in the model",
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "en",
+                "vi"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scenes": {
+          "description": "Only these scenes as views, in this order of the model; default every perspective scene",
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "current_view": {
+          "default": false,
+          "description": "Also a view for the current camera",
+          "type": "boolean"
+        },
+        "instancing": {
+          "default": true,
+          "description": "Write a component placed 4 times or more once and instance it",
+          "type": "boolean"
+        },
+        "bake": {
+          "default": false,
+          "description": "Bake the lighting with Blender Cycles into a lightmap (needs Blender; takes minutes)",
+          "type": "boolean"
+        },
+        "lightmap_size": {
+          "default": 4096,
+          "description": "Lightmap atlas size in px (bake=true); 2048 for phones, 8192 for large models",
+          "anyOf": [
+            {
+              "type": "number",
+              "const": 1024
+            },
+            {
+              "type": "number",
+              "const": 2048
+            },
+            {
+              "type": "number",
+              "const": 4096
+            },
+            {
+              "type": "number",
+              "const": 8192
+            }
+          ]
+        },
+        "bake_samples": {
+          "default": 64,
+          "description": "Cycles samples of the bake",
+          "type": "integer",
+          "minimum": 4,
+          "maximum": 4096
+        },
+        "bake_wait": {
+          "default": 60,
+          "description": "Seconds to wait for the bake before answering (it goes on in the background)",
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "preview": {
+          "default": false,
+          "description": "Serve the folder on 127.0.0.1 and return the address",
+          "type": "boolean"
+        },
+        "overwrite": {
+          "default": false,
+          "description": "Replace an earlier export in this folder (ask the user first)",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "folder"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "create_box",
+    "description": "Create a rectangular box (group). width along X, depth along Y, height along Z, in mm.\norigin [x,y,z] mm is the lower-left corner. Missing tags/materials are created; color is '#RRGGBB' or a color name (only applied when the material is newly created; an existing material keeps its color). Returns: {id, persistent_id, type, name, tag, material, bounds_mm{min,max,size}}.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "width": {
+          "type": "number",
+          "description": "Size along the X axis (mm), > 0"
+        },
+        "depth": {
+          "type": "number",
+          "description": "Size along the Y axis (mm), > 0"
+        },
+        "height": {
+          "type": "number",
+          "description": "Size along the Z axis (mm), > 0"
+        },
+        "origin": {
+          "description": "MIN corner (bottom-left-front) [x,y,z] mm, NOT the center; default [0,0,0]",
+          "anyOf": [
+            {
+              "minItems": 2,
+              "maxItems": 3,
+              "type": "array",
+              "items": {
+                "type": "number"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tag": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "material": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "color": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "width",
+        "depth",
+        "height"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "create_shape",
+    "description": "Draw a flat face from a polygon (list of [x,y,z] mm points, >= 3 coplanar points) in a new group.\npushpull (mm) extrudes it into a solid (e.g. draw a floor outline, then pull it up to the slab thickness). Returns: {id, persistent_id, type, name, tag, material, bounds_mm{min,max,size}}.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "points": {
+          "description": "Polygon vertices [[x,y,z],...] mm, >= 3 coplanar points, in order around the perimeter",
+          "type": "array",
+          "items": {
+            "minItems": 2,
+            "maxItems": 3,
+            "type": "array",
+            "items": {
+              "type": "number"
+            }
+          }
+        },
+        "pushpull": {
+          "description": "Extrusion thickness (mm); a horizontal face is pulled up along +Z",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tag": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "material": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "color": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "points"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "create_lines",
+    "description": "Draw a polyline through [x,y,z] mm points in a new group. close_face=true: closes back to the first point and creates a face (the result has face_created).",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "points": {
+          "type": "array",
+          "items": {
+            "minItems": 2,
+            "maxItems": 3,
+            "type": "array",
+            "items": {
+              "type": "number"
+            }
+          }
+        },
+        "close_face": {
+          "default": false,
+          "type": "boolean"
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tag": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "points"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "insert_component",
+    "description": "Insert a component: from a .skp file (path, e.g. 'D:/Library/table.skp') or from a definition already in\nthe model (definition = name). position [x,y,z] mm, rotation_deg rotates about the Z axis.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "definition": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "position": {
+          "description": "Insertion point (component origin) [x,y,z] mm",
+          "anyOf": [
+            {
+              "minItems": 2,
+              "maxItems": 3,
+              "type": "array",
+              "items": {
+                "type": "number"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rotation_deg": {
+          "default": 0,
+          "type": "number"
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tag": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "material": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "transform_entities",
+    "description": "Move / rotate / scale entities. Empty entity_ids = use the current selection.\ntranslate [dx,dy,dz] mm; rotate_deg about axis (default Z) at pivot (mm, default entity center);\nscale is a uniform factor. Order applied: scale -> rotate -> translate.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "entity_ids": {
+          "description": "Ids from tool results (selection_info, create_*...); only valid in the current SketchUp session. Empty = current selection.",
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "translate": {
+          "description": "RELATIVE offset [dx,dy,dz] mm, not a target position",
+          "anyOf": [
+            {
+              "minItems": 2,
+              "maxItems": 3,
+              "type": "array",
+              "items": {
+                "type": "number"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rotate_deg": {
+          "description": "Rotation angle (degrees), positive = counterclockwise when viewed from the axis tip",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "axis": {
+          "description": "Rotation axis [x,y,z]; default [0,0,1]",
+          "anyOf": [
+            {
+              "minItems": 3,
+              "maxItems": 3,
+              "type": "array",
+              "items": {
+                "type": "number"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scale": {
+          "description": "Uniform scale factor, > 0 (e.g. 1.5)",
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pivot": {
+          "description": "Rotation/scale center [x,y,z] mm; default = bounding box center of the FIRST entity",
+          "anyOf": [
+            {
+              "minItems": 2,
+              "maxItems": 3,
+              "type": "array",
+              "items": {
+                "type": "number"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "set_material",
+    "description": "Apply a material to entities (entity_ids or the current selection). A missing material is created with color; an EXISTING material keeps its color (unless update_existing=true).",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "material": {
+          "type": "string"
+        },
+        "color": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "entity_ids": {
+          "description": "Ids from tool results (selection_info, create_*...); only valid in the current SketchUp session. Empty = current selection.",
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "back_too": {
+          "default": false,
+          "type": "boolean"
+        },
+        "update_existing": {
+          "description": "true = also recolor an EXISTING material (affects EVERY entity that uses it)",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "material"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "idempotentHint": true
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "set_tag",
+    "description": "Assign a tag to entities (entity_ids or the current selection). A missing tag is created (in its category folder with its category color when it follows the tag standard). Tag groups/components, not raw faces or edges.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "tag": {
+          "type": "string"
+        },
+        "entity_ids": {
+          "description": "Ids from tool results (selection_info, create_*...); only valid in the current SketchUp session. Empty = current selection.",
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "tag"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "idempotentHint": true
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "make_group",
+    "description": "Put existing entities into a new group (they must be at the level being edited, e.g. the top level). Use it for rooms: a named group WITHOUT a tag (e.g. name \"Living room\") holding the finishes and items of that room, so interior_takeoff can split quantities by room. With tag, it makes an assembly (e.g. several skirting runs). Returns: {id, persistent_id, type, name, tag, material, bounds_mm{min,max,size}}.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "entity_ids": {
+          "description": "Ids from tool results (selection_info, create_*...); only valid in the current SketchUp session.",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          }
+        },
+        "name": {
+          "description": "Group name, e.g. the room name \"Living room\" or \"Level 2 / Bedroom 1\" is built from nested rooms",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tag": {
+          "description": "Leave empty for a room",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "entity_ids"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "delete_entities",
+    "description": "Delete entities by id (ids are required; never deletes by selection). Can be undone.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "entity_ids": {
+          "description": "Ids from tool results (selection_info, create_*...); only valid in the current SketchUp session.",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          }
+        }
+      },
+      "required": [
+        "entity_ids"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "select_entities",
+    "description": "Select entities by id in SketchUp (so the user can see them, or for later tools to use).",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "entity_ids": {
+          "description": "Ids from tool results (selection_info, create_*...); only valid in the current SketchUp session.",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          }
+        },
+        "clear": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "entity_ids"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "idempotentHint": true
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "undo",
+    "description": "Undo the last step in SketchUp (every model-editing tool is one Undo step).",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {}
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "run_ruby",
+    "description": "Run arbitrary Ruby code in SketchUp (Ruby API). Use it when the other tools are not enough.\nUseful objects: Sketchup.active_model, model.entities, model.selection. Internal units are inches:\nuse 1000.mm, x.to_mm. The whole snippet is one Undo step. Returns the last value (inspect) and the puts output.\nRules: do NOT call start_operation/commit_operation (the bridge already wraps the code in one Undo step); find entities with Sketchup.active_model.find_entity_by_id(id); check face.normal before pushpull; vertex coordinates inside a group are local (multiply by the parent group transformation); end with a value or puts; never call exit.\nPitfalls: names can be stored in another Unicode form (accented letters decomposed), so materials[\"...\"] or layers[\"...\"] may return nil: compare name.unicode_normalize(:nfc) instead. Build a new component in a group, then group.to_component (entities of a fresh definitions.add can turn into \"reference to deleted Entities\"). add_faces_from_mesh drops non-planar quads: give it triangles, and soften edges yourself. undo_step=false runs without wrapping an Undo step (for code that opens its own, e.g. a renderer); deferred=true runs it just after this call returns (long tasks such as a render, which would time out), then check it with KhuongDoan::SuMcp.deferred_status.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "undo_step": {
+          "default": true,
+          "description": "false = do not wrap the code in one Undo step",
+          "type": "boolean"
+        },
+        "deferred": {
+          "default": false,
+          "description": "true = run after this call returns (outside any Undo step); SketchUp is busy until it finishes",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "code"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "set_view",
+    "description": "Set a standard view and zoom extents. iso defaults to perspective, the other views to parallel projection.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "view": {
+          "default": "iso",
+          "type": "string",
+          "enum": [
+            "iso",
+            "top",
+            "bottom",
+            "front",
+            "back",
+            "left",
+            "right"
+          ]
+        },
+        "perspective": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "zoom_extents": {
+          "default": true,
+          "type": "boolean"
+        }
+      }
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "idempotentHint": true
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "screenshot",
+    "description": "Capture the SketchUp viewport and return the image so Claude can see it directly (to check modelling results).\nEmpty view = keep the current view. With view, the camera changes only temporarily for the capture and the previous view is restored afterwards.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "view": {
+          "description": "Temporary capture view; empty = the user's current view",
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "iso",
+                "top",
+                "bottom",
+                "front",
+                "back",
+                "left",
+                "right"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_size": {
+          "default": 1024,
+          "description": "Longest image side (px), keeps the viewport aspect ratio",
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 4096
+        },
+        "width": {
+          "description": "Fixed size (use together with height); if only width or height is given it is treated as the longest side",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 16,
+              "maximum": 4096
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "height": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 16,
+              "maximum": 4096
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "export_png",
+    "description": "Export the viewport as a PNG/JPG file (e.g. 'D:/Export/perspective.png'). width/height in pixels; view changes the camera first. An existing file is replaced only with overwrite=true.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "width": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 16,
+              "maximum": 16000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "height": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 16,
+              "maximum": 16000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "view": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "iso",
+                "top",
+                "bottom",
+                "front",
+                "back",
+                "left",
+                "right"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "transparent": {
+          "default": false,
+          "type": "boolean"
+        },
+        "overwrite": {
+          "default": false,
+          "description": "Replace the file if it already exists (ask the user first)",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "export_file",
+    "description": "Export the model to a 3D/2D file chosen by extension (dae, obj, stl, fbx, dwg, dxf, 3ds...). Some formats require SketchUp Pro. For obj, fbx, dae and 3ds, faces that inherit their material from a group or component get it for the export, so textures and UVs are exported too (the model itself is not changed). For Blender use OBJ: SketchUp may write ASCII FBX, which Blender cannot read. An existing file is replaced only with overwrite=true.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "bake_materials": {
+          "default": true,
+          "description": "Give inherited materials to the faces for the export (obj, fbx, dae, 3ds)",
+          "type": "boolean"
+        },
+        "options": {
+          "description": "SketchUp exporter options, e.g. {\"swap_yz\": true, \"triangulated_faces\": true, \"texture_maps\": true, \"edges\": false}",
+          "anyOf": [
+            {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {
+                "type": [
+                  "boolean",
+                  "number",
+                  "string"
+                ]
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "overwrite": {
+          "default": false,
+          "description": "Replace the file if it already exists (ask the user first)",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "save_model",
+    "description": "Save the model. Empty path = save the current file; with path = Save As (an existing file is replaced only with overwrite=true).",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "overwrite": {
+          "default": false,
+          "description": "Replace the file if it already exists (ask the user first)",
+          "type": "boolean"
+        }
+      }
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "open_model",
+    "description": "Open a .skp file in SketchUp.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "new_model",
+    "description": "Create a new (empty) model.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {}
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "plan_symbols",
+    "description": "The furniture of the 3D model as 2D plan symbols for a CAD drawing: one symbol (block) per kind of piece and one insert per piece, instead of loose lines. Reads the model only: nothing in SketchUp is changed, so it is safe on a model someone else built. Works without tags or names: a piece is the first group or component, going down from the top, that carries an item tag (FN, JN, SN, EQ, DE), that you name (names, tags, entity_ids, selection), or that has the size of a piece of furniture and does not hold several pieces; a chair made of groups named after materials is one piece. The same component, the same shape in separate groups (also turned or mirrored), and shapes that differ by a few mm become one symbol. Each symbol is the top view of the piece in its own axes: the real outline (not a bounding box), the edges seen from above, and, for a piece higher than cut_height, the cut lines on their own layer. building=true adds the walls, columns, doors and glass of the model, cut at cut_height, and the list of the doors. Result: a picture, symbols (no, name, size W x D x H, count), unnamed (pieces without a name or a tag, with the guess of what they are, for the user to check: labels), skipped and holders (what was passed over and what was opened, to adjust min_size, max_size, depth, names). dxf_path writes a DXF with one BLOCK per symbol and one INSERT per piece (AutoCAD MCP: import_drawing with explode=false); json_path writes the symbols as entities {type: \"polyline\", points, closed, layer} relative to the base point and the inserts {symbol, at, rotation, scale, layer} (AutoCAD MCP: insert_plan_symbols {json_path} where it has that tool, else define_block, then draw_entities type=block with the scale as given: [1, -1] is a mirrored piece). list_only=true lists the pieces found without reading any mesh: use it first on a large model. A second call on an unchanged model is fast. ceiling=true gives the reflected ceiling plan instead: the lights, air grilles, sprinklers, detectors and other things on the ceiling as blocks with their numbers, the outlines and steps of the ceiling, and the height of each part of it (ceiling.levels). Units mm, Y up, angles in degrees counter-clockwise.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "entity_ids": {
+          "description": "Look only inside these groups/components",
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "selection": {
+          "default": false,
+          "description": "Look only inside the current selection",
+          "type": "boolean"
+        },
+        "within": {
+          "description": "Only the pieces whose centre lies in this rectangle of the plan [x0, y0, x1, y1] (mm): one room",
+          "anyOf": [
+            {
+              "minItems": 4,
+              "maxItems": 4,
+              "type": "array",
+              "items": {
+                "type": "number"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "items": {
+          "default": "auto",
+          "description": "as_given: each entity given (entity_ids or selection) is one piece",
+          "type": "string",
+          "enum": [
+            "auto",
+            "as_given"
+          ]
+        },
+        "names": {
+          "description": "Only the groups/components whose name contains one of these texts are pieces (accents and case do not count)",
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tags": {
+          "description": "Only the groups/components on a tag containing one of these texts are pieces",
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "codes": {
+          "description": "Tag codes that mark a piece (default FN, JN, SN, EQ, DE; for the ceiling LT, EQ)",
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "exclude_names": {
+          "description": "Whole words: a group/component with one of them in its name is passed over. The building is always passed over: tags and names with a building code (EX-01, WN-02...), and things named or tagged wall, door, window, column, floor, ceiling, beam, stair (English or Vietnamese) and shaped like one; skipped.excluded lists them",
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "depth": {
+          "description": "Take the pieces at this nesting depth (0 = top level) instead of guessing",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 12
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min_size": {
+          "description": "Smaller things are passed over (default 150 mm; for the ceiling 40)",
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_size": {
+          "description": "A group longer than this on plan is opened and its children looked at (default 3200 mm)",
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "z_from": {
+          "default": 0,
+          "description": "Level of the floor (mm)",
+          "type": "number"
+        },
+        "labels": {
+          "description": "Names for the blocks, by the id of any of its pieces or by the symbol name of an earlier answer: {\"12345\": \"Meeting chair\", \"ITEM_600X600X450\": \"Pouf\"}. The model is not changed",
+          "anyOf": [
+            {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "guess_names": {
+          "default": true,
+          "description": "Pieces without a name get one from the names inside them or from their shape (CHAIR_506X465X772); each is marked as a guess. false: ITEM_...",
+          "type": "boolean"
+        },
+        "language": {
+          "description": "Language of the guessed names (default: that of the tags and names in the model)",
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "en",
+                "vi"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "similar": {
+          "description": "Symbols whose lines differ by this many mm or less become one (default 5; 0: only the same shape)",
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "detail": {
+          "default": "normal",
+          "description": "outline: outlines only; fine: more and shorter lines",
+          "type": "string",
+          "enum": [
+            "outline",
+            "normal",
+            "fine"
+          ]
+        },
+        "max_lines": {
+          "description": "Most detail lines kept in one symbol, the longest first (normal 120, fine 600)",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 5000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "merge_gap": {
+          "description": "Parts of one piece closer than this get one outline, e.g. the slats of a screen (default: only when a piece has more than 24 outlines)",
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "match_geometry": {
+          "default": true,
+          "description": "Compare the shape of separate groups, so copies that are no longer one definition share a symbol",
+          "type": "boolean"
+        },
+        "include_hidden": {
+          "default": false,
+          "type": "boolean"
+        },
+        "max_faces": {
+          "description": "Most faces read from the model (default 3,000,000); pieces beyond it are drawn as rectangles",
+          "anyOf": [
+            {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "list_only": {
+          "default": false,
+          "type": "boolean"
+        },
+        "preview": {
+          "default": true,
+          "description": "Also return a picture of the result; the number on a piece is the \"no\" of its symbol",
+          "type": "boolean"
+        },
+        "dxf_path": {
+          "description": "DXF file to write (absolute path, e.g. D:/Export/furniture.dxf)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "json_path": {
+          "description": "JSON file to write (absolute path, e.g. D:/Export/furniture.json)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "overwrite": {
+          "default": false,
+          "description": "Replace the file if it already exists (ask the user first)",
+          "type": "boolean"
+        },
+        "ceiling": {
+          "default": false,
+          "description": "The ceiling instead of the furniture, seen from below and laid over the floor plan (not mirrored). A light is what is tagged LT or EQ, has a telling name (downlight, đèn thả, diffuser, sprinkler...) or is a small thing above 2 m; the ceiling is what is tagged CL or named ceiling, else, where a room has none, the floor above. Things that differ in kind or in tag never share a block",
+          "type": "boolean"
+        },
+        "z_top": {
+          "description": "Things that start this high above the floor are left out: ceilings, ceiling lights (default 2200); tagged pieces stay, except equipment on the ceiling (EQ). With ceiling=true: the height of the storey (default: up to the floor above, 4500 at most)",
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cut_height": {
+          "description": "Height of the plan cut above the floor (default 1200)",
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cut": {
+          "default": true,
+          "description": "false: every piece is drawn whole, seen from above",
+          "type": "boolean"
+        },
+        "building": {
+          "default": false,
+          "description": "Also the walls, columns, doors, glass and stairs, cut at cut_height, as polylines (walls and columns: closed outlines, joined where they touch) on A-WALL, S-COLS, A-DOOR, A-GLAZ, A-FLOR-STRS",
+          "type": "boolean"
+        },
+        "layers": {
+          "description": "CAD layer by tag code and kind, e.g. {\"FN\": \"A-FURN\", \"JN\": \"A-FLOR-CASE\", \"loose\": \"A-FURN\", \"tall\": \"A-FLOR-CASE\", \"cut\": \"A-FURN-CUT\", \"wall\": \"A-WALL\", \"door\": \"A-DOOR\", \"glass\": \"A-GLAZ\", \"column\": \"S-COLS\"}",
+          "anyOf": [
+            {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "idempotentHint": true
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "elevation_symbols",
+    "description": "The furniture of the 3D model as 2D elevation symbols (seen from the side), for interior elevations in CAD: one block per kind of piece as it is seen from that side, and one insert per piece at [distance along the wall, height above the floor]. The pieces are found as in plan_symbols, and the DXF and JSON files have the same form; the inserts are listed from the back to the front (depth: distance along the view). What a piece in front hides is not drawn: a piece hidden in part gets a block of its own with the lines in sight (NAME_T1), one hidden wholly is listed in hidden_pieces; trim_hidden=false draws every piece whole, one block per kind. Give within = the part of the room in front of one wall and look = the direction you look in (north = towards +Y, the wall at the top of the plan). Walls, floors and ceilings are not drawn. With AutoCAD MCP insert_plan_symbols give each elevation a name of its own. Reads the model only.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "look": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "north",
+                "east",
+                "south",
+                "west"
+              ]
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "description": "Direction of view: north = +Y, east = +X, or an angle in degrees counter-clockwise from +X"
+        },
+        "origin": {
+          "description": "Point of the plan [x, y] (mm) where the drawing starts at 0: the left end of the wall as you look at it (default: the left end of the pieces found)",
+          "anyOf": [
+            {
+              "minItems": 2,
+              "maxItems": 3,
+              "type": "array",
+              "items": {
+                "type": "number"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "entity_ids": {
+          "description": "Look only inside these groups/components",
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "selection": {
+          "default": false,
+          "description": "Look only inside the current selection",
+          "type": "boolean"
+        },
+        "within": {
+          "description": "Only the pieces whose centre lies in this rectangle of the plan [x0, y0, x1, y1] (mm): one room",
+          "anyOf": [
+            {
+              "minItems": 4,
+              "maxItems": 4,
+              "type": "array",
+              "items": {
+                "type": "number"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "items": {
+          "default": "auto",
+          "description": "as_given: each entity given (entity_ids or selection) is one piece",
+          "type": "string",
+          "enum": [
+            "auto",
+            "as_given"
+          ]
+        },
+        "names": {
+          "description": "Only the groups/components whose name contains one of these texts are pieces (accents and case do not count)",
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tags": {
+          "description": "Only the groups/components on a tag containing one of these texts are pieces",
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "codes": {
+          "description": "Tag codes that mark a piece (default FN, JN, SN, EQ, DE; for the ceiling LT, EQ)",
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "exclude_names": {
+          "description": "Whole words: a group/component with one of them in its name is passed over. The building is always passed over: tags and names with a building code (EX-01, WN-02...), and things named or tagged wall, door, window, column, floor, ceiling, beam, stair (English or Vietnamese) and shaped like one; skipped.excluded lists them",
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "depth": {
+          "description": "Take the pieces at this nesting depth (0 = top level) instead of guessing",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 12
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min_size": {
+          "description": "Smaller things are passed over (default 150 mm; for the ceiling 40)",
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_size": {
+          "description": "A group longer than this on plan is opened and its children looked at (default 3200 mm)",
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "z_from": {
+          "default": 0,
+          "description": "Level of the floor (mm)",
+          "type": "number"
+        },
+        "labels": {
+          "description": "Names for the blocks, by the id of any of its pieces or by the symbol name of an earlier answer: {\"12345\": \"Meeting chair\", \"ITEM_600X600X450\": \"Pouf\"}. The model is not changed",
+          "anyOf": [
+            {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "guess_names": {
+          "default": true,
+          "description": "Pieces without a name get one from the names inside them or from their shape (CHAIR_506X465X772); each is marked as a guess. false: ITEM_...",
+          "type": "boolean"
+        },
+        "language": {
+          "description": "Language of the guessed names (default: that of the tags and names in the model)",
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "en",
+                "vi"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "similar": {
+          "description": "Symbols whose lines differ by this many mm or less become one (default 5; 0: only the same shape)",
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "detail": {
+          "default": "normal",
+          "description": "outline: outlines only; fine: more and shorter lines",
+          "type": "string",
+          "enum": [
+            "outline",
+            "normal",
+            "fine"
+          ]
+        },
+        "max_lines": {
+          "description": "Most detail lines kept in one symbol, the longest first (normal 120, fine 600)",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 5000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "merge_gap": {
+          "description": "Parts of one piece closer than this get one outline, e.g. the slats of a screen (default: only when a piece has more than 24 outlines)",
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "match_geometry": {
+          "default": true,
+          "description": "Compare the shape of separate groups, so copies that are no longer one definition share a symbol",
+          "type": "boolean"
+        },
+        "include_hidden": {
+          "default": false,
+          "type": "boolean"
+        },
+        "max_faces": {
+          "description": "Most faces read from the model (default 3,000,000); pieces beyond it are drawn as rectangles",
+          "anyOf": [
+            {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "list_only": {
+          "default": false,
+          "type": "boolean"
+        },
+        "preview": {
+          "default": true,
+          "description": "Also return a picture of the result; the number on a piece is the \"no\" of its symbol",
+          "type": "boolean"
+        },
+        "dxf_path": {
+          "description": "DXF file to write (absolute path, e.g. D:/Export/furniture.dxf)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "json_path": {
+          "description": "JSON file to write (absolute path, e.g. D:/Export/furniture.json)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "overwrite": {
+          "default": false,
+          "description": "Replace the file if it already exists (ask the user first)",
+          "type": "boolean"
+        },
+        "z_top": {
+          "description": "Things that start this high above the floor are left out (default 2500); tagged pieces stay, except equipment flat on the ceiling",
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "trim_hidden": {
+          "default": true,
+          "description": "Leave out the lines hidden by pieces in front (a glass or shower screen hides nothing; other glass counts as solid). false: every block whole and transparent",
+          "type": "boolean"
+        },
+        "layers": {
+          "description": "CAD layer by tag code and kind, e.g. {\"FN\": \"A-FURN\", \"JN\": \"A-FLOR-CASE\", \"loose\": \"A-FURN\", \"tall\": \"A-FLOR-CASE\"}",
+          "anyOf": [
+            {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "look"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "idempotentHint": true
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "install_sketchup_bridge",
+    "description": "Install (or update) the \"SU MCP Bridge\" extension in SketchUp so the other tools can connect. Copies su_mcp.rb + su_mcp/main.rb into the Plugins folder of every SketchUp version found (Windows: %APPDATA%/SketchUp/SketchUp 20xx/SketchUp/Plugins). SketchUp must be restarted afterwards. Empty versions = every version opened at least once; dry_run=true only reports what would be done. Also returns the path of su_mcp.rbz for a manual install via Extension Manager.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "versions": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^\\d{4}$"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "dry_run": {
+          "default": false,
+          "type": "boolean"
+        }
+      }
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "idempotentHint": true,
+      "title": "Install SU MCP Bridge"
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  }
+]

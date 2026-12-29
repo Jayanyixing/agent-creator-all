@@ -41,6 +41,13 @@ python3 -B -m unittest discover -s tests -p 'test_rust_crates.py' -v
 
 用[无界面 DXF 指南](../skills/agent-creator-mac/references/headless-dxf.md)生成板件，回读一条闭合轮廓和四个 Ø10 mm 圆。另存副本将四孔改为 Ø12 mm，重开核对单位、四角、孔径和源件未变。另用含布局、块及中文路径的样本在真实 AcCoreConsole 验证版本、布局和实体回读。模拟转换测试覆盖失败时保留既有 DWG。
 
+## 原生比较与 SketchUp 隔离测试
+
+- `test_pdf_overlay.py` 自行构造 PDF。用 `ac-tools pdf-overlay a.pdf b.pdf controls.json 叠图` 及薄入口复核单页、仿射、多内容流、Form、裁剪、差异和线宽阈值。退出码 2 且 `ok=true` 表示已发布待复核报告，`ok=false` 表示本次失败。
+- `ac-tools img-compare --reference a.png --candidate b.png --spec spec.json --align bbox --out 图像` 的校验见 `test_img_compare.py`。对照 `raw`、`aligned`、区域和标记点，检查无掩码时指标为空。PDF 与图像对比请使用不同目录。
+- SketchUp 默认零 Node 直连 127.0.0.1:9876。自动化测试仅连接绑定在 `127.0.0.1:0` 的模拟桥，使用临时 HOME。原生流程不依赖 Node，旧代理对照测试及 Photoshop 的旧上游仍需要 Node。
+- 比较启动延迟可执行 `python3 tests/benchmark_sketchup.py ~/.local/bin/sketchup-mcp-rs ~/.local/share/sketchup-mcp/server/index.mjs`。此命令仅为对照旧版本而调用已安装的 Node。交替执行 11 轮，首轮预热不计入。启动至工具列表中位数 195.2 → 13.9 ms，约 14.1 倍。800 线段 PDF 的叠图约 26.2 倍，4000 × 3000 图像对比约 9.36 倍。详见 [基准条件](../README.md#本机实测)。
+
 ## SketchUp 与 Blender
 
 - 用两层建筑副本测试场景切换和标签可见性，核对隐藏父文件夹、相机、构件层级和贴图。尝试导出至已有 OBJ、MTL 或贴图位置，按覆盖选项核验原件保护。

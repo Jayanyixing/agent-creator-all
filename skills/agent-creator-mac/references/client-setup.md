@@ -29,7 +29,6 @@ cad_bin="$HOME/.local/bin/cad-dxf-rs"
 cad_py="$skill_dir/mcp/autocad/.venv/bin/python"
 cad_drawings="$skill_dir/mcp/autocad/drawings.py"
 su_bin="$HOME/.local/bin/sketchup-mcp-rs"
-su_upstream="$HOME/.local/share/sketchup-mcp/server/index.mjs"
 ps_bin="$HOME/.local/bin/photoshop-mcp-rs"
 ps_upstream="$skill_dir/mcp/photoshop/node_modules/@alisaitteke/photoshop-mcp/dist/index.js"
 ac_tools="$HOME/.local/bin/ac-tools"
@@ -37,14 +36,14 @@ uvx_bin="$(command -v uvx)"
 ```
 
 - `cad-dxf`：使用原生 Rust `~/.local/bin/cad-dxf-rs`（纯 Rust DXF 解析与白纸 PNG/SVG 渲染 + `AcCoreConsole` + Unix Socket 桌面桥；仅 `drawing_run` 懒加载 `CAD_DRAWING_PYTHON` + `CAD_DRAWINGS_PY`）。
-- `sketchup`：使用原生 Rust `~/.local/bin/sketchup-mcp-rs`（无头工具直接 `dlopen` 本机 `SketchUpAPI.framework`；桌面实时工具懒加载代理 `SKETCHUP_MCP_UPSTREAM`，设 `SKETCHUP_MCP_ENHANCED=0` 回退上游原版）。
+- `sketchup` 直接运行 `~/.local/bin/sketchup-mcp-rs`。默认由 Rust 直连 `127.0.0.1:9876`，无需配置 Node 路径。显式设 `SKETCHUP_MCP_NATIVE_BRIDGE=1` 可屏蔽继承的旧上游变量。要兼容旧 Node 代理时，取消该开关并显式设置 `SKETCHUP_MCP_UPSTREAM` 为旧 `index.mjs` 的绝对路径。另设 `SKETCHUP_MCP_ENHANCED=0` 可选择只暴露 40 个基础工具。
 - `photoshop`：使用原生 Rust `~/.local/bin/photoshop-mcp-rs`（62x 冷启动提速，内置零 Photoshop 离线工具 `photoshop_audit_psd` 调 `AC_TOOLS_BIN`，并懒加载代理 `PHOTOSHOP_MCP_UPSTREAM`；设 `PSMCP_VISUAL=0` 回退上游原版）。
 
 **Codex**
 
 ```sh
 codex mcp add cad-dxf --env CAD_DRAWING_PYTHON="$cad_py" --env CAD_DRAWINGS_PY="$cad_drawings" -- "$cad_bin"
-codex mcp add sketchup --env SKETCHUP_MCP_TIMEOUT=600 --env SKETCHUP_MCP_UPSTREAM="$su_upstream" -- "$su_bin"
+codex mcp add sketchup --env SKETCHUP_MCP_TIMEOUT=600 --env SKETCHUP_MCP_NATIVE_BRIDGE=1 -- "$su_bin"
 codex mcp add photoshop --env ANALYTICS_DISABLED=1 --env PSMCP_FEEDBACK=0 --env PSMCP_UPDATE_CHECK=0 \
   --env PHOTOSHOP_MCP_UPSTREAM="$ps_upstream" --env AC_TOOLS_BIN="$ac_tools" -- "$ps_bin"
 codex mcp add blender --env BLENDER_PORT=9877 -- "$uvx_bin" mcp-for-blender@2.5.2 --port 9877
@@ -56,7 +55,7 @@ codex mcp add blender --env BLENDER_PORT=9877 -- "$uvx_bin" mcp-for-blender@2.5.
 
 ```sh
 claude mcp add --scope user --transport stdio --env CAD_DRAWING_PYTHON="$cad_py" --env CAD_DRAWINGS_PY="$cad_drawings" cad-dxf -- "$cad_bin"
-claude mcp add --scope user --env SKETCHUP_MCP_TIMEOUT=600 --env SKETCHUP_MCP_UPSTREAM="$su_upstream" --transport stdio sketchup -- "$su_bin"
+claude mcp add --scope user --env SKETCHUP_MCP_TIMEOUT=600 --env SKETCHUP_MCP_NATIVE_BRIDGE=1 --transport stdio sketchup -- "$su_bin"
 claude mcp add --scope user --transport stdio --env ANALYTICS_DISABLED=1 --env PSMCP_FEEDBACK=0 --env PSMCP_UPDATE_CHECK=0 \
   --env PHOTOSHOP_MCP_UPSTREAM="$ps_upstream" --env AC_TOOLS_BIN="$ac_tools" photoshop -- "$ps_bin"
 claude mcp add --scope user --env BLENDER_PORT=9877 --transport stdio blender -- "$uvx_bin" mcp-for-blender@2.5.2 --port 9877
@@ -71,7 +70,7 @@ claude mcp add --scope user --env BLENDER_PORT=9877 --transport stdio blender --
             "env": {"CAD_DRAWING_PYTHON": "/Users/<user>/.gemini/config/skills/agent-creator-mac/mcp/autocad/.venv/bin/python",
                     "CAD_DRAWINGS_PY": "/Users/<user>/.gemini/config/skills/agent-creator-mac/mcp/autocad/drawings.py"}},
 "sketchup": {"command": "/Users/<user>/.local/bin/sketchup-mcp-rs", "args": [],
-             "env": {"SKETCHUP_MCP_TIMEOUT": "600", "SKETCHUP_MCP_UPSTREAM": "/Users/<user>/.local/share/sketchup-mcp/server/index.mjs"}},
+             "env": {"SKETCHUP_MCP_TIMEOUT": "600", "SKETCHUP_MCP_NATIVE_BRIDGE": "1"}},
 "photoshop": {"command": "/Users/<user>/.local/bin/photoshop-mcp-rs", "args": [],
               "env": {"ANALYTICS_DISABLED": "1", "PSMCP_FEEDBACK": "0", "PSMCP_UPDATE_CHECK": "0",
                       "PHOTOSHOP_MCP_UPSTREAM": "/Users/<user>/.gemini/config/skills/agent-creator-mac/mcp/photoshop/node_modules/@alisaitteke/photoshop-mcp/dist/index.js",
@@ -84,7 +83,7 @@ claude mcp add --scope user --env BLENDER_PORT=9877 --transport stdio blender --
 
 ```sh
 hermes mcp add cad-dxf --command "$cad_bin" --env CAD_DRAWING_PYTHON="$cad_py" --env CAD_DRAWINGS_PY="$cad_drawings"
-hermes mcp add sketchup --command "$su_bin" --env SKETCHUP_MCP_TIMEOUT=600 --env SKETCHUP_MCP_UPSTREAM="$su_upstream"
+hermes mcp add sketchup --command "$su_bin" --env SKETCHUP_MCP_TIMEOUT=600 --env SKETCHUP_MCP_NATIVE_BRIDGE=1
 hermes mcp add photoshop --command "$ps_bin" --env ANALYTICS_DISABLED=1 --env PSMCP_FEEDBACK=0 --env PSMCP_UPDATE_CHECK=0 \
   --env PHOTOSHOP_MCP_UPSTREAM="$ps_upstream" --env AC_TOOLS_BIN="$ac_tools"
 ```
@@ -101,4 +100,4 @@ CLI 包装脚本依次选择显式指定的程序、用户共享安装和技能�
 
 ## 已验证范围
 
-4 个原生 ARM64 Rust 引擎（`sketchup-mcp-rs v2.0.0`、`cad-dxf-rs v1.0.0`、`photoshop-mcp-rs v1.0.0`、`ac-tools v1.0.0`）已在 macOS Apple Silicon + AutoCAD 2027 + SketchUp 2026（26.0.428）+ Blender 5.3.0 + Antigravity / Codex 全链路实测通过（含 `McpIdle` 按需冷启动目录）。宿主内嵌运行时（Blender `bpy`、AutoCAD `AcMcpBridge.bundle` CRX 插件、PPTX `python-pptx` 及 `drawing_run` 懒加载 `ezdxf` Worker）均保持原生宿主运行。其余客户端按各自标准配置格式编写，首次使用时先调用一次只读工具确认连接。
+macOS 上以 TCP 模拟桥验证 SketchUp 直连。工具目录、无头模型、文件比较与模拟请求可离线验证。桌面插件执行、活动文档和撤销效果需要在独立的模型副本上另验。使用按需启动器时，SketchUp 的目录版本只跟踪 Rust 二进制，旧代理的 index.mjs 不再作为启动依赖。

@@ -1,55 +1,287 @@
-"""Optional integration with the pinned PDF extra, using synthetic two-page prints."""
+"""Native PDF regression cases, using only the Python standard library."""
+from __future__ import annotations
+
+import hashlib
 import json
+import os
+from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
-from importlib import metadata
-from importlib.util import find_spec
-from pathlib import Path
+import zlib
 
-try:
-    overlay_installed = (metadata.version("omnicad-skill") == "1.3.0"
-                         and find_spec("pypdf") is not None and find_spec("PIL") is not None)
-except metadata.PackageNotFoundError:
-    overlay_installed = False
+from rust_checks import CARGO, SKILL, build_binary
 
 
-@unittest.skipUnless(overlay_installed, "requires requirements-pdf-overlay.txt")
+def stream(content, attrs="", compress=False):
+    data = content.encode("ascii") if isinstance(content, str) else content
+    if compress:
+        data = zlib.compress(data)
+        attrs += " /Filter /FlateDecode"
+    return f"<< /Length {len(data)} {attrs} >>\nstream\n".encode() + data + b"\nendstream"
+
+
+def plot(path, content, *, page="", parent="", extras=(), contents="5 0 R", compress=False):
+    """A blank first page and a vector second page. Extra objects start at 6."""
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        f"<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] /MediaBox [0 0 200 200] {parent} >>".encode(),
+        b"<< /Type /Page /Parent 2 0 R >>",
+        f"<< /Type /Page /Parent 2 0 R /Contents {contents} {page} >>".encode(),
+        stream(content, compress=compress), *extras,
+    ]
+    data = bytearray(b"%PDF-1.6\n%\xe2\xe3\xcf\xd3\n")
+    offsets = []
+    for i, obj in enumerate(objects, 1):
+        offsets.append(len(data))
+        data.extend(f"{i} 0 obj\n".encode() + obj + b"\nendobj\n")
+    start = len(data)
+    data.extend(f"xref\n0 {len(objects)+1}\n0000000000 65535 f \n".encode())
+    for offset in offsets:
+        data.extend(f"{offset:010d} 00000 n \n".encode())
+    data.extend(f"trailer\n<< /Size {len(objects)+1} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n".encode())
+    path.write_bytes(data)
+
+
+@unittest.skipUnless(CARGO, "requires the native ac-tools build")
 class OverlayTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.binary = build_binary("ac-tools")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.ref, self.gen, self.control = [self.root / name for name in ("改前.pdf", "改后.pdf", "controls.json")]
+        self.points = [[0, 0], [100, 0], [0, 100]]
+        self.controls()
+        for p in [self.ref, self.gen]:
+            plot(p, "1 w 20 30 m 120 30 l S")
+
+    def controls(self, **kwargs):
+        values = dict(reference=self.points, generated=self.points, tolerance_pt=0.1)
+        values.update(kwargs)
+        self.control.write_text(json.dumps(values))
+
+    def invoke(self, output, *options, pages=(2, 2), wrapper=False):
+        cmd = ([sys.executable, "-S", str(SKILL / "scripts/pdf_overlay.py")] if wrapper
+               else [str(self.binary), "pdf-overlay"])
+        return subprocess.run([*cmd, self.ref, self.gen, self.control, output,
+                               "--reference-page", str(pages[0]), "--generated-page", str(pages[1]),
+                               *map(str, options)], env=dict(os.environ, AC_TOOLS_BIN=str(self.binary)),
+                              capture_output=True, text=True, timeout=20)
+
+    def check(self, name, exit_code, *options, **kwargs):
+        output = self.root / name
+        result = self.invoke(output, *options, **kwargs)
+        self.assertEqual(result.returncode, exit_code, result.stderr + result.stdout)
+        self.assertTrue(json.loads(result.stdout)["ok"], result.stderr)
+        report = json.loads((output / "differences.json").read_bytes())
+        self.assertEqual(report["review_required"], exit_code == 2)
+        self.assertEqual(report["drawing_accepted"], exit_code == 0)
+        self.assertIn("schema_version", report)
+        png = (output / "overlay.png").read_bytes()
+        self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(list(struct.unpack(">II", png[16:24])), report["overlay"]["size_px"])
+        for key, p in [("reference", self.ref), ("generated", self.gen), ("controls", self.control)]:
+            self.assertEqual(report["inputs"][key]["sha256"], hashlib.sha256(p.read_bytes()).hexdigest())
+        return report
+
     def test_page_selection_geometry_changes_and_lineweight_limit(self):
-        from pypdf import PdfWriter
-        from pypdf.generic import DecodedStreamObject, NameObject
+        for name, width, x, differences in [("位置", 1, 25, 1), ("线宽", 4, 20, 0)]:
+            with self.subTest(name=name):
+                plot(self.gen, f"{width} w {x} 30 m 120 30 l S")
+                report = self.check(name, 2)
+                self.assertEqual(report["reference_page"], 2)
+                self.assertEqual(report["generated_page"], 2)
+                self.assertEqual(len(report["geometry"]["missing"]), differences)
+                self.assertEqual(len(report["geometry"]["extra"]), differences)
+                self.assertEqual(report["width"]["exceeded"], 1 - differences)
+                self.assertEqual(report["width"]["max_delta_pt"], width - 1)
 
-        def plot(path, width, x):
-            writer = PdfWriter()
-            writer.add_blank_page(width=200, height=200)
-            page = writer.add_blank_page(width=200, height=200)
-            content = DecodedStreamObject()
-            content.set_data(f"{width} w {x} 30 m 120 30 l S".encode("ascii"))
-            page[NameObject("/Contents")] = writer._add_object(content)
-            writer.write(path)
+    def test_wrapper_no_python_packages_and_no_overwrite(self):
+        self.check("同版", 0, wrapper=True)
+        out = self.root / "同版"
+        before = (out / "differences.json").read_bytes()
+        plot(self.gen, "1 w 25 30 m 120 30 l S")
+        self.assertNotEqual(self.invoke(out).returncode, 0)
+        self.assertEqual((out / "differences.json").read_bytes(), before)
+        self.check("同版", 2, "--overwrite", wrapper=True)
+        self.assertNotEqual((out / "differences.json").read_bytes(), before)
 
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            reference = root / "改前.pdf"
-            generated = root / "改后.pdf"
-            plot(reference, 1, 20)
-            controls = root / "controls.json"
-            points = [[0, 0], [100, 0], [0, 100]]
-            controls.write_text(json.dumps({"reference": points, "generated": points, "tolerance_pt": 0.1}))
-            for name, width, x, differences in [("位置", 1, 25, 1), ("线宽", 4, 20, 0)]:
-                with self.subTest(name=name):
-                    plot(generated, width, x)
-                    output = root / name
-                    result = subprocess.run([sys.executable, "-m", "omnicad", "pdf-compare",
-                                             str(reference), str(generated), str(controls), str(output),
-                                             "--reference-page", "2", "--generated-page", "2"],
-                                            capture_output=True, text=True)
-                    self.assertEqual(result.returncode, 2, result.stderr)
-                    report = json.loads((output / "differences.json").read_bytes())
-                    self.assertTrue(report["review_required"])
-                    self.assertFalse(report["drawing_accepted"])
-                    self.assertEqual(len(report["geometry"]["missing"]), differences)
-                    self.assertEqual(len(report["geometry"]["extra"]), differences)
-                    self.assertTrue((output / "overlay.png").read_bytes().startswith(b"\x89PNG"))
+    def test_least_squares_crop_and_inconsistent_control_residual(self):
+        generated = [[10, 10], [60, 10], [110, 10], [10, 60], [60, 60]]
+        reference = [[2*x-20, 2*y-20] for x, y in generated]
+        self.controls(reference=reference, generated=generated)
+        plot(self.gen, "0.5 w 70 25 m 20 25 l S")
+        r = self.check("配准", 0, "--crop", 10, 10, 130, 70)
+        self.assertEqual(r["overlay"]["view_pt"], [10, 10, 130, 70])
+        self.assertAlmostEqual(r["registration"]["scale_x"], 2.0)
+        self.assertAlmostEqual(r["registration"]["max_residual_pt"], 0.0)
+        reference[-1][1] += 6
+        self.controls(reference=reference, generated=generated)
+        r = self.check("残差", 2)
+        self.assertGreater(r["registration"]["max_residual_pt"], 0.1)
+        self.assertIn("residual", str(r["warnings"]))
+
+    def test_nested_compressed_form_and_split_streams(self):
+        attrs = "/Subtype /Form /BBox [0 0 100 100]"
+        resources = "/Resources << /XObject << /Outline 7 0 R >> >>"
+        plot(self.gen, "q 1 0 0 1 10 10 cm", parent=resources,
+             contents="[5 0 R 6 0 R]", compress=True, extras=[
+                 stream("/Outline Do Q"),
+                 stream("/Part Do", attrs+" /Matrix [2 0 0 2 0 0] /Resources << /XObject << /Part 8 0 R >> >>", True),
+                 stream("0.5 w 5 10 m 55 10 l S", attrs, True),
+             ])
+        self.assertEqual(self.check("嵌套图块", 0)["geometry"]["matched"], 1)
+
+    def test_flate_decode_parameters_follow_filter_arrays(self):
+        data = zlib.compress(b"1 w 20 30 m 120 30 l S")
+        for i, params in enumerate(("[null]", "[<< /Predictor 1 >>]", "[7 0 R]")):
+            plot(self.gen, "", contents="6 0 R", extras=[
+                stream(data, "/Filter [/FlateDecode] /DecodeParms " + params), b"<< /Predictor 1 >>"])
+            self.check(f"压缩参数{i}", 0, "--crop", 0, 0, 1, 1)
+        for params in ("[null null]", "[<< /Predictor 12 >>]"):
+            plot(self.gen, "", contents="6 0 R", extras=[
+                stream(data, "/Filter [/FlateDecode] /DecodeParms " + params)])
+            self.assertNotEqual(self.invoke(self.root / "不支持").returncode, 0)
+            self.assertFalse((self.root / "不支持").exists())
+
+    def test_clip_inside_fill_and_partial_stroke_are_not_lost(self):
+        shared = "1 w 20 170 m 130 170 l S "
+        plot(self.ref, shared)
+        crop = ("--crop", 40, 40, 41, 41)
+        for form in (False, True):
+            for kind, path in (("fill", "10 10 180 150 re f"),
+                               ("stroke", "10 w 10 39 m 180 39 l S"),
+                               ("curve", "10 w 10 39 m 40 38 130 38 180 39 c S")):
+                if form:
+                    plot(self.gen, shared + "/Fx Do", page="/Resources << /XObject << /Fx 6 0 R >> >>",
+                         extras=[stream(path, "/Subtype /Form /BBox [40 40 140 120]", True)])
+                else:
+                    plot(self.gen, shared + "q 40 40 100 80 re W n " + path + " Q")
+                report = self.check(f"裁剪{form}{kind}", 2, *crop)
+                if kind == "fill":
+                    self.assertEqual(len(report["geometry"]["extra"]), 4)
+                else:
+                    self.assertIn("stroke width", str(report["warnings"]))
+        plot(self.ref, shared + "40 40 100 80 re f")
+        plot(self.gen, shared + "q 40 40 100 80 re W n 10 10 180 150 re f Q")
+        self.check("相同可见边界", 0, *crop)
+        plot(self.ref, "10 w 40 40 m 140 40 l S")
+        plot(self.gen, "q 40 40 100 80 re W n 10 w 10 40 m 180 40 l S Q")
+        self.assertIn("stroke width", str(self.check("半线宽", 2, *crop)["warnings"]))
+
+    def test_decimal_precision_and_local_one_to_one_matching(self):
+        crop = ("--crop", 0, 0, 1, 1)
+        plot(self.gen, "1.1 w 20.1 30 m 120.1 30 l S")
+        self.assertEqual(self.check("小数容差", 0, *crop)["geometry"]["matched"], 1)
+        plot(self.gen, "1.1001 w 20 30 m 120 30 l S")
+        self.assertEqual(self.check("小数超宽", 2, *crop)["width"]["exceeded"], 1)
+        plot(self.gen, "1 w 20.1001 30 m 120 30 l S")
+        self.assertEqual(len(self.check("小数超限", 2, *crop)["geometry"]["missing"]), 1)
+        lines = ["1 w 10 20 m 140 20 l S", "1 w 10 20.09 m 140 20.09 l S"]
+        plot(self.gen, "1 w 10 20.01 m 140 20.01 l S 1 w 10 19.92 m 140 19.92 l S")
+        for i, order in enumerate((lines, lines[::-1])):
+            plot(self.ref, " ".join(order))
+            self.assertEqual(self.check(f"邻线{i}", 0, *crop)["geometry"]["matched"], 2)
+        plot(self.ref, "1 w 10 20 m 140 20 l S 2 w 10 20.07 m 140 20.07 l S")
+        plot(self.gen, "2 w 10 20 m 140 20 l S 1 w 10 20.07 m 140 20.07 l S")
+        self.assertEqual(self.check("相邻线宽", 0, *crop)["width"]["compared"], 2)
+
+    def test_visible_page_rotation_user_units_and_clip(self):
+        plot(self.gen, "0.5 w 85 20 m 85 70 l S",
+             page="/UserUnit 2", parent="/Rotate 90 /CropBox [10 10 100 100]")
+        r = self.check("旋转", 0)
+        self.assertEqual(r["inputs"]["generated"]["width_pt"], 180)
+        plot(self.gen, "20 0 100 200 re W n 0 30 m 190 30 l S")
+        self.check("裁切", 0)
+
+    def test_curve_fill_closure_duplicate_and_width_tolerance(self):
+        commands = ("q 1 0 0 1 1 0 cm 3 w 10 10 20 30 re B* Q "
+                    "2 3 m 4 50 54 80 77 80 c S "
+                    "10 80 m 20 100 l 35 120 l h f 40 30 10 25 re f* "
+                    "2 2 m 30 5 l 20 10 l s 1 1 3 4 re B")
+        plot(self.ref, commands)
+        plot(self.gen, commands, compress=True)
+        self.assertGreater(self.check("曲线", 0)["geometry"]["matched"], 30)
+        plot(self.gen, commands+" 1 1 3 4 re S")
+        self.assertEqual(len(self.check("重复", 2)["geometry"]["extra"]), 4)
+        self.controls(width_tolerance_pt=0.25)
+        plot(self.ref, "1 w 0 0 m 10 12 l S")
+        plot(self.gen, "1.25 w 10 12 m 0 0 l S")
+        self.check("宽度边界", 0)
+
+    def test_blank_pages_images_or_ignored_text_require_review(self):
+        self.assertIn("No comparable", str(self.check("空白", 2, pages=(1, 1))["warnings"]))
+        plot(self.gen, "20 30 m 120 30 l S BT (old) Tj ET")
+        self.assertIn("text", str(self.check("文字", 2)["warnings"]))
+        plot(self.gen, "/Im Do", page="/Resources << /XObject << /Im 6 0 R >> >>",
+             extras=[stream(b"\x11", "/Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray")])
+        self.assertIn("Image", str(self.check("扫描", 2)["warnings"]))
+
+    def test_invalid_controls_pages_and_crop_do_not_publish(self):
+        out = self.root / "invalid"
+        for extra in [dict(reference=[]), dict(tolerance_pt=0), dict(tolerance_pt=float("nan")),
+                      dict(generated=[[1, 1], [2, 2], [3, 3]]), dict(reference=[[0, 0]]*3),
+                      dict(width_tolerance_pt=-1)]:
+            self.controls(**extra)
+            self.assertNotEqual(self.invoke(out).returncode, 0)
+            self.assertFalse(out.exists())
+        self.controls()
+        for pages in [(0, 2), (2, 3), (2, -1)]:
+            self.assertNotEqual(self.invoke(out, pages=pages).returncode, 0)
+        for args in [("--crop", 1, 2, 3, 1), ("--crop", 1, 0, 300, 200), ("--crop", 1),
+                     ("--reference-page", 1), ("--unexpected",)]:
+            self.assertNotEqual(self.invoke(out, *args).returncode, 0)
+        self.assertFalse(out.exists())
+
+    def test_damaged_stream_recursive_form_and_missing_xobject_never_pass(self):
+        out = self.root / "damaged"
+        attrs = "/Subtype /Form /BBox [0 0 80 80]"
+        self.gen.write_bytes(b"%PDF-1.7\ntruncated")
+        self.assertNotEqual(self.invoke(out).returncode, 0)
+        for body, attrs_page, extras in [
+            ("20 30 m 120 30 l S (truncated", "", []),
+            ("Q", "", []), ("q 1 2 m", "", []),
+            ("/Bad Do", "", []),
+            ("/Bad Do", "/Resources << /XObject << /Bad 6 0 R >> >>", [stream("/Bad Do", attrs)]),
+            ("/Bad Do", "/Resources << /XObject << /Bad 6 0 R >> >>",
+             [stream(zlib.compress(b"20 30 m 120 30 l S")[:-4], attrs+" /Filter /FlateDecode")]),
+        ]:
+            plot(self.gen, body, page=attrs_page, extras=extras)
+            self.assertNotEqual(self.invoke(out).returncode, 0)
+            self.assertFalse(out.exists())
+
+    def test_link_fifo_directory_and_input_collisions(self):
+        before = self.ref.read_bytes()
+        self.assertNotEqual(self.invoke(self.ref, "--overwrite").returncode, 0)
+        for kind in ["symlink", "hardlink", "fifo", "directory", "same"]:
+            out = self.root / kind
+            out.mkdir()
+            target = out / "overlay.png"
+            if kind == "symlink":
+                target.symlink_to(self.ref)
+            elif kind == "hardlink":
+                os.link(self.ref, target)
+            elif kind == "fifo":
+                os.mkfifo(target)
+            elif kind == "directory":
+                target.mkdir()
+            else:
+                target.write_bytes(before)
+            original = self.ref
+            if kind == "same":
+                self.ref = target
+            try:
+                self.assertNotEqual(self.invoke(out, "--overwrite").returncode, 0)
+            finally:
+                self.ref = original
+            self.assertFalse((out / "differences.json").exists())
+            self.assertEqual(self.ref.read_bytes(), before)
+        self.control = self.root / "pipe"
+        os.mkfifo(self.control)
+        self.assertNotEqual(self.invoke(self.root / "fifoInput").returncode, 0)

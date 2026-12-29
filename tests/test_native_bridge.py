@@ -1,0 +1,411 @@
+"""Black-box tests of the Rust stdio server against an isolated TCP peer."""
+from __future__ import annotations
+
+import base64
+import json
+import os
+from pathlib import Path
+import re
+import socketserver
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+import zlib
+
+from rust_checks import CARGO, build_binary
+
+
+DROP = object()
+WAIT = object()
+
+
+def success(value):
+    return {"ok": True, "result": value}
+
+
+def ruby(value):
+    return success({"stdout": "test output\n__SU_ENH_JSON__" + json.dumps(value) + "\n"})
+
+
+def png(color):
+    def chunk(name, payload):
+        return (struct.pack(">I", len(payload)) + name + payload
+                + struct.pack(">I", zlib.crc32(name + payload)))
+
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(b"\0" + bytes(color)))
+            + chunk(b"IEND", b""))
+
+
+class Peer(socketserver.StreamRequestHandler):
+    def handle(self):
+        self.connection.settimeout(5)
+        srv = self.server
+        try:
+            req = json.loads(self.rfile.readline(16 * 1024 * 1024))
+            srv.calls.append(req)
+            response = srv.respond(req)
+            if response is WAIT:
+                srv.finished.wait(8)
+            elif response is not DROP:
+                data = (response if isinstance(response, bytes) else
+                        json.dumps({"id": req["id"], **response}).encode())
+                self.wfile.write(data + b"\n")
+        except Exception as exc:
+            srv.errors.append(exc)
+
+
+def text(result):
+    return next(block["text"] for block in result["content"] if block["type"] == "text")
+
+
+@unittest.skipUnless(CARGO, "requires the native SketchUp server build")
+class NativeBridgeTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.binary = build_binary("sketchup-mcp-rs")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        self.scratch = self.home / "scratch"
+        self.scratch.mkdir()
+        self.no_node = self.home / "node"
+        self.no_node.write_text('#!/bin/sh\n: > "$HOME/node-used"\nexit 99\n')
+        self.no_node.chmod(0o700)
+
+    def call(self, queries, respond, **options):
+        self.assertFalse(any(name == "ensure_sketchup" for name, _ in queries))
+        with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Peer) as srv:
+            host, port = srv.server_address
+            self.assertEqual(host, "127.0.0.1")
+            self.assertNotIn(port, (0, 9876))
+            srv.respond = respond
+            srv.calls, srv.errors = [], []
+            srv.finished = threading.Event()
+            thread = threading.Thread(target=srv.serve_forever, args=(0.01,), daemon=True)
+            thread.start()
+            try:
+                # Always replace the desktop endpoint, token home and executable
+                # search path. Never inherit a developer's running SketchUp setup.
+                env = {k: v for k, v in os.environ.items() if not k.startswith("SKETCHUP_")}
+                env.update(options)
+                env.update(HOME=str(self.home), PATH=str(self.home), TMPDIR=str(self.scratch),
+                           SKETCHUP_MCP_NODE=str(self.no_node), SKETCHUP_MCP_HOST=host,
+                           SKETCHUP_MCP_PORT=str(port))
+                requests = [{"jsonrpc": "2.0", "id": i, "method": "tools/call",
+                             "params": {"name": name, "arguments": args}}
+                            for i, (name, args) in enumerate(queries, 1)]
+                data = "".join(json.dumps(item) + "\n" for item in requests)
+                proc = subprocess.run([str(self.binary)], input=data, text=True, encoding="utf-8",
+                                      cwd=self.home, env=env, capture_output=True, timeout=15)
+            finally:
+                srv.finished.set()
+                srv.shutdown()
+                thread.join(3)
+        self.assertFalse((self.home / "node-used").exists(), "attempted to launch Node")
+        self.assertFalse(srv.errors, srv.errors)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        replies = [json.loads(line) for line in proc.stdout.splitlines()]
+        self.assertEqual([r["id"] for r in replies], [r["id"] for r in requests], proc.stderr)
+        self.assertEqual([q["id"] for q in srv.calls], list(range(1, len(srv.calls) + 1)))
+        return [r["result"] for r in replies], srv.calls
+
+    def ok(self, response):
+        self.assertFalse(response.get("isError"), response)
+        return json.loads(text(response))
+
+    def error(self, response, pattern):
+        self.assertTrue(response.get("isError"), response)
+        self.assertRegex(text(response), pattern)
+
+    def test_direct_output_aliases_and_bad_screenshot_are_not_sent(self):
+        original = self.home / "existing.png"
+        original.write_bytes(b"prior")
+        link, hard = self.home / "alias.png", self.home / "linked.png"
+        link.symlink_to(original)
+        os.link(original, hard)
+        bad = [("export_png", dict(path=str(p), overwrite=True)) for p in [link, hard]]
+        bad.extend(("screenshot", q) for q in [
+            dict(view="bad"), dict(width="large", format="jpeg"), dict(quality=-2, format="jpeg"), dict(format="bmp")
+        ])
+        results, calls = self.call(bad, lambda req: success({}))
+        self.assertFalse(calls)
+        self.assertTrue(all(r.get("isError") for r in results))
+        self.assertEqual(original.read_bytes(), b"prior")
+
+    def test_nullable_view_and_screenshot_validation(self):
+        def image(req):
+            Path(req["params"]["path"]).write_bytes(png((50, 45, 100)))
+            return success({"width":1, "height":1, "restored":True})
+        replies, calls = self.call([("screenshot", dict(view=None))], image)
+        self.assertEqual(calls[0]["cmd"], "export_png")
+        self.assertNotIn("view", calls[0]["params"])
+        self.assertFalse(replies[0].get("isError"), replies)
+        self.assertEqual(base64.b64decode(replies[0]["content"][0]["data"]), png((50,45,100)))
+        self.assertFalse(Path(calls[0]["params"]["path"]).exists())
+
+    def test_ping_bridge_versions_expiry_and_native_precedence(self):
+        upstream = self.home / "old.mjs"
+        upstream.write_text("throw Error('must not run')")
+        versions = ["1.9.9", "1.10.0", "1.11.0"]
+        before = int(time.time() * 1000)
+        results, calls = self.call(
+            [("ping", {})] * 3,
+            lambda q: success({"bridge": versions[q["id"] - 1], "sketchup": "2026"}),
+            SKETCHUP_MCP_NATIVE_BRIDGE="1", SKETCHUP_MCP_UPSTREAM=str(upstream),
+            SKETCHUP_MCP_TOKEN="temporary-test-token")
+        self.assertEqual(len(calls), 3)
+        for q, result, v in zip(calls, results, versions):
+            self.assertEqual((q["cmd"], q["params"]), ("ping", {}))
+            self.assertEqual(q["token"], "temporary-test-token")
+            self.assertGreater(q["expires"], before)
+            payload = self.ok(result)
+            self.assertEqual(payload["bridge"], v)
+            self.assertEqual(payload["mcp_server"], "1.10.0")
+            self.assertEqual(payload["bundled_bridge"], "1.10.0")
+            self.assertIn("sketchup-mcp-rs", payload["engine"])
+        self.assertIn("older", self.ok(results[0])["warning"])
+        self.assertNotIn("warning", self.ok(results[1]))
+        self.assertIn("newer", self.ok(results[2])["note"])
+
+    def test_native_read_write_defaults_and_literal_strings(self):
+        name = '["底层","A"]'
+        code = '[1,2].map { |x| x * 3 }'
+        box = dict(width=600, depth=300, height=450, origin="[1, 2, 3]", name=name, tag=None)
+        queries = [("model_info", {}), ("list_components", {}), ("create_box", box),
+                   ("select_entities", {"entity_ids": '["12", 14]'}), ("run_ruby", {"code": code}),
+                   ("set_view", {}), ("create_box", dict(box, height="450")),
+                   ("select_entities", {"entity_ids": [1.25]})]
+        results, calls = self.call(queries, lambda q: success(q["params"]))
+        self.assertEqual([q["cmd"] for q in calls], [q[0] for q in queries[:6]])
+        self.assertEqual(self.ok(results[0]), {})
+        self.assertEqual(self.ok(results[1]), {"include_groups": False})
+        self.assertEqual(self.ok(results[2]), dict(width=600, depth=300, height=450,
+                                                   origin=[1, 2, 3], name=name))
+        self.assertEqual(self.ok(results[3]), dict(entity_ids=[12, 14], clear=True))
+        self.assertEqual(self.ok(results[4]), dict(code=code, undo_step=True, deferred=False))
+        self.assertEqual(self.ok(results[5]), dict(view="iso", zoom_extents=True))
+        self.error(results[6], "height")
+        self.error(results[7], "entity_ids")
+
+    def test_error_responses_do_not_poison_next_connection(self):
+        responses = [{"ok": False, "error": "Unsupported command: old",
+                      "backtrace": ["internal.rb:17", "mcp_run_ruby:22"]},
+                     {"ok": False, "code": "BAD_TOKEN", "error": "denied"},
+                     {"id": -1, **success({"wrong": True})}, {"ok": True},
+                     b"not JSON", success({"alive": True})]
+        results, calls = self.call([("model_info", {})] * len(responses),
+                                   lambda q: responses[q["id"] - 1])
+        self.assertEqual(len(calls), len(responses))
+        self.error(results[0], "Unsupported command")
+        self.assertIn("mcp_run_ruby:22", text(results[0]))
+        self.assertNotIn("internal.rb", text(results[0]))
+        self.assertIn("install_sketchup_bridge", text(results[0]))
+        self.error(results[1], "token")
+        self.error(results[2], "ID mismatch")
+        self.error(results[3], "Missing result")
+        self.error(results[4], "Invalid JSON")
+        self.assertTrue(self.ok(results[5])["alive"])
+
+    def test_lost_write_and_timeout_do_not_replay(self):
+        box = ("create_box", dict(width=1, depth=2, height=3))
+        queries = [box, ("ping", {}), box, ("model_info", {})]
+        answers = [DROP, success({"bridge": "1.10.0"}), WAIT, success({"alive": True})]
+        results, calls = self.call(queries, lambda q: answers[q["id"] - 1], SKETCHUP_MCP_TIMEOUT="1")
+        self.assertEqual([q["cmd"] for q in calls], [q[0] for q in queries])
+        self.error(results[0], "MAY HAVE ALREADY RUN")
+        self.ok(results[1])
+        self.error(results[2], "did not respond")
+        self.assertIn("MAY HAVE ALREADY RUN", text(results[2]))
+        self.assertTrue(self.ok(results[3])["alive"])
+
+    def test_undo_never_falls_back_after_dispatch(self):
+        for reply in [DROP, success({"stdout": "no receipt"}),
+                      {"ok": False, "error": "Unknown tool run_ruby"}]:
+            with self.subTest(reply=reply):
+                results, calls = self.call([("undo", {}), ("model_info", {})],
+                                           lambda q: reply if q["cmd"] == "run_ruby" else success({}))
+                self.assertEqual([q["cmd"] for q in calls], ["run_ruby", "model_info"])
+                self.assertFalse(calls[0]["params"]["undo_step"])
+                self.error(results[0], "double-undo")
+                self.ok(results[1])
+        results, calls = self.call([("undo", {})], lambda q: success({"undone": True}),
+                                   SKETCHUP_MCP_RUN_RUBY="0")
+        self.assertEqual([q["cmd"] for q in calls], ["undo"])
+        self.assertTrue(self.ok(results[0])["undone"])
+
+    def test_enhanced_off_keeps_stock_calls_without_node(self):
+        results, calls = self.call([("ping", {}), ("undo", {}), ("capture_views", {"views": ["top"]})],
+                                   lambda q: success({"bridge": "1.10.0"}), SKETCHUP_MCP_ENHANCED="0")
+        self.assertEqual([q["cmd"] for q in calls], ["ping", "undo"])
+        self.assertNotIn("engine", self.ok(results[0]))
+        self.ok(results[1])
+        self.error(results[2], "Unknown tool")
+
+    def test_save_model_refuses_stale_missing_and_corrupt_receipts(self):
+        stale, missing, bad = [self.home / name for name in ["stale.skp", "missing.skp", "bad.skp"]]
+        stale.write_bytes(b"existing")
+
+        def save(q):
+            if q["cmd"] == "model_info":
+                return success({"path": str(stale)})
+            path = Path(q["params"].get("path", stale))
+            if path == bad:
+                path.write_bytes(b"not a SketchUp file" * 12)
+            return success({"ok": True, "path": str(path)})
+
+        results, calls = self.call([("save_model", {}), ("save_model", {"path": str(missing)}),
+                                    ("save_model", {"path": str(bad)})], save)
+        self.assertEqual([q["cmd"] for q in calls], ["model_info"] + ["save_model"] * 3)
+        self.error(results[0], "No new write")
+        self.error(results[1], "does not match")
+        self.error(results[2], "(?i)SKP|SketchUp|header|readback")
+        self.assertEqual(stale.read_bytes(), b"existing")
+        self.assertFalse(missing.exists())
+
+    def staged(self, value):
+        path = Path(value).resolve(strict=True)
+        self.assertEqual(path.parent, self.scratch)
+        self.assertEqual(list(path.iterdir()), [])
+        return path
+
+    def test_capture_views_publishes_only_complete_verified_sets(self):
+        out = self.home / "captures"
+        out.mkdir()
+        first, last = out / "front.png", out / "top.png"
+        last.write_bytes(b"old")
+        images = [png((255, 0, 0)), png((0, 0, 255))]
+        dirs = []
+
+        def capture(q):
+            self.assertEqual(q["cmd"], "run_ruby")
+            self.assertFalse(q["params"]["undo_step"])
+            payload = re.search(r'Base64\.decode64\("([^"]+)"\)', q["params"]["code"])[1]
+            args = json.loads(base64.b64decode(payload))
+            folder = self.staged(args["output_dir"])
+            dirs.append(folder)
+            self.assertEqual(args["views"], ["front", "top"])
+            captures = []
+            for i, (file, data) in enumerate(zip([first, last], images)):
+                path = folder / file.name
+                path.write_bytes(b"bad image" if i == 1 and len(dirs) == 2 else data)
+                captures.append(dict(filename=file.name, path=str(path), format="png", write_ok=True))
+            return ruby({"captures": captures, "restored": True})
+
+        args = dict(output_dir=str(out), views=["front", "top"], format="png")
+        for overwrite, pattern in [(False, "exists|overwrite"), (True, "PNG")]:
+            results, _ = self.call([("capture_views", dict(args, overwrite=overwrite))], capture)
+            self.error(results[0], pattern)
+            self.assertFalse(first.exists())
+            self.assertEqual(last.read_bytes(), b"old")
+        results, _ = self.call([("capture_views", dict(args, overwrite=True))], capture)
+        info = self.ok(results[0])
+        self.assertTrue(info["restored"])
+        self.assertEqual([x["path"] for x in info["captures"]], [str(first), str(last)])
+        self.assertEqual([first.read_bytes(), last.read_bytes()], images)
+        self.assertEqual([base64.b64decode(b["data"]) for b in results[0]["content"]
+                          if b["type"] == "image"], images)
+        self.assertFalse(any(p.exists() for p in dirs))
+
+    def test_export_for_render_preserves_sidecars_on_failure_and_rewrites_paths(self):
+        out = self.home / "exports"
+        out.mkdir()
+        obj, mtl = out / "room.obj", out / "room.mtl"
+        cameras = out / "room_cameras.json"
+        cameras.write_bytes(b"old cameras")
+        extra = out / "unrelated"
+        extra.write_bytes(b"unchanged")
+        dirs = []
+        shots = [{"name": "[一层]"}]
+
+        def export(q):
+            if q["cmd"] == "run_ruby":
+                return ruby({"display": True, "sun_elevation_deg": 32.0})
+            self.assertEqual(q["cmd"], "export_for_render")
+            folder = self.staged(q["params"]["folder"])
+            dirs.append(folder)
+            self.assertEqual(q["params"]["scenes"], ["[一层]"])
+            self.assertFalse(q["params"]["current_view"])
+            self.assertNotIn("export_sun", q["params"])
+            (folder / obj.name).write_bytes(b"v 1 2 3\n")
+            if len(dirs) != 2:
+                (folder / mtl.name).write_bytes(b"newmtl wall\n")
+            return success(dict(name="room", folder=str(folder), obj=str(folder / obj.name),
+                                mtl=str(folder / mtl.name), cameras=shots, lights=[]))
+
+        args = dict(folder=str(out), name="room", scenes=["[一层]"], blender_script=True)
+        for overwrite, pattern in [(False, "exists|overwrite"), (True, "mtl")]:
+            results, _ = self.call([("export_for_render", dict(args, overwrite=overwrite))], export)
+            self.error(results[0], pattern)
+            self.assertFalse(obj.exists() or mtl.exists())
+            self.assertEqual(cameras.read_bytes(), b"old cameras")
+        results, calls = self.call([("export_for_render", dict(args, overwrite=True))], export)
+        info = self.ok(results[0])
+        self.assertEqual([q["cmd"] for q in calls], ["export_for_render", "run_ruby"])
+        self.assertEqual(set(info["files"]), {"obj", "mtl", "cameras", "lights", "sun", "blender_script"})
+        for p in map(Path, info["files"].values()):
+            self.assertTrue(p.is_file() and p.parent == out, p)
+        self.assertEqual(json.loads(cameras.read_bytes()), shots)
+        self.assertEqual(json.loads((out / "room_sun.json").read_bytes())["sun_elevation_deg"], 32)
+        self.assertEqual(extra.read_bytes(), b"unchanged")
+        self.assertFalse(any(p.exists() for p in dirs))
+        for p in dirs:
+            self.assertNotIn(str(p), text(results[0]))
+            self.assertNotIn(str(p), (out / "room_blender.py").read_text())
+
+    def test_capture_late_target_failure_restores_first_image(self):
+        out = self.home / "rollback"
+        out.mkdir()
+        first = out / "front.png"
+        first.write_bytes(b"previous shot")
+
+        def capture(q):
+            payload = re.search(r'Base64\.decode64\("([^"]+)"\)', q["params"]["code"])[1]
+            folder = self.staged(json.loads(base64.b64decode(payload))["output_dir"])
+            shots = []
+            # Both images validate in scratch. Only the last destination
+            # exceeds NAME_MAX, after the first replacement has committed.
+            too_long = "x" * os.pathconf(out, "PC_NAME_MAX") + ".png"
+            for index, name in enumerate([first.name, too_long]):
+                path = folder / f"image{index}.png"
+                path.write_bytes(png((100, 110, 120)))
+                shots.append(dict(filename=name, path=str(path), format="png", write_ok=True))
+            return ruby(dict(captures=shots, restored=True))
+
+        args = dict(output_dir=str(out), views=["front", "top"], format="png", overwrite=True)
+        results, _ = self.call([("capture_views", args)], capture)
+        self.error(results[0], "rolled back cleanly")
+        self.assertEqual(list(out.iterdir()), [first])
+        self.assertEqual(first.read_bytes(), b"previous shot")
+
+    def test_render_late_target_failure_rolls_back_retired_metadata_and_files(self):
+        # Use the real filesystem limit to induce a failure at the last
+        # destination only. The mock stages a short valid filename tree.
+        limit = os.pathconf(self.home, "PC_PATH_MAX")
+        out = self.home
+        while len(os.fsencode(out)) < limit - 120:
+            out /= "d" * max(1, min(150, limit - 121 - len(os.fsencode(out))))
+            out.mkdir()
+        previous = {"room.obj": b"old obj", "room.mtl": b"old mtl", "room_sun.json": b"old sun"}
+        for name, data in previous.items():
+            (out / name).write_bytes(data)
+
+        def export(q):
+            folder = self.staged(q["params"]["folder"])
+            obj, mtl = folder / "room.obj", folder / "room.mtl"
+            obj.write_bytes(b"v 1 2 3\n")
+            mtl.write_bytes(b"newmtl wall\n")
+            (folder / ("z" * 180 + ".png")).write_bytes(png((12, 34, 56)))
+            return success(dict(name="room", folder=str(folder), obj=str(obj), mtl=str(mtl),
+                                cameras=[], lights=[]))
+
+        args = dict(folder=str(out), name="room", overwrite=True, export_sun=False)
+        results, _ = self.call([("export_for_render", args)], export)
+        self.error(results[0], "rolled back cleanly")
+        self.assertEqual({p.name: p.read_bytes() for p in out.iterdir()}, previous)

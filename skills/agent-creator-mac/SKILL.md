@@ -23,7 +23,9 @@ description: 在 macOS 上制作、修改或复核 DWG/DXF、SketchUp 模型、B
 | DXF 查询、制图、预览 | [CAD 文件工具](references/headless-dxf.md)提供 `drawing_summary`、`drawing_preview`、`drawing_run`，可直接用 Python 和 ezdxf 处理复杂几何与批量复核。 |
 | DWG 互转、无界面 AutoLISP | 需要原生内核时用 `autocad_status` 核对 AcCoreConsole，再用 `autocad_convert`、`autocad_run_lisp` 或 [dxf_to_dwg.py](scripts/dxf_to_dwg.py)。 |
 | AutoCAD 桌面 | 涉及选区、原生实体、既有布局、块、外参或打印时，见[桌面桥接与 GUI 操作](references/autocad-operations.md#autocad-桌面操作)。写入前确认活动文档、空间、坐标系和单位。 |
-| SketchUp | [磁盘与桌面工具](references/sketchup-mcp.md)支持 `skp_headless_*`、`sketchup-mcp-rs` 和 Ruby。磁盘盘点、检索、转存、OBJ 导出可离线完成。桌面操作先用 `ping`、`model_info` 核对文件路径和未保存状态。 |
+| PDF 叠图 | [`ac-tools pdf-overlay`](references/pdf-overlay.md) 按控制点配准，区分增删几何和线宽变化。退出码 2 时先看 `ok` 和 `review_required`。 |
+| 参考图与渲染图对比 | [`ac-tools img-compare`](blender-workbench/references/inspection.md) 输出并排图、叠图和诊断。无有效分割时只做视觉复核。 |
+| SketchUp | [磁盘与桌面工具](references/sketchup-mcp.md)支持 `skp_headless_*`、`sketchup-mcp-rs` 和 Ruby。磁盘盘点、检索、转存、OBJ 导出可离线完成。桌面默认由 Rust 零 Node 直连本机 Ruby 桥（127.0.0.1:9876），先用 `ping`、`model_info` 核对文件路径和未保存状态。 |
 | 建筑分析与跨软件交接 | 按[图种和依据](references/pipeline-handoff.md#建筑分析图制作规范)选用地图、图纸和模型。交接核对[版本、单位与控制尺寸](references/pipeline-handoff.md)。 |
 | 建筑与室内渲染 | 按[渲染路线](references/pipeline-handoff.md#渲染路线)选原生生图、图生图或[三维渲染](references/blender-render.md)。多视角一致性、光影精度和材质迭代可直接用 Blender。定稿逐张对照同机位底图。 |
 | Blender 建模、动画与导出 | 见 [Blender 核心指南](blender-skills/blender-core/SKILL.md)、[建筑参考库](blender-library/index.md)及[后台与桌面配置](references/blender-mcp.md)。磁盘文件可后台处理，未保存场景用 Live MCP。 |
