@@ -272,6 +272,14 @@ mod javascript {
 pub(crate) struct Calculator(javascript::Context);
 
 fn path(name: &str, value: &str) -> Result<PathBuf, String> {
+    if value.is_empty()
+        || value.ends_with('/')
+        || value.ends_with("/.")
+        || value.ends_with("/..")
+        || matches!(value, "." | "..")
+    {
+        return Err(format!("{name} must be an absolute file path"));
+    }
     let p = Path::new(value);
     if !p.is_absolute() || p.file_name().is_none() {
         return Err(format!("{name} must be an absolute file path"));
@@ -281,7 +289,9 @@ fn path(name: &str, value: &str) -> Result<PathBuf, String> {
     {
         return Err(format!("{name} must end with .csv"));
     }
-    Ok(p.to_path_buf())
+    let parent = p.parent().unwrap_or(Path::new("/"));
+    let leaf = p.file_name().unwrap();
+    Ok(crate::headless::normalize_path_best_effort(parent).join(leaf))
 }
 fn earlier_csv(file: &Path) -> Result<String, String> {
     let meta = fs::metadata(file).map_err(|e| format!("compare_with: {e}"))?;

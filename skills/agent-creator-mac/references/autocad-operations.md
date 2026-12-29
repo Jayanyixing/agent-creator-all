@@ -8,7 +8,7 @@
 
 1. 调用 `autocad_live_status` 检查连通性、活动文档、`CTAB`、`TILEMODE`、`CVPORT`、`INSUNITS` 与 `CMDACTIVE`；需要从零启动时传 `auto_launch=True`。多标签切换、打开既有 DWG 或以 `acadiso.dwt` 新建空白图，使用 `autocad_live_documents`（`list` / `open` / `new` / `activate` / `close`）。
 2. 编辑前调用 `autocad_live_doc_info` 一次读取完整路径、布局、图层状态、实体统计、块与外参；若用户要求修改屏幕上选中的图元，调用 `autocad_live_get_selection` 无损读取实时选区句柄与几何（不清空画布高亮）。
-3. 执行改图调用 `autocad_live_run_lisp`：默认 `undo_group=True` 在 AutoCAD 真实命令纤程中执行并包成一个撤销组（用户按一次 `Cmd+Z` 即可整组撤销）；纯只读查询或高速 `entget`/`entmake` 可传 `fast=True`（注意 `fast=True` 下勿调用 `(command ...)`）。长批量任务仍可按[批量脚本与失败恢复](batch-workflow.md)组织。
+3. 普通修改用 `autocad_live_run_lisp`，默认由桌面桥建立一个撤销组。使用[批量助手](batch-workflow.md)的 `cadmac:run` 时，改用 `fast=false, undo_group=false`，让助手负责建立和结束撤销组。只读查询等可用 `fast=true`，此模式不执行 `(command ...)`，也不会为写入自动建立撤销组。
 4. 视觉核验可调用 `autocad_live_snapshot`（默认 `mode="dxf_preview"` 无损导出白纸高对比度 PNG/SVG；`mode="window"` 截取实时窗口）。若返回 `incomplete=true` 或警告，按[不完整结果的复核](headless-dxf.md#不完整结果的复核)补查。保存、重开校验与 PDF 出图见下文[另存和出图](#另存和出图)。
 
 ### 回退路线：GUI 桌面操控（未装桥接或遇弹窗交互时）

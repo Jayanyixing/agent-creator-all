@@ -142,6 +142,39 @@ def _in_blender(root):
     check.assertEqual(struct.unpack(">II", png.read_bytes()[16:24]), (320, 192))
     check.assertEqual(result["resolution"], [320, 192])
 
+    # A still must also work in movie and multi-layer compositing projects.
+    sc = bpy.context.scene
+    settings = sc.render
+    image = settings.image_settings
+    settings.filepath = "//artist/original"
+
+    def output_state():
+        return (settings.filepath, settings.use_multiview, image.views_format,
+                getattr(image, "media_type", None), image.file_format, image.color_depth,
+                image.color_mode, settings.ffmpeg.format, settings.ffmpeg.codec)
+
+    if hasattr(image, "media_type"):
+        for media in ("VIDEO", "MULTI_LAYER_IMAGE"):
+            image.media_type = media
+            if media == "VIDEO":
+                settings.ffmpeg.format = "QUICKTIME"
+                settings.ffmpeg.codec = "PRORES"
+            else:
+                settings.use_multiview = True
+                image.views_format = "MULTIVIEW"
+                image.color_depth = "16"
+            before = output_state()
+            still = root / (media + ".png")
+            br.run(output=still, width=64, height=64, samples=1)
+            check.assertEqual(still.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+            check.assertEqual(output_state(), before)
+        from types import SimpleNamespace
+        cancelled = SimpleNamespace(render=lambda **kw: {"CANCELLED"})
+        fake = SimpleNamespace(ops=SimpleNamespace(render=cancelled))
+        with check.assertRaisesRegex(RuntimeError, "Failed to render"):
+            br._render_png(fake, sc, root / "cancelled.png")
+        check.assertEqual(output_state(), before)
+
     # A small object far from the camera used to disappear beyond the 1000 m clip plane.
     square = root / "square.obj"
     square.write_text("v -8 0 8\nv 8 0 8\nv 8 0 -8\nv -8 0 -8\nf 1 2 3 4\n")
@@ -168,8 +201,215 @@ def _in_blender(root):
     br.run(camera="Tele")
     check.assertEqual(sc.camera.data.clip_end, 5000)
 
+    # A 10 mm part at 35 mm is closer than the old hardcoded 50 mm near plane.
     bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
     sc = bpy.context.scene
+    sc.render.film_transparent = True
+    bpy.ops.mesh.primitive_cube_add(size=.01)
+    detail = root / "detail.png"
+    br.run(eye="0,-0.035,0", target="0,0,0", output=detail, width=96, height=96, samples=1)
+    check.assertGreater(sum(bpy.data.images.load(str(detail)).pixels[3::4]), 1000)
+    check.assertLess(sc.camera.data.clip_start, .03)
+    sc.camera.data.clip_start = .001
+    sc.camera.data.type = "ORTHO"
+    sc.camera.data.ortho_scale = .02
+    br.run(camera=sc.camera.name)
+    check.assertAlmostEqual(sc.camera.data.clip_start, .001)
+
+    # Camera rails and invisible bounce cards must not shrink the subject.
+    bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
+    sc = bpy.context.scene
+    sc.render.film_transparent = True
+    bpy.ops.mesh.primitive_cube_add(size=2)
+    cube = bpy.context.object
+    bpy.ops.curve.primitive_bezier_circle_add(radius=500)
+    rail = bpy.context.object
+    rail.data.dimensions = "3D"
+    bpy.ops.mesh.primitive_plane_add(size=900, location=(0, 0, -2))
+    card = bpy.context.object
+    card.visible_camera = False
+    guides = bpy.data.meshes.new("Guide")
+    guides.from_pydata([(-700, 0, 0), (700, 0, 0)], [(0, 1)], [])
+    sc.collection.objects.link(bpy.data.objects.new("Guide", guides))
+    png = root / "rails.png"
+    result = br.run(camera="birdseye", width=96, height=96, samples=1, output=png)
+    check.assertEqual(result["bounds_m"], {"min": [-1] * 3, "max": [1] * 3})
+    check.assertGreater(sum(bpy.data.images.load(str(png)).pixels[3::4]), 500)
+    check.assertFalse(card.visible_camera)
+    check.assertGreaterEqual(br.run(info=True)["bounds_m"]["max"][0], 500)
+    br.run(eye="0,-6,2", target="0,0,0")
+    check.assertEqual(tuple(sc.camera.location), (0, -6, 2))
+
+    # A rendered curve can itself be the only subject of a collection instance.
+    cube.hide_render = True
+    family = bpy.data.collections.new("Trim")
+    family.objects.link(rail)
+    sc.collection.objects.unlink(rail)
+    bpy.ops.object.collection_instance_add(collection=family.name, location=(20, 0, 0))
+    placement = bpy.context.object
+    rail.data.bevel_depth = 2
+    check.assertGreater(br.run(camera="birdseye")["bounds_m"]["max"][0], 520)
+    rail.data.bevel_depth = 0
+    rail.data.dimensions = "2D"
+    rail.data.fill_mode = "BOTH"
+    check.assertGreaterEqual(br.run(camera="birdseye")["bounds_m"]["max"][0], 520)
+    cube.hide_render = False
+    placement.visible_camera = False
+    check.assertEqual(br.run(camera="birdseye")["bounds_m"], result["bounds_m"])
+
+    # An explicit camera wins over a title strip or camera cut, only for the still.
+    bpy.ops.object.camera_add(location=(10, 0, 10))
+    original = bpy.context.object
+    marker = sc.timeline_markers.new("Cut", frame=1)
+    marker.camera = original
+    editor = sc.sequence_editor_create()
+    strips = editor.strips if hasattr(editor, "strips") else editor.sequences
+    try:
+        title = strips.new_effect(name="Title", type="COLOR", channel=1, frame_start=1, length=10)
+    except TypeError:
+        title = strips.new_effect(name="Title", type="COLOR", channel=1, frame_start=1, frame_end=11)
+    title.color = (1, 0, 0)
+    sc.render.use_sequencer = True
+    for i, options in enumerate((dict(camera="birdseye"), dict(eye="0,-5,1", target="0,0,0"), {})):
+        image = root / f"cut{i}.png"
+        view = br.run(width=96, height=96, samples=1, output=image, **options)
+        alpha = sum(bpy.data.images.load(str(image)).pixels[3::4])
+        if options:
+            check.assertGreater(alpha, 500)
+            check.assertLess(alpha, 96 * 96)
+            check.assertNotEqual(view["active_camera"], original.name)
+        else:
+            check.assertEqual(alpha, 96 * 96)
+        check.assertEqual(marker.camera, original)
+        check.assertTrue(sc.render.use_sequencer)
+    current = sc.camera
+    from types import SimpleNamespace
+    fake = SimpleNamespace(ops=SimpleNamespace(render=SimpleNamespace(render=lambda **kw: {"CANCELLED"})))
+    with check.assertRaisesRegex(RuntimeError, "Failed to render"):
+        br._render_png(fake, sc, root / "failed.png", camera_view=True)
+    check.assertEqual(sc.camera, current)
+    check.assertEqual(marker.camera, original)
+    check.assertTrue(sc.render.use_sequencer)
+    cube.hide_render = True
+    check.assertGreaterEqual(br.run(camera="birdseye")["bounds_m"]["max"][0], 700)
+
+    # A viewport proxy must not crop an array used by the final render.
+    # Conversely, a viewport-only array must not shrink the subject.
+    for mode in ("object", "collection", "modifier", "viewport only", "other layer", "instance"):
+        bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
+        sc = bpy.context.scene
+        bpy.ops.mesh.primitive_cube_add(size=2)
+        cube = bpy.context.object
+        modules = cube.modifiers.new("Facade", "ARRAY")
+        modules.count = 12
+        modules.show_viewport = mode not in ("modifier", "instance")
+        modules.show_render = mode != "viewport only"
+        cube.hide_viewport = mode == "object"
+        family = bpy.data.collections.new("Facade")
+        family.objects.link(cube)
+        sc.collection.objects.unlink(cube)
+        if mode == "instance":
+            bpy.ops.object.collection_instance_add(collection=family.name, location=(5, 0, 0))
+        else:
+            sc.collection.children.link(family)
+        family.hide_viewport = mode == "collection"
+        active = bpy.context.view_layer
+        if mode == "other layer":
+            extra = sc.view_layers.new("Render")
+            active.layer_collection.children[family.name].exclude = True
+            extra.layer_collection.children[family.name].hide_viewport = True
+
+        def switches():
+            return (cube.hide_viewport, family.hide_viewport, modules.show_viewport, modules.show_render,
+                    [(v.name, c.exclude, c.hide_viewport) for v in sc.view_layers for c in v.layer_collection.children])
+
+        before = switches()
+        result = br.run(camera="birdseye", width=128, height=128)
+        end = (23 if modules.show_render else 1) + (5 if mode == "instance" else 0)
+        check.assertEqual(result["bounds_m"]["max"], [end, 1, 1], mode)
+        check.assertEqual(switches(), before)
+        check.assertEqual(bpy.context.view_layer, active)
+        if mode == "other layer":
+            sc.render.use_single_layer = True
+            check.assertEqual(br._scene_bounds(bpy, sc, Vector, include_hidden=False, framing=True), (None, None))
+        if mode == "modifier":
+            def interrupt(corner):
+                check.assertTrue(modules.show_viewport)
+                raise RuntimeError("interrupted measurement")
+
+            with check.assertRaisesRegex(RuntimeError, "interrupted measurement"):
+                br._scene_bounds(bpy, sc, interrupt, include_hidden=False, framing=True)
+            check.assertEqual(switches(), before)
+            check.assertEqual(br.run(info=True)["bounds_m"]["max"], [1, 1, 1])
+
+    # A collection instance may be the only renderable object in a scene.
+    bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
+    sc = bpy.context.scene
+    bpy.ops.mesh.primitive_cube_add(size=2)
+    cube = bpy.context.object
+    module = bpy.data.collections.new("Module")
+    sc.collection.objects.unlink(cube)
+    module.objects.link(cube)
+    bpy.ops.object.collection_instance_add(collection=module.name, location=(14, 9, 10))
+    result = br.run(camera="birdseye")
+    check.assertEqual(result["bounds_m"], {"min": [13, 8, 9], "max": [15, 10, 11]})
+    bpy.ops.mesh.primitive_cube_add(size=1)
+    bpy.ops.mesh.primitive_cube_add(size=1, location=(-5000, 0, 0))
+    bpy.context.object.hide_render = True
+    # A disabled collection hides descendants, including instancers, but a
+    # second visible path to the same object must keep it in the frame.
+    disabled = bpy.data.collections.new("Reference")
+    sc.collection.children.link(disabled)
+    disabled.hide_render = True
+    child = bpy.data.collections.new("Reference child")
+    disabled.children.link(child)
+    bpy.ops.mesh.primitive_cube_add(size=2, location=(5000, 0, 0))
+    distant = bpy.context.object
+    sc.collection.objects.unlink(distant)
+    child.objects.link(distant)
+    bpy.ops.object.collection_instance_add(collection=module.name, location=(0, 5000, 0))
+    duplicate = bpy.context.object
+    sc.collection.objects.unlink(duplicate)
+    child.objects.link(duplicate)
+    bpy.ops.mesh.primitive_cube_add(size=2, location=(-5, 0, 0))
+    linked = bpy.context.object
+    linked.hide_viewport = True
+    child.objects.link(linked)
+    inner = bpy.data.collections.new("Reference inside module")
+    module.children.link(inner)
+    inner.hide_render = True
+    bpy.ops.mesh.primitive_cube_add(size=2, location=(0, 0, 5000))
+    hidden_part = bpy.context.object
+    sc.collection.objects.unlink(hidden_part)
+    inner.objects.link(hidden_part)
+    check.assertEqual(br.run(info=True)["bounds_m"]["max"][:2], [5001, 5001])
+    instances = root / "instances.blend"
+    bpy.ops.wm.save_as_mainfile(filepath=str(instances))
+    eevee = root / "eevee.blend"
+    result = render(instances, "--camera", "birdseye", "--engine", "BLENDER_EEVEE",
+                    "--samples", 3, "--save-blend", eevee)
+    check.assertEqual(result["bounds_m"], {"min": [-6, -1, -1], "max": [15, 10, 11]})
+    check.assertEqual(result["samples"], 3)
+    bpy.ops.wm.open_mainfile(filepath=str(eevee))
+    sc = bpy.context.scene
+    check.assertEqual(sc.eevee.taa_render_samples, 3)
+    for p in ((0, 0, 0), (14, 9, 10), (-5, 0, 0)):
+        view = world_to_camera_view(sc, sc.camera, Vector(p))
+        check.assertTrue(.049 <= view.x <= .951 and .049 <= view.y <= .951, view)
+    module = bpy.data.collections["Module"]
+    module.instance_offset = (3, 0, 0)
+    placed = next(o for o in sc.collection.objects if o.instance_type == "COLLECTION")
+    placed.hide_viewport = True
+    placed.scale = (2, 1, 1)
+    check.assertEqual(br.run(camera="birdseye")["bounds_m"]["max"], [10, 10, 11])
+
+    bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
+    sc = bpy.context.scene
+    archive = bpy.data.scenes.new("Approved")
+    lights = bpy.data.collections.new("LT lights")
+    archive.collection.children.link(lights)
+    old_light = bpy.data.objects.new("Studio light", bpy.data.lights.new("Studio light", "AREA"))
+    lights.objects.link(old_light)
     existing = bpy.data.objects.new("Z view", bpy.data.cameras.new("Z view"))
     sc.collection.objects.link(existing)
     existing.location = (999, 999, 999)
@@ -181,6 +421,10 @@ def _in_blender(root):
     sc.render.resolution_x = 1234
     br.run(src)
     check.assertEqual(sc.world, artist)
+    br.run(src, camera="Z view")
+    check.assertEqual(sc.world, artist)
+    sc.camera = existing
+    sc.render.resolution_x = 1234
     br.run(src, sun=sun)
     check.assertEqual(angles(), (60, 90))
     check.assertEqual(sc.camera, existing)
@@ -194,6 +438,230 @@ def _in_blender(root):
         check.assertAlmostEqual(actual, expected, places=5)
     bpy.ops.wm.open_mainfile(filepath=str(saved))
     check.assertIn("StudioHDRI", bpy.data.worlds["Artist"].node_tree.nodes)
+    check.assertEqual(list(bpy.data.scenes["Approved"].objects.keys()), ["Studio light"])
+    check.assertNotIn("Studio light", bpy.context.scene.objects)
+    check.assertEqual(sum(o.type == "LIGHT" for o in bpy.context.scene.objects), 4)
+
+    # A common OBJ basename can also be its actual, external diffuse map.
+    tile = root / "Tile.obj"
+    tile.write_text("mtllib Tile.mtl\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\n"
+                    "vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nusemtl Tile\nf 1/1 2/2 3/3 4/4\n")
+    tile.with_suffix(".mtl").write_text("newmtl Tile\nKd 1 1 1\nmap_Kd Tile.png\n")
+    texture = tile.with_suffix(".png")
+    shutil.copyfile(detail, texture)
+    original = texture.read_bytes()
+    scene = root / "Tile.blend"
+    with check.assertRaisesRegex(ValueError, "external image"):
+        render(tile, "--save-blend", scene, "-o", texture, "--width", 64, "--samples", 1)
+    check.assertEqual(texture.read_bytes(), original)
+    check.assertFalse(scene.exists())
+
+    hard = root / "Shared.png"
+    os.link(texture, hard)
+    for name in (texture.name, hard.name):
+        with check.assertRaisesRegex(ValueError, "external image"):
+            render(tile, "--save-blend", scene, "-o", root / "new" / ".." / name)
+        check.assertTrue(hard.samefile(texture))
+        check.assertFalse(scene.exists())
+        check.assertEqual(texture.read_bytes(), original)
+
+    render(tile, "--save-blend", scene)
+    bpy.ops.wm.open_mainfile(filepath=str(scene))
+    image = next(i for i in bpy.data.images if i.name == texture.name)
+    image.filepath = "//Tile.png"
+    alias = root / "Alias.png"
+    alias.symlink_to(texture)
+    with check.assertRaisesRegex(ValueError, "external image"):
+        br.run(output=alias, width=64, samples=1)
+    check.assertEqual(texture.read_bytes(), original)
+
+    # Loading a previous preview for comparison does not make it a texture.
+    preview = root / "Preview.png"
+    shutil.copyfile(texture, preview)
+    bpy.data.images.load(str(preview))
+    br.run(output=preview, width=64, height=64, samples=1)
+    check.assertEqual(struct.unpack(">II", preview.read_bytes()[16:24]), (64, 64))
+    check.assertEqual(texture.read_bytes(), original)
+
+    # Unresolved missing/../existing_dir must fail preflight BEFORE creating --save-blend.
+    dir_png = root / "dir_out.png"
+    dir_png.mkdir()
+    side_blend = root / "should_not_exist.blend"
+    with check.assertRaisesRegex(ValueError, "not a regular file"):
+        render(scene, "-o", root / "missing_parent" / ".." / "dir_out.png",
+               "--save-blend", side_blend, "--engine", "BLENDER_EEVEE", "--samples", 1, "--width", 64)
+    check.assertFalse(side_blend.exists())
+    check.assertFalse((root / "missing_parent").exists())
+
+    # Sequencer ImageStrip input must be protected from overwrite AND auto-birdseye
+    # on a zero-camera blend must render 3D geometry instead of a Sequencer color strip.
+    bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
+    sc = bpy.context.scene
+    bpy.ops.mesh.primitive_cube_add(size=2, location=(0, 0, 0))
+    cube = bpy.context.object
+    mat = bpy.data.materials.new("RedGlow")
+    mat.use_nodes = True
+    emit = mat.node_tree.nodes.new("ShaderNodeEmission")
+    emit.inputs["Color"].default_value = (1.0, 0.05, 0.05, 1.0)
+    emit.inputs["Strength"].default_value = 3.0
+    out_node = next(n for n in mat.node_tree.nodes if n.bl_idname == "ShaderNodeOutputMaterial")
+    mat.node_tree.links.new(emit.outputs["Emission"], out_node.inputs["Surface"])
+    cube.data.materials.append(mat)
+    sc.render.use_sequencer = True
+    sc.sequence_editor_create()
+    strips = getattr(sc.sequence_editor, "strips", None)
+    if strips is None:
+        strips = sc.sequence_editor.sequences
+    seq_in = root / "seq_in.png"
+    shutil.copyfile(texture, seq_in)
+    seq_orig = seq_in.read_bytes()
+    strips.new_image("ImgStrip", str(seq_in), 1, 1)
+    try:
+        color_strip = strips.new_effect("GreenStrip", "COLOR", 2, frame_start=1, length=10)
+    except TypeError:
+        color_strip = strips.new_effect("GreenStrip", "COLOR", 2, frame_start=1, frame_end=10)
+    color_strip.color = (0.0, 1.0, 0.0)
+    seq_blend = root / "nocam_seq.blend"
+    bpy.ops.wm.save_as_mainfile(filepath=str(seq_blend))
+    with check.assertRaisesRegex(ValueError, "external image"):
+        render(seq_blend, "-o", seq_in, "--engine", "BLENDER_EEVEE", "--samples", 1, "--width", 64)
+    check.assertEqual(seq_in.read_bytes(), seq_orig)
+
+    auto_out = root / "auto_birdseye.png"
+    auto_res = render(seq_blend, "-o", auto_out, "--camera", "auto",
+                      "--engine", "BLENDER_EEVEE", "--samples", 2, "--width", 96, "--height", 96)
+    check.assertEqual(auto_res["active_camera"], "Auto_Birdseye")
+    im_auto = bpy.data.images.load(str(auto_out))
+    px = list(im_auto.pixels)
+    reds = [px[i] for i in range(0, len(px), 4)]
+    greens = [px[i + 1] for i in range(0, len(px), 4)]
+    check.assertGreater(max(reds), 0.7, "Auto_Birdseye must render red 3D cube, not green sequencer")
+    check.assertLess(sum(greens) / len(greens), 0.5, "Green sequencer must not hijack Auto_Birdseye")
+
+    # Trailing "/" and "/." on -o or --save-blend must fail before touching existing files.
+    keep_png = root / "keep_trailing.png"
+    keep_png.write_bytes(b"KEEP_CLI_PNG")
+    for bad_out in (f"{keep_png}/", f"{keep_png}/."):
+        with check.assertRaisesRegex(ValueError, "directory-like"):
+            br.parse_args([str(tile), "-o", bad_out])
+        with check.assertRaisesRegex(ValueError, "directory-like"):
+            br.run(tile, output=bad_out)
+    check.assertEqual(keep_png.read_bytes(), b"KEEP_CLI_PNG")
+
+    # UDIM (TILED), SEQUENCE frames, and Sequencer SceneStrip external images must all be protected.
+    bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
+    sc = bpy.context.scene
+    bpy.ops.mesh.primitive_cube_add(size=2)
+    cube = bpy.context.object
+    udim1 = root / "tile.1001.png"
+    udim2 = root / "tile.1002.png"
+    seq1 = root / "frame_0001.png"
+    seq2 = root / "frame_0002.png"
+    sub_img = root / "other_scene_strip.png"
+    for p in (udim1, udim2, seq1, seq2, sub_img):
+        shutil.copyfile(texture, p)
+    orig_bytes = texture.read_bytes()
+    mat_u = bpy.data.materials.new("UdimSeq")
+    mat_u.use_nodes = True
+    nt = mat_u.node_tree
+    tex_u = nt.nodes.new("ShaderNodeTexImage")
+    img_u = bpy.data.images.load(str(udim1))
+    img_u.source = "TILED"
+    img_u.filepath = str(root / "tile.<UDIM>.png")
+    img_u.tiles.new(1002)
+    tex_u.image = img_u
+    tex_s = nt.nodes.new("ShaderNodeTexImage")
+    img_s = bpy.data.images.load(str(seq1))
+    img_s.source = "SEQUENCE"
+    tex_s.image = img_s
+    cube.data.materials.append(mat_u)
+    other = bpy.data.scenes.new("OtherScene")
+    other.sequence_editor_create()
+    ostrips = getattr(other.sequence_editor, "strips", None)
+    if ostrips is None:
+        ostrips = other.sequence_editor.sequences
+    ostrips.new_image("SubImg", str(sub_img), 1, 1)
+    sc.sequence_editor_create()
+    mstrips = getattr(sc.sequence_editor, "strips", None)
+    if mstrips is None:
+        mstrips = sc.sequence_editor.sequences
+    mstrips.new_scene("SubSceneStrip", other, 1, 1)
+    for protected in (udim1, udim2, seq2, sub_img):
+        with check.assertRaisesRegex(ValueError, "external image"):
+            br.run(output=protected, width=64, height=64, samples=1)
+        check.assertEqual(protected.read_bytes(), orig_bytes)
+
+    # R14: Partially packed UDIM (tile 1001 packed, tile 1002 unpacked) & APFS case-mismatched
+    # SEQUENCE / <UDIM> + MovieClip PNG sequences + linked VSE SceneStrip relative // paths.
+    img_u.filepath = str(udim1)
+    img_u.pack()
+    with check.assertRaisesRegex(ValueError, "external image"):
+        br.run(output=udim2, width=64, height=64, samples=1)
+    check.assertEqual(udim2.read_bytes(), orig_bytes)
+
+    case_dir = root / "apfs_case"
+    case_dir.mkdir()
+    cf1 = case_dir / "Frame_0001.PNG"
+    cf2 = case_dir / "frame_0002.png"
+    shutil.copyfile(texture, cf1)
+    shutil.copyfile(texture, cf2)
+    tex_cs = nt.nodes.new("ShaderNodeTexImage")
+    img_cs = bpy.data.images.load(str(cf1))
+    img_cs.source = "SEQUENCE"
+    tex_cs.image = img_cs
+    if sys.platform == "darwin":
+        with check.assertRaisesRegex(ValueError, "external image"):
+            br.run(output=cf2, width=64, height=64, samples=1)
+        check.assertEqual(cf2.read_bytes(), orig_bytes)
+
+    # MovieClip PNG sequence referenced via VSE CLIP strip and Camera BG MOVIE_CLIP
+    mc_dir = root / "mc_seq"
+    mc_dir.mkdir()
+    mc1 = mc_dir / "clip_0001.png"
+    mc2 = mc_dir / "clip_0002.png"
+    shutil.copyfile(texture, mc1)
+    shutil.copyfile(texture, mc2)
+    clip = bpy.data.movieclips.load(str(mc1))
+    mstrips.new_clip("ClipStrip", clip, 2, 1)
+    for mc_target in (mc1, mc2):
+        with check.assertRaisesRegex(ValueError, "external"):
+            br.run(output=mc_target, width=64, height=64, samples=1)
+        check.assertEqual(mc_target.read_bytes(), orig_bytes)
+
+    # Linked VSE SceneStrip using relative "//" directory inside a subdirectory library .blend
+    sublib = root / "sublib"
+    sublib.mkdir()
+    linked_png = sublib / "vse_linked.png"
+    shutil.copyfile(texture, linked_png)
+    bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
+    lib_sc = bpy.context.scene
+    lib_sc.name = "LinkedVseScene"
+    lib_sc.sequence_editor_create()
+    lstrips = getattr(lib_sc.sequence_editor, "strips", None)
+    if lstrips is None:
+        lstrips = lib_sc.sequence_editor.sequences
+    lstrips.new_image("LibImg", str(linked_png), 1, 1)
+    lib_blend = sublib / "vse_lib.blend"
+    bpy.ops.wm.save_as_mainfile(filepath=str(lib_blend))
+    bpy.ops.file.make_paths_relative()
+    bpy.ops.wm.save_as_mainfile(filepath=str(lib_blend))
+
+    bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
+    with bpy.data.libraries.load(str(lib_blend), link=True) as (data_from, data_to):
+        data_to.scenes = ["LinkedVseScene"]
+    linked_sc = bpy.data.scenes["LinkedVseScene"]
+    main_sc = bpy.context.scene
+    main_sc.sequence_editor_create()
+    main_strips = getattr(main_sc.sequence_editor, "strips", None)
+    if main_strips is None:
+        main_strips = main_sc.sequence_editor.sequences
+    main_strips.new_scene("LinkedStrip", linked_sc, 1, 1)
+    main_blend = root / "main_linked_vse.blend"
+    bpy.ops.wm.save_as_mainfile(filepath=str(main_blend))
+    with check.assertRaisesRegex(ValueError, "external image"):
+        render(main_blend, "-o", linked_png, "--engine", "BLENDER_EEVEE", "--samples", 1, "--width", 64)
+    check.assertEqual(linked_png.read_bytes(), orig_bytes)
+
     print("HANDOFF_OK")
 
 

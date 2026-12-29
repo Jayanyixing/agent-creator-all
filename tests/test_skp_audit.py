@@ -279,6 +279,62 @@ class SkpAuditTest(unittest.TestCase):
             )
             self.assertEqual(p_missing.returncode, 2)
 
+    def test_r14_missing_parent_same_file_trailing_slash_and_invalid_rust_bin(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            skp = root / "victim.skp"
+            _make_v2021_skp(skp, "26.0.428")
+            orig = skp.read_bytes()
+            existing = root / "existing.png"
+            existing.write_bytes(b"KEEP_EXISTING")
+
+            # Python fallback AND Rust CLI must reject missing/../victim.skp (even with --overwrite),
+            # missing/../existing.png (without --overwrite), and trailing "/" without creating missing/.
+            for force_py in ("1", "0"):
+                env = dict(os.environ, SKP_AUDIT_FORCE_PYTHON=force_py)
+                p_same = subprocess.run(
+                    [sys.executable, str(SCRIPT), str(skp), "--min-bytes", "64",
+                     "--extract-thumbnail", str(root / "missing_a" / ".." / "victim.skp"), "--overwrite"],
+                    env=env, capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(p_same.returncode, 2, (force_py, p_same.stdout, p_same.stderr))
+                self.assertEqual(skp.read_bytes(), orig)
+                self.assertFalse((root / "missing_a").exists())
+
+                p_ex = subprocess.run(
+                    [sys.executable, str(SCRIPT), str(skp), "--min-bytes", "64",
+                     "--extract-thumbnail", str(root / "missing_b" / ".." / "existing.png")],
+                    env=env, capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(p_ex.returncode, 2, (force_py, p_ex.stdout, p_ex.stderr))
+                self.assertEqual(existing.read_bytes(), b"KEEP_EXISTING")
+                self.assertFalse((root / "missing_b").exists())
+
+                p_dir = subprocess.run(
+                    [sys.executable, str(SCRIPT), str(skp), "--min-bytes", "64",
+                     "--extract-thumbnail", f"{root / 'newdir'}/"],
+                    env=env, capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(p_dir.returncode, 2, (force_py, p_dir.stdout, p_dir.stderr))
+                self.assertFalse((root / "newdir").exists())
+
+            # Direct Python API check too
+            with self.assertRaises(ValueError):
+                skp_audit.audit_skp(skp, min_bytes=64, extract_thumbnail=str(root / "missing_c" / ".." / "victim.skp"), overwrite=True)
+            with self.assertRaises(ValueError):
+                skp_audit.audit_skp(skp, min_bytes=64, extract_thumbnail=f"{root / 'newdir2'}/")
+            self.assertEqual(skp.read_bytes(), orig)
+            self.assertFalse((root / "missing_c").exists())
+
+            # Explicit invalid SKETCHUP_MCP_RS_BIN must fail closed with exit 2.
+            bad_env = dict(os.environ, SKETCHUP_MCP_RS_BIN=str(root / "no_such_bin"), SKP_AUDIT_FORCE_PYTHON="0")
+            p_bad = subprocess.run(
+                [sys.executable, str(SCRIPT), str(skp), "--min-bytes", "64"],
+                env=bad_env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(p_bad.returncode, 2, p_bad.stdout + p_bad.stderr)
+            self.assertIn("SKETCHUP_MCP_RS_BIN", p_bad.stdout + p_bad.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

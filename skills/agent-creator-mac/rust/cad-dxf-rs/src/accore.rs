@@ -10,13 +10,14 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::io::{Read, Write};
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::thread;
-use std::time::Duration;
+use std::process::Command;
+
+#[path = "../../console_io.rs"]
+mod console_io;
+#[path = "../../paths.rs"]
+mod paths;
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -206,9 +207,24 @@ pub fn cleanup(wdir: &Path) {
 }
 
 /// Atomically write bytes to `dest_path` using a temp staging directory on the same volume.
+pub fn is_dir_like_path(raw: &str) -> bool {
+    raw.is_empty()
+        || raw.ends_with('/')
+        || raw.ends_with("/.")
+        || raw.ends_with("/..")
+        || matches!(raw, "." | "..")
+}
+
 /// Returns the resolved destination path string.
 pub fn atomic_write_bytes_raw(dest_path: &Path, data: &[u8]) -> Result<String, String> {
-    let expanded = expand_path(&dest_path.to_string_lossy());
+    let raw = dest_path.to_string_lossy();
+    if is_dir_like_path(&raw) {
+        return Err(format!(
+            "Destination path is a directory: {}",
+            dest_path.display()
+        ));
+    }
+    let expanded = expand_path(&raw);
     let abs = if expanded.is_absolute() {
         expanded
     } else {
@@ -216,15 +232,34 @@ pub fn atomic_write_bytes_raw(dest_path: &Path, data: &[u8]) -> Result<String, S
             .map_err(|e| format!("Cannot resolve cwd: {e}"))?
             .join(expanded)
     };
-    let parent = abs
+    let parent_raw = abs
         .parent()
         .ok_or_else(|| format!("Invalid destination path: {}", abs.display()))?;
-    fs::create_dir_all(parent)
-        .map_err(|e| format!("Failed to create parent dir {}: {e}", parent.display()))?;
-    let canon_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
     let fname = abs
         .file_name()
         .ok_or_else(|| format!("Destination path has no filename: {}", abs.display()))?;
+    let resolved_parent = paths::resolve_best_effort(parent_raw);
+    let pre_dst = resolved_parent.join(fname);
+    if fs::metadata(&pre_dst).is_ok_and(|m| m.is_dir())
+        || fs::symlink_metadata(&pre_dst).is_ok_and(|m| m.is_dir())
+    {
+        return Err(format!(
+            "Destination path is an existing directory: {}",
+            pre_dst.display()
+        ));
+    }
+    fs::create_dir_all(&resolved_parent).map_err(|e| {
+        format!(
+            "Failed to create parent dir {}: {e}",
+            resolved_parent.display()
+        )
+    })?;
+    let canon_parent = fs::canonicalize(&resolved_parent).map_err(|e| {
+        format!(
+            "Cannot resolve destination directory {}: {e}",
+            resolved_parent.display()
+        )
+    })?;
     let final_dst = canon_parent.join(fname);
     if fs::metadata(&final_dst).is_ok_and(|m| m.is_dir())
         || fs::symlink_metadata(&final_dst).is_ok_and(|m| m.is_dir())
@@ -250,11 +285,49 @@ pub fn atomic_write_bytes(dest_path: &Path, data: &[u8]) -> Result<Value, String
     Ok(json!({ "path": dst, "bytes": data.len() }))
 }
 
-/// Symlink up to 256 sibling entries from `src_file`'s parent directory into `wdir`.
+fn is_safe_sibling_ext(name: &str) -> bool {
+    matches!(
+        Path::new(name)
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some(
+            "dwg"
+                | "dxf"
+                | "ctb"
+                | "stb"
+                | "shx"
+                | "ttf"
+                | "otf"
+                | "pc3"
+                | "pmp"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "tif"
+                | "tiff"
+                | "bmp"
+                | "pdf"
+        )
+    )
+}
+
+/// Symlink up to 256 safe regular sibling CAD asset files from `src_file`'s parent directory into `wdir`.
+/// Never symlinks startup scripts (.lsp/.fas/.vlx/.scr/.mnl), directories, symlinks, or source/output aliases.
 pub fn stage_siblings(
     src_file: &Path,
     wdir: &Path,
     reserved_names: &HashSet<String>,
+) -> Vec<String> {
+    stage_siblings_excluding(src_file, wdir, reserved_names, None)
+}
+
+pub fn stage_siblings_excluding(
+    src_file: &Path,
+    wdir: &Path,
+    reserved_names: &HashSet<String>,
+    exclude_output: Option<&Path>,
 ) -> Vec<String> {
     let mut staged = Vec::new();
     let Ok(src_resolved) = fs::canonicalize(src_file) else {
@@ -263,19 +336,32 @@ pub fn stage_siblings(
     let Some(parent) = src_resolved.parent() else {
         return staged;
     };
+    let mut excluded_ids: HashSet<(u64, u64)> = HashSet::new();
+    if let Ok(m) = fs::metadata(&src_resolved) {
+        excluded_ids.insert((m.dev(), m.ino()));
+    }
+    if let Some(out) = exclude_output {
+        if let Ok(m) = fs::metadata(out) {
+            excluded_ids.insert((m.dev(), m.ino()));
+        }
+    }
     let Ok(rd) = fs::read_dir(parent) else {
         return staged;
     };
 
     for entry in rd.flatten().take(256) {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') || reserved_names.contains(&name.to_ascii_lowercase()) {
+        if name.starts_with('.')
+            || reserved_names.contains(&name.to_ascii_lowercase())
+            || !is_safe_sibling_ext(&name)
+        {
             continue;
         }
-        if let Ok(entry_canon) = fs::canonicalize(entry.path()) {
-            if entry_canon == src_resolved {
-                continue;
-            }
+        let Ok(lmeta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if !lmeta.is_file() || excluded_ids.contains(&(lmeta.dev(), lmeta.ino())) {
+            continue;
         }
         let dst = wdir.join(&name);
         if fs::symlink_metadata(&dst).is_ok() {
@@ -306,94 +392,14 @@ pub fn run_command(
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    if stdin_bytes.is_some() {
-        cmd.stdin(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::null());
-    }
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("cannot run {program}: {e}"))?;
-    let pid = child.id() as i32;
-
-    if let Some(bytes) = stdin_bytes {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(bytes);
-            let _ = stdin.flush();
+    let output = console_io::run(&mut cmd, stdin_bytes, timeout_secs).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::TimedOut {
+            format!("{program} did not finish within {timeout_secs}s")
+        } else {
+            format!("cannot run {program}: {err}")
         }
-    }
-
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-
-    let out_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = stdout_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let err_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = stderr_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
-
-    let wait_timeout = Duration::from_secs(timeout_secs.max(1));
-
-    let start = std::time::Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) => {
-                if start.elapsed() >= wait_timeout {
-                    break None;
-                }
-                thread::sleep(Duration::from_millis(15));
-            }
-            Err(e) => {
-                return Err(format!("wait failed for {program}: {e}"));
-            }
-        }
-    };
-
-    let Some(exit_status) = status else {
-        // Timeout: reap the entire child process group via killpg
-        unsafe {
-            libc::killpg(pid, libc::SIGTERM);
-        }
-        let grace_start = std::time::Instant::now();
-        while grace_start.elapsed() < Duration::from_secs(2) {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(25));
-        }
-        unsafe {
-            libc::killpg(pid, libc::SIGKILL);
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = out_handle.join();
-        let _ = err_handle.join();
-        return Err(format!("{program} did not finish within {timeout_secs}s"));
-    };
-
-    let raw_out = out_handle.join().unwrap_or_default();
-    let raw_err = err_handle.join().unwrap_or_default();
-
+    })?;
+    let (exit_status, raw_out, raw_err) = (output.status, output.stdout, output.stderr);
     let rc = exit_status.code().unwrap_or(-1);
     let out_str = String::from_utf8_lossy(&raw_out).into_owned();
     let err_str = String::from_utf8_lossy(&raw_err).into_owned();
@@ -650,6 +656,12 @@ pub fn autocad_run_lisp(code: &str, opts: &RunLispOptions) -> Value {
     {
         return json!({"ok":false,"error":"Input must be a .dwg or .dxf file"});
     }
+    if !opts.output_dwg.is_empty() && is_dir_like_path(&opts.output_dwg) {
+        return json!({
+            "ok": false,
+            "error": format!("Output path is a directory: {}", opts.output_dwg)
+        });
+    }
     if let Err(e) = validate_output_extension(&opts.output_dwg, &opts.dwg_version) {
         return json!({ "ok": false, "error": e });
     }
@@ -725,7 +737,9 @@ fn run_lisp_in_workdir(accore_bin: &str, code: &str, opts: &RunLispOptions, wdir
             reserved.insert("job.lsp".to_string());
             reserved.insert("job.scr".to_string());
             reserved.insert("verify_readback.scr".to_string());
-            staged_siblings = stage_siblings(&src_path, wdir, &reserved);
+            let out_excl = (!opts.output_dwg.is_empty()).then(|| expand_path(&opts.output_dwg));
+            staged_siblings =
+                stage_siblings_excluding(&src_path, wdir, &reserved, out_excl.as_deref());
         }
     } else if let Err(e) = fs::write(&in_local, blank_dxf_bytes()) {
         return json!({ "ok": false, "error": format!("Failed to write blank input DXF: {e}") });
@@ -936,6 +950,12 @@ pub fn autocad_convert(
     verify: bool,
     timeout: u64,
 ) -> Value {
+    if is_dir_like_path(input_path) {
+        return json!({
+            "ok": false,
+            "error": format!("Input path is a directory: {input_path}")
+        });
+    }
     let src_exp = expand_path(input_path);
     let Ok(src) = fs::canonicalize(&src_exp) else {
         return json!({ "ok": false, "error": format!("Input file not found: {}", src_exp.display()) });
@@ -947,14 +967,19 @@ pub fn autocad_convert(
         }
     };
 
-    let dst_exp = expand_path(output_path);
-    let dst = if dst_exp.is_absolute() {
-        dst_exp
-    } else {
-        env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(dst_exp)
+    // Match the location we will publish to even before its directories
+    // exist. Leave the leaf intact so replacing an output link is atomic.
+    if is_dir_like_path(output_path) {
+        return json!({
+            "ok": false,
+            "error": format!("Output path is a directory: {output_path}")
+        });
+    }
+    let requested = expand_path(output_path);
+    let (Some(parent), Some(leaf)) = (requested.parent(), requested.file_name()) else {
+        return json!({"ok":false, "error":"Expected an output file path"});
     };
+    let dst = paths::resolve_best_effort(parent).join(leaf);
     if fs::symlink_metadata(&dst).is_ok_and(|m| m.is_dir()) {
         return json!({
             "ok": false,

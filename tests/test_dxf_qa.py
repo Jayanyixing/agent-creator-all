@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 try:
     import ezdxf
@@ -96,6 +98,26 @@ class DxfQaTest(unittest.TestCase):
         self.doc.saveas(self.after)
         result = self.cli("failed", "check", self.after, "--rules", self.rules_file())
         self.assertFalse(result["findings"][-1]["manual_text_consistent"])
+
+    def test_dimension_direction_uses_ocs_but_definition_points_are_wcs(self):
+        from ezdxf.math import UCS
+        for plane, angle, end, expected in [
+                (UCS(origin=(0, 100, 0), ux=(1, 0, 0), uy=(0, 0, 1)), 90, (0, 3000), 3000),
+                (UCS(ux=(-1, 0, 0), uy=(0, 1, 0)), 45, (3000, 3000), 4242.64),
+                (UCS(), 0, (3000, 200), 3000)]:
+            with self.subTest(expected=expected, angle=angle):
+                doc = ezdxf.new("R2018", units=4)
+                dim = doc.modelspace().add_linear_dim(
+                    base=(100, 0), p1=(0, 0), p2=end, angle=angle, text=str(expected))
+                dim.render(plane)
+                doc.saveas(self.after)
+                self.rules["checks"] = [{"kind": "dimension", "handle": dim.dimension.dxf.handle,
+                                        "expected": expected, "tolerance": 0.01}]
+                self.cli("passed", "check", self.after, "--rules", self.rules_file())
+                dim.dimension.dxf.text = "0"
+                doc.saveas(self.after)
+                report = self.cli("failed", "check", self.after, "--rules", self.rules_file())
+                self.assertFalse(report["findings"][-1]["manual_text_consistent"])
 
     def test_unsupported_dimension_format_is_pending(self):
         self.doc.entitydb[self.dim].dxf.text = "约 <> mm"
@@ -442,14 +464,115 @@ class NativeDxfQaTest(unittest.TestCase):
                 "  0\nSECTION\n  2\nBLOCKS\n  0\nBLOCK\n  5\n21\n  2\nB1\n  0\nENDSEC\n  0\nEOF\n",
             ),
             (
+                "unclosed_table.dxf",
+                "  0\nSECTION\n  2\nTABLES\n  0\nTABLE\n  2\nLAYER\n  0\nENDSEC\n  0\nEOF\n",
+            ),
+            (
                 "unclosed_polyline.dxf",
                 "  0\nSECTION\n  2\nENTITIES\n  0\nPOLYLINE\n  5\n40\n 66\n1\n  0\nVERTEX\n  5\n41\n 10\n0.0\n 20\n0.0\n  0\nENDSEC\n  0\nEOF\n",
+            ),
+            (
+                "unclosed_insert.dxf",
+                "  0\nSECTION\n  2\nENTITIES\n  0\nINSERT\n  5\n50\n  2\nB1\n 66\n1\n  0\nATTRIB\n  5\n51\n  1\nA\n  0\nENDSEC\n  0\nEOF\n",
             ),
         ):
             with self.subTest(case=name):
                 p = self.root / name
                 p.write_text(content, encoding="utf-8")
                 self.cli("pending", "check", p, "--rules", rules_path)
+                if name in ("unclosed_block.dxf", "unclosed_table.dxf", "unclosed_insert.dxf"):
+                    with patch.dict(os.environ, AC_TOOLS_DISABLE="1"):
+                        self.cli("pending", "check", p, "--rules", rules_path)
+
+    def test_mtext_escape_parity_and_lowercase_acadver_gb18030(self):
+        doc = ezdxf.new("R2018", units=4)
+        msp = doc.modelspace()
+        m1 = msp.add_mtext(r"Col\NBreak\~NBSP\XBelow")
+        m2 = msp.add_mtext(r"Unknown \Zfoo; bar")
+        m3 = msp.add_mtext(r"\M+5C7BD\H2.5;3000")
+        dxf = self.root / "mtext_parity.dxf"
+        doc.saveas(dxf)
+        rules = self.root / "mtext_rules.json"
+        rules.write_text(json.dumps({
+            "units": 4,
+            "checks": [
+                {"kind": "text", "handle": m1.dxf.handle, "expected": "Col\nBreak NBSPBelow"},
+                {"kind": "text", "handle": m2.dxf.handle, "expected": r"Unknown \Zfoo; bar"},
+                {"kind": "text", "handle": m3.dxf.handle, "expected": r"\M+5C7BD3000"},
+            ],
+        }), encoding="utf-8")
+        for disable in ("0", "1"):
+            with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                self.cli("passed", "check", dxf, "--rules", rules)
+
+        # Lowercase $ACADVER = ac1015 with ANSI_936 GB18030 text must decode properly.
+        gb_dxf = self.root / "gb_lower.dxf"
+        raw = (
+            "  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nac1015\n"
+            "  9\n$DWGCODEPAGE\n  3\nANSI_936\n  9\n$INSUNITS\n 70\n4\n  0\nENDSEC\n"
+            "  0\nSECTION\n  2\nENTITIES\n  0\nTEXT\n  5\nAA\n  8\n墙线\n"
+            " 10\n0.0\n 20\n0.0\n 40\n100.0\n  1\n一层平面\n  0\nENDSEC\n  0\nEOF\n"
+        ).encode("gb18030")
+        gb_dxf.write_bytes(raw)
+        gb_rules = self.root / "gb_rules.json"
+        gb_rules.write_text(json.dumps({
+            "units": 4,
+            "checks": [{"kind": "text", "handle": "AA", "expected": "一层平面"}],
+        }), encoding="utf-8")
+        for disable in ("0", "1"):
+            with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                self.cli("passed", "check", gb_dxf, "--rules", gb_rules)
+
+        # R14 plain_mtext parity (trailing \P, tabs/^I, semicolon-less \C/\H, ^M control char)
+        doc2 = ezdxf.new("R2018", units=4)
+        msp2 = doc2.modelspace()
+        m_trail = msp2.add_mtext(r"Line1\P")
+        m_tab = msp2.add_mtext("A\tB")
+        m_caret_tab = msp2.add_mtext(r"A^IB")
+        m_nosemi = msp2.add_mtext(r"{\C1Red} and {\H2xBig}")
+        m_ctrl = msp2.add_mtext(r"Caret ^J ^I ^M ^  end^")
+        dxf2 = self.root / "mtext_r14.dxf"
+        doc2.saveas(dxf2)
+        rules2 = self.root / "mtext_r14_rules.json"
+        rules2.write_text(json.dumps({
+            "units": 4,
+            "checks": [
+                {"kind": "text", "handle": m_trail.dxf.handle, "expected": "Line1"},
+                {"kind": "text", "handle": m_tab.dxf.handle, "expected": "A    B"},
+                {"kind": "text", "handle": m_caret_tab.dxf.handle, "expected": "A    B"},
+                {"kind": "text", "handle": m_nosemi.dxf.handle, "expected": "Red and Big"},
+                {"kind": "text", "handle": m_ctrl.dxf.handle, "expected": "Caret \n        ^ end^"},
+            ],
+        }), encoding="utf-8")
+        for disable in ("0", "1"):
+            with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                self.cli("passed", "check", dxf2, "--rules", rules2)
+
+        # Stray ENDBLK/ENDTAB/outside-section records must be rejected in both Rust and Python,
+        # directory-like input paths must fail with pending (exit 2), and invalid AC_TOOLS_BIN fails closed.
+        for label, bad_text in (
+            ("stray_endblk.dxf", "  0\nSECTION\n  2\nBLOCKS\n  0\nENDBLK\n  0\nENDSEC\n  0\nEOF\n"),
+            ("stray_endtab.dxf", "  0\nSECTION\n  2\nTABLES\n  0\nENDTAB\n  0\nENDSEC\n  0\nEOF\n"),
+            ("outside_section.dxf", "  0\nLINE\n  5\n10\n  0\nEOF\n"),
+        ):
+            bad_p = self.root / label
+            bad_p.write_text(bad_text, encoding="utf-8")
+            for disable in ("0", "1"):
+                with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                    self.cli("pending", "check", bad_p, "--rules", gb_rules)
+
+        for disable in ("0", "1"):
+            with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                self.cli("pending", "check", f"{gb_dxf}/", "--rules", gb_rules)
+                self.cli("pending", "check", f"{gb_dxf}/.", "--rules", gb_rules)
+
+        bad_env = dict(os.environ, AC_TOOLS_BIN=str(self.root / "no_such_ac_tools"), AC_TOOLS_DISABLE="0")
+        proc = subprocess.run(
+            [sys.executable, str(CLI), "check", str(gb_dxf), "--rules", str(gb_rules)],
+            env=bad_env, capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("AC_TOOLS_BIN", proc.stderr + proc.stdout)
 
 
 if __name__ == "__main__":

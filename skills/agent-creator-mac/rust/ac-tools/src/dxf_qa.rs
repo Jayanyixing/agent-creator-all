@@ -413,7 +413,8 @@ fn decode_dxf_bytes(bytes: &[u8]) -> Result<String, String> {
     let has_bom = bytes.starts_with(b"\xef\xbb\xbf");
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     let (acadver, codepage) = sniff_dxf_header_encoding(bytes);
-    let enc = if has_bom || acadver.as_str() >= "AC1021" {
+    let ver_upper = acadver.to_ascii_uppercase();
+    let enc = if has_bom || ver_upper.as_str() >= "AC1021" {
         encoding_rs::UTF_8
     } else {
         encoding_for_codepage(&codepage)
@@ -1122,17 +1123,9 @@ fn ocs_to_wcs(v: [f64; 3], uz_raw: [f64; 3]) -> [f64; 3] {
 }
 
 fn linear_measurement(p1: [f64; 3], p2: [f64; 3], angle_rad: f64, extrusion: [f64; 3]) -> f64 {
-    let is_default_ocs =
-        extrusion[0] == 0.0 && extrusion[1] == 0.0 && (extrusion[2] == 1.0 || extrusion[2] == 0.0);
-    let (wp1, wp2, dir) = if is_default_ocs {
-        (p1, p2, [angle_rad.cos(), angle_rad.sin(), 0.0])
-    } else {
-        let wp1 = ocs_to_wcs(p1, extrusion);
-        let wp2 = ocs_to_wcs(p2, extrusion);
-        let dir = ocs_to_wcs([angle_rad.cos(), angle_rad.sin(), 0.0], extrusion);
-        (wp1, wp2, dir)
-    };
-    let diff = [wp2[0] - wp1[0], wp2[1] - wp1[1], wp2[2] - wp1[2]];
+    // Groups 13/14 are WCS points. Only the group 50 direction is in OCS.
+    let dir = ocs_to_wcs([angle_rad.cos(), angle_rad.sin(), 0.0], extrusion);
+    let diff = [p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]];
     let proj = diff[0] * dir[0] + diff[1] * dir[1] + diff[2] * dir[2];
     proj.abs()
 }
@@ -1195,77 +1188,216 @@ fn plain_text(raw: &str) -> String {
 }
 
 fn plain_mtext(raw: &str) -> String {
+    // Match ezdxf.tools.text.plain_mtext (MTextParser semantics) exactly.
     let decoded = caret_decode(raw);
     let chars: Vec<char> = decoded.chars().collect();
-    let mut out = String::with_capacity(decoded.len());
-    let mut i = 0;
+    let len = chars.len();
+    let mut i = 0usize;
+    let mut content: Vec<String> = Vec::new();
+    let mut paragraph = String::new();
 
-    while i < chars.len() {
-        let ch = chars[i];
-        i += 1;
-        if ch == '\\' {
-            if i >= chars.len() {
-                break;
+    let peek = |idx: usize| -> Option<char> { chars.get(idx).copied() };
+
+    let parse_float_len = |slice: &[char], relative: bool| -> usize {
+        let mut p = 0usize;
+        if p < slice.len() && matches!(slice[p], '+' | '-') {
+            p += 1;
+        }
+        let digit_start = p;
+        while p < slice.len() && slice[p].is_ascii_digit() {
+            p += 1;
+        }
+        let has_int = p > digit_start;
+        let mut has_frac = false;
+        if p < slice.len() && slice[p] == '.' {
+            p += 1;
+            let frac_start = p;
+            while p < slice.len() && slice[p].is_ascii_digit() {
+                p += 1;
             }
-            let cmd = chars[i];
-            i += 1;
-            match cmd {
-                '\\' | '{' | '}' => out.push(cmd),
-                'P' => out.push('\n'),
-                'N' | '~' => out.push(' '),
-                'L' | 'l' | 'O' | 'o' | 'K' | 'k' | 'X' => {}
-                other => {
-                    let stacking = other == 'S';
-                    let mut j = i;
-                    let mut found_semi = false;
-                    let mut stack_buf = String::new();
-                    while j < chars.len() {
-                        let c = chars[j];
-                        j += 1;
-                        if c == ';' {
-                            found_semi = true;
-                            break;
-                        }
-                        if stacking {
-                            stack_buf.push(c);
-                        }
+            has_frac = p > frac_start;
+        }
+        if !has_int && !has_frac {
+            return 0;
+        }
+        if p < slice.len() && matches!(slice[p], 'e' | 'E') {
+            let exp_save = p;
+            p += 1;
+            if p < slice.len() && matches!(slice[p], '+' | '-') {
+                p += 1;
+            }
+            let exp_digits = p;
+            while p < slice.len() && slice[p].is_ascii_digit() {
+                p += 1;
+            }
+            if p == exp_digits {
+                p = exp_save;
+            }
+        }
+        if relative && p < slice.len() && slice[p] == 'x' {
+            p += 1;
+        }
+        p
+    };
+
+    let parse_int_len = |slice: &[char]| -> usize {
+        let mut p = 0usize;
+        while p < slice.len() && slice[p].is_ascii_digit() {
+            p += 1;
+        }
+        p
+    };
+
+    while i < len {
+        let mut letter = chars[i];
+        let mut escape = false;
+
+        if letter == '\\' {
+            if matches!(peek(i + 1), Some('\\' | '{' | '}')) {
+                escape = true;
+                i += 1;
+                letter = chars[i];
+            } else {
+                i += 1;
+                if i >= len {
+                    break;
+                }
+                let cmd = chars[i];
+                i += 1;
+                match cmd {
+                    '~' => paragraph.push(' '),
+                    'P' | 'N' => {
+                        content.push(std::mem::take(&mut paragraph));
                     }
-                    if found_semi {
-                        if stacking {
-                            out.push_str(&stack_buf);
+                    'X' | 'L' | 'l' | 'O' | 'o' | 'K' | 'k' => {}
+                    'S' => {
+                        // Extract stacking expression until unescaped ';' (or end).
+                        let mut expr: Vec<char> = Vec::new();
+                        let mut j = i;
+                        while j < len {
+                            if chars[j] == '\\' && j + 1 < len {
+                                expr.push(chars[j]);
+                                expr.push(chars[j + 1]);
+                                j += 2;
+                                continue;
+                            }
+                            if chars[j] == ';' {
+                                j += 1;
+                                break;
+                            }
+                            expr.push(chars[j]);
+                            j += 1;
                         }
                         i = j;
-                    } else {
-                        out.push('\\');
-                        out.push(other);
+                        let mut num = String::new();
+                        let mut den = String::new();
+                        let mut divider: Option<char> = None;
+                        let mut k = 0usize;
+                        while k < expr.len() {
+                            let mut c = expr[k];
+                            let mut esc = false;
+                            if c < ' ' {
+                                c = ' ';
+                            }
+                            if c == '\\' && k + 1 < expr.len() {
+                                esc = true;
+                                k += 1;
+                                c = if expr[k] < ' ' { ' ' } else { expr[k] };
+                            }
+                            k += 1;
+                            if divider.is_none() && !esc && matches!(c, '^' | '/' | '#') {
+                                divider = Some(c);
+                            } else if divider.is_none() {
+                                num.push(c);
+                            } else {
+                                den.push(c);
+                            }
+                        }
+                        paragraph.push_str(&num);
+                        if let Some(d) = divider {
+                            paragraph.push(d);
+                            paragraph.push_str(&den);
+                        }
+                    }
+                    'A' => {
+                        if i < len {
+                            i += 1;
+                        }
+                        if peek(i) == Some(';') {
+                            i += 1;
+                        }
+                    }
+                    'H' | 'W' | 'T' => {
+                        i += parse_float_len(&chars[i..], true);
+                        if peek(i) == Some(';') {
+                            i += 1;
+                        }
+                    }
+                    'Q' => {
+                        i += parse_float_len(&chars[i..], false);
+                        if peek(i) == Some(';') {
+                            i += 1;
+                        }
+                    }
+                    'C' | 'c' => {
+                        i += parse_int_len(&chars[i..]);
+                        if peek(i) == Some(';') {
+                            i += 1;
+                        }
+                    }
+                    'f' | 'F' | 'p' => {
+                        while i < len {
+                            let c = chars[i];
+                            i += 1;
+                            if c == ';' {
+                                break;
+                            }
+                        }
+                    }
+                    other => {
+                        paragraph.push('\\');
+                        paragraph.push(other);
                     }
                 }
+                continue;
             }
-        } else if ch == '{' || ch == '}' {
-            // discard group braces
-        } else if ch == '%' {
-            if i < chars.len() && chars[i] == '%' {
-                i += 1;
-                if i < chars.len() {
-                    let code = chars[i];
-                    i += 1;
-                    if let Some(letter) = special_char(code) {
-                        out.push(letter);
-                    } else {
-                        out.push('%');
-                        out.push('%');
-                        out.push(code);
-                    }
-                }
-            } else {
-                out.push('%');
-            }
-        } else {
-            out.push(ch);
         }
+
+        if letter < ' ' {
+            i += 1;
+            if letter == '\t' {
+                paragraph.push_str("    ");
+            } else if letter == '\n' {
+                content.push(std::mem::take(&mut paragraph));
+            } else {
+                paragraph.push(' ');
+            }
+            continue;
+        }
+
+        if !escape && letter == '%' && peek(i + 1) == Some('%') {
+            if let Some(code) = peek(i + 2) {
+                if let Some(special) = special_char(code) {
+                    i += 3;
+                    paragraph.push(special);
+                    continue;
+                }
+            }
+        }
+
+        if !escape && matches!(letter, '{' | '}') {
+            i += 1;
+            continue;
+        }
+
+        i += 1;
+        paragraph.push(letter);
     }
 
-    out
+    if !paragraph.is_empty() {
+        content.push(paragraph);
+    }
+    content.join("\n")
 }
 
 fn dim_num_re() -> &'static Regex {

@@ -34,11 +34,22 @@ pub(crate) fn call(tool: &str, args: &Value, bridge: &mut Bridge) -> Result<Valu
 }
 
 fn folder(args: &Value) -> Result<PathBuf, String> {
-    let dir = PathBuf::from(args["folder"].as_str().unwrap_or_default());
+    let raw = args["folder"].as_str().unwrap_or_default();
+    let dir = PathBuf::from(raw);
     if !dir.is_absolute() {
         return Err("folder must be an absolute path".into());
     }
-    Ok(dir)
+    // Strip trailing slashes / "." segments, then normalize only parent ancestors
+    // so `missing/../existing_walk` resolves cleanly while keeping a symlinked
+    // leaf undereferenced for symlink_metadata checks.
+    let trimmed = dir.components().as_path();
+    let resolved = match (trimmed.parent(), trimmed.file_name()) {
+        (Some(parent), Some(leaf)) => {
+            crate::headless::normalize_path_best_effort(parent).join(leaf)
+        }
+        _ => crate::headless::normalize_path_best_effort(trimmed),
+    };
+    Ok(resolved)
 }
 
 fn check_folder(dir: &Path, response: &Value) -> Result<(), String> {

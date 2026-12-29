@@ -197,6 +197,7 @@ version = "1.0.0"
 dependencies = [
  "base64",
  "image",
+ "rustix",
  "serde_json",
  "tempfile",
 ]

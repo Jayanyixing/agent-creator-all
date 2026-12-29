@@ -3,6 +3,7 @@ mod content;
 mod geometry;
 mod loader;
 mod pdf;
+mod precision;
 
 use crate::protected_io::{expand, read_file, Outputs};
 use geometry::{Comparison, Edge, Matrix, Point, Rect};

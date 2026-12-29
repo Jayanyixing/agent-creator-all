@@ -2,7 +2,7 @@ use indexmap::IndexMap;
 use serde::{de, Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -91,54 +91,83 @@ enum HashError {
     Other(String),
 }
 
-/// Match Path.resolve(strict=False) for missing files too. Resolve each link
-/// before applying a following "..", including links to missing directories.
-pub fn resolve_best_effort(path: &Path) -> PathBuf {
-    if let Ok(canon) = fs::canonicalize(path) {
-        return canon;
-    }
-    fn walk(base: &mut PathBuf, path: &Path, links: &mut usize) {
-        for component in path.components() {
-            match component {
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    base.pop();
+#[path = "../../paths.rs"]
+mod paths;
+pub use paths::resolve_best_effort;
+
+/// The receipt directory is physical, but the caller can use another
+/// spelling of the project (including a symlinked working directory).
+/// Rebase at the deepest shared directory, leaving the tail and leaf live.
+fn review_path(path: &Path, receipt: &Path, parent: &Path) -> Result<PathBuf, String> {
+    let mut absolute = std::path::absolute(path).map_err(|e| e.to_string())?;
+    let identity = |dir: &Path| {
+        fs::metadata(dir)
+            .map(|m| (m.dev(), m.ino()))
+            .map_err(|e| e.to_string())
+    };
+    let mut live_link = None;
+    if let Some(prefix) = absolute.ancestors().find(|part| part.ends_with("..")) {
+        // Resolve *through* the last parent step. A link followed by ".."
+        // need not lead back to the directory holding the link.
+        let base = fs::canonicalize(prefix).map_err(|e| e.to_string())?;
+        absolute = base.join(absolute.strip_prefix(prefix).unwrap());
+    } else if path.is_relative()
+        && receipt.is_relative()
+        && !receipt.components().any(|p| p == Component::ParentDir)
+    {
+        // Only an explicitly named common project identifies a logical
+        // branch. Keep links below it, including a switchable version link.
+        // Match leading entries by lstat identity so case-insensitive volumes
+        // (APFS) recognize `Proj/` vs `proj/` and identical symlink entries
+        // `Entry/` vs `entry/` without equating distinct symlinks.
+        let record = std::path::absolute(receipt).map_err(|e| e.to_string())?;
+        let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+        let rec_rel = record.parent().and_then(|p| p.strip_prefix(&cwd).ok());
+        let src_rel = absolute.parent().and_then(|p| p.strip_prefix(&cwd).ok());
+        if let (Some(rec_rel), Some(src_rel)) = (rec_rel, src_rel) {
+            let mut r_cur = cwd.clone();
+            let mut s_cur = cwd.clone();
+            let mut shared_src: Option<PathBuf> = None;
+            for (rc, sc) in rec_rel.components().zip(src_rel.components()) {
+                r_cur.push(rc.as_os_str());
+                s_cur.push(sc.as_os_str());
+                let same_step = if rc == sc {
+                    true
+                } else {
+                    matches!(
+                        (fs::symlink_metadata(&r_cur), fs::symlink_metadata(&s_cur)),
+                        (Ok(rm), Ok(sm)) if rm.dev() == sm.dev() && rm.ino() == sm.ino()
+                    )
+                };
+                if !same_step {
+                    break;
                 }
-                Component::Normal(part) => {
-                    base.push(part);
-                    if *links > 0 {
-                        if let Ok(target) = fs::read_link(&*base) {
-                            *links -= 1;
-                            base.pop();
-                            walk(base, &target, links);
-                        }
-                    }
-                }
-                other => base.push(other.as_os_str()),
+                shared_src = Some(s_cur.clone());
+            }
+            if let Some(shared) = shared_src {
+                // Keep the entire chain, starting at the outermost switchable
+                // branch. Replacing either link must be visible to verify.
+                live_link = absolute
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|dir| *dir != shared.as_path())
+                    .filter(|dir| dir.is_symlink())
+                    .last();
             }
         }
     }
-    let mut base = std::env::current_dir().unwrap_or_default();
-    walk(&mut base, path, &mut 40);
-    base
-}
-
-/// Preserve links below the project directory: a reviewed final/plan.pdf
-/// must follow a later change to final. Only rebase the receipt directory
-/// itself and system aliases such as /tmp -> /private/tmp.
-fn review_path(path: &Path, receipt: &Path, parent: &Path) -> Result<PathBuf, String> {
-    let absolute = std::path::absolute(path).map_err(|e| e.to_string())?;
-    let receipt_abs = std::path::absolute(receipt).map_err(|e| e.to_string())?;
-    if let Some(dir) = receipt_abs.parent() {
-        if let Ok(tail) = absolute.strip_prefix(dir) {
-            return Ok(parent.join(tail));
-        }
+    if absolute.starts_with(parent) {
+        return Ok(absolute);
     }
-    let prefix: PathBuf = absolute.components().take(2).collect();
-    if prefix != absolute && !parent.starts_with(&prefix) {
-        let physical = fs::canonicalize(&prefix).map_err(|e| e.to_string())?;
-        if parent.starts_with(&physical) {
-            return Ok(physical.join(absolute.strip_prefix(&prefix).unwrap()));
+    let mut aliases = HashMap::new();
+    // If a directory occurs twice (e.g. a link back to the project), keep
+    // the first spelling so a later switch of the link is still detected.
+    for dir in live_link.unwrap_or(&absolute).ancestors().skip(1) {
+        aliases.insert(identity(dir)?, dir);
+    }
+    for dir in parent.ancestors() {
+        if let Some(shared) = aliases.get(&identity(dir)?) {
+            return Ok(dir.join(absolute.strip_prefix(shared).unwrap()));
         }
     }
     Ok(absolute)

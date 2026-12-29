@@ -9,11 +9,19 @@ import sys
 
 
 def main(argv=None):
-    candidates = []
-    if os.environ.get("AC_TOOLS_BIN"):
-        candidates.append(Path(os.environ["AC_TOOLS_BIN"]).expanduser())
-    candidates.extend((Path.home() / ".local/bin/ac-tools",
-                       Path(__file__).resolve().parents[2] / "rust/ac-tools/dist/ac-tools"))
+    explicit = os.environ.get("AC_TOOLS_BIN")
+    if explicit is not None:
+        tool = Path(explicit).expanduser()
+        if not (explicit and tool.is_file() and os.access(tool, os.X_OK)):
+            error = f"AC_TOOLS_BIN is not executable: {explicit}"
+            print(json.dumps({"status": "error", "error": error}), file=sys.stderr)
+            return 2
+        candidates = [tool]
+    else:
+        candidates = [
+            Path.home() / ".local/bin/ac-tools",
+            Path(__file__).resolve().parents[2] / "rust/ac-tools/dist/ac-tools",
+        ]
     for tool in candidates:
         if tool.is_file() and os.access(tool, os.X_OK):
             try:

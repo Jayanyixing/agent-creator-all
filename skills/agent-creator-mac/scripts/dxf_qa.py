@@ -29,10 +29,12 @@ def _find_ac_tools() -> Path | None:
     if os.environ.get("AC_TOOLS_DISABLE") == "1":
         return None
     env_bin = os.environ.get("AC_TOOLS_BIN")
-    if env_bin:
-        p = Path(env_bin)
-        if p.is_file() and os.access(str(p), os.X_OK):
-            return p
+    if env_bin is not None:
+        raw = env_bin.strip()
+        p = Path(env_bin).expanduser()
+        if not raw or raw.endswith(("/", os.sep, "/.", "/..")) or raw in (".", "..") or not (p.is_file() and os.access(str(p), os.X_OK)):
+            raise RuntimeError(f"AC_TOOLS_BIN is not an executable file: {env_bin!r}")
+        return p
     # All clients share one installation. Prefer it over stale per-client builds.
     for candidate in (Path.home() / ".local/bin/ac-tools",
                       Path(__file__).resolve().parents[1] / "rust/ac-tools/dist/ac-tools"):
@@ -42,7 +44,16 @@ def _find_ac_tools() -> Path | None:
 
 
 def _dispatch_ac_tools(argv: list[str]) -> int | None:
-    bin_path = _find_ac_tools()
+    try:
+        bin_path = _find_ac_tools()
+    except RuntimeError as exc:
+        print(json.dumps({
+            "schema_version": 1,
+            "status": "pending",
+            "findings": [{"check": "input_or_coverage", "status": "pending", "reason": str(exc)}],
+        }, ensure_ascii=False, indent=2))
+        sys.stderr.write(f"{exc}\n")
+        return 2
     if bin_path is None:
         return None
     if sys.stdout is sys.__stdout__ and sys.stderr is sys.__stderr__:
@@ -55,8 +66,15 @@ def _dispatch_ac_tools(argv: list[str]) -> int | None:
     return proc.returncode
 
 
+def _is_dir_like(raw: str) -> bool:
+    return not raw or raw.endswith(("/", os.sep, "/.", "/..")) or raw in (".", "..")
+
+
 def regular_bytes(path):
-    path = path.expanduser()
+    raw = os.fspath(path)
+    if isinstance(path, str) and _is_dir_like(raw):
+        raise ValueError(f"Expected a regular input file: {raw}")
+    path = Path(raw).expanduser()
     if not path.is_file():
         raise ValueError(f"Expected a regular input file: {path}")
     with open(path, "rb", opener=lambda name, flags: os.open(name, flags | getattr(os, "O_NONBLOCK", 0))) as stream:
@@ -69,6 +87,12 @@ def validate_pairs(stream):
     """Preserve raw line/handle diagnostics before ezdxf normalizes numeric tags."""
     record = owner = ""
     in_section = False
+    section = ""
+    expect_section_name = False
+    in_table_line: int | None = None
+    in_block_line: int | None = None
+    expect_seqend: tuple[str, str, int] | None = None
+    record_start_line = 0
     line = 0
     for code_line in stream:
         line += 2
@@ -78,17 +102,63 @@ def validate_pairs(stream):
         code = int(code_line.strip())
         value = raw.strip()
         if code == 0:
-            record, owner = value, ""
+            if expect_seqend is not None:
+                parent_kind, allowed_sub, start_ln = expect_seqend
+                if value == "SEQEND":
+                    expect_seqend = None
+                elif value != allowed_sub:
+                    raise ValueError(
+                        f"Truncated or malformed DXF: unclosed {parent_kind} at line {start_ln} "
+                        f"(missing SEQEND before {value} at line {line})"
+                    )
+            record, owner, record_start_line = value, "", line - 1
+            expect_section_name = False
             if value == "SECTION":
                 if in_section:
                     raise ValueError(f"Missing ENDSEC before line {line}")
                 in_section = True
+                section = ""
+                expect_section_name = True
             elif value == "ENDSEC":
+                if not in_section:
+                    raise ValueError(f"Unexpected ENDSEC outside SECTION at line {line}")
+                if in_table_line is not None:
+                    raise ValueError(f"Unclosed TABLE (started at line {in_table_line}): missing ENDTAB before ENDSEC at line {line}")
+                if in_block_line is not None:
+                    raise ValueError(f"Unclosed BLOCK (started at line {in_block_line}): missing ENDBLK before ENDSEC at line {line}")
                 in_section = False
+                section = ""
             elif value == "EOF":
+                if in_table_line is not None:
+                    raise ValueError(f"Unclosed TABLE (started at line {in_table_line}): missing ENDTAB before EOF")
+                if in_block_line is not None:
+                    raise ValueError(f"Unclosed BLOCK (started at line {in_block_line}): missing ENDBLK before EOF")
                 if in_section:
                     raise ValueError("Missing ENDSEC before EOF")
                 return
+            elif not in_section:
+                raise ValueError(f"Unexpected record {value!r} outside SECTION at line {line}")
+            elif section == "TABLES" and value == "TABLE":
+                if in_table_line is not None:
+                    raise ValueError(f"Unclosed TABLE (started at line {in_table_line}): missing ENDTAB before nested TABLE at line {line}")
+                in_table_line = record_start_line
+            elif section == "TABLES" and value == "ENDTAB":
+                if in_table_line is None:
+                    raise ValueError(f"Unexpected ENDTAB outside TABLE at line {line}")
+                in_table_line = None
+            elif section == "BLOCKS" and value == "BLOCK":
+                if in_block_line is not None:
+                    raise ValueError(f"Unclosed BLOCK (started at line {in_block_line}): missing ENDBLK before nested BLOCK at line {line}")
+                in_block_line = record_start_line
+            elif section == "BLOCKS" and value == "ENDBLK":
+                if in_block_line is None:
+                    raise ValueError(f"Unexpected ENDBLK outside BLOCK at line {line}")
+                in_block_line = None
+            elif section in ("ENTITIES", "BLOCKS") and value == "POLYLINE":
+                expect_seqend = ("POLYLINE", "VERTEX", record_start_line)
+        elif expect_section_name and code == 2:
+            section = value.upper()
+            expect_section_name = False
         elif code in (5, 105):
             owner = value
         else:
@@ -101,6 +171,8 @@ def validate_pairs(stream):
                 except ValueError as exc:
                     raise ValueError(f"Invalid {record} (handle {owner}) group {code} "
                                      f"value {value!r} at line {line}") from exc
+                if section in ("ENTITIES", "BLOCKS") and record == "INSERT" and code == 66 and number != 0:
+                    expect_seqend = ("INSERT", "ATTRIB", record_start_line)
     raise ValueError("Missing ENDSEC and EOF" if in_section else "Missing EOF")
 
 
@@ -111,7 +183,12 @@ def read_dxf(path):
         raise ValueError("Only text DXF is supported")
     payload = data.removeprefix(b"\xef\xbb\xbf")
     info = ezdxf.lldxf.validator.dxf_info(io.TextIOWrapper(io.BytesIO(payload), encoding="ascii", errors="ignore"))
-    encoding = "utf-8" if info.version >= "AC1021" or len(payload) != len(data) else info.encoding
+    if info.version.upper() >= "AC1021" or len(payload) != len(data):
+        encoding = "utf-8"
+    else:
+        encoding = info.encoding
+        if encoding.lower().replace("-", "_") in ("cp936", "gbk", "gb2312", "gb_2312"):
+            encoding = "gb18030"
     stream = io.StringIO(payload.decode(encoding), newline=None)
     validate_pairs(stream)
     stream.seek(0)
@@ -140,7 +217,15 @@ def linear_dimension(entity, tolerance):
     # Angular, ordinate, radial and paper-space dimensions are outside this check.
     if entity.dimtype not in (0, 1):
         raise NotImplementedError("Only rotated and aligned model-space DIMENSION supported")
-    measured = finite(entity.get_measurement())
+    # Definition points (13/14) are already in WCS. ezdxf 1.4 also
+    # transforms them as OCS points in get_measurement() for non-XY planes.
+    delta = entity.dxf.defpoint3 - entity.dxf.defpoint2
+    if entity.dimtype == 1:
+        measured = finite(delta.magnitude)
+    else:
+        angle = math.radians(entity.dxf.get("angle", 0))
+        direction = entity.ocs().to_wcs((math.cos(angle), math.sin(angle), 0))
+        measured = finite(abs(delta.dot(direction)))
     style = entity.override()
     factor = finite(style.get("dimlfac", 1))
     if factor <= 0 or style.get("dimalt", 0) or style.get("dimlunit", 2) != 2:
@@ -305,12 +390,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="mode", required=True)
     audit = sub.add_parser("check")
-    audit.add_argument("drawing", type=Path)
-    audit.add_argument("--rules", required=True, type=Path)
+    audit.add_argument("drawing")
+    audit.add_argument("--rules", required=True)
     diff = sub.add_parser("diff")
-    diff.add_argument("before", type=Path)
-    diff.add_argument("after", type=Path)
-    diff.add_argument("--policy", required=True, type=Path)
+    diff.add_argument("before")
+    diff.add_argument("after")
+    diff.add_argument("--policy", required=True)
     args = parser.parse_args(argv)
     findings, inputs = [], {}
     try:

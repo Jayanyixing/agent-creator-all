@@ -1,7 +1,8 @@
 //! Interpret painted vector paths only. Unverified content is never treated
 //! as a clean comparison. Path coordinates are transformed when constructed.
-use super::content::{inflate, Content};
+use super::content::{ascii85, inflate, Content, Operand};
 use super::geometry::{distance, side, Clip, Edge, Matrix, Paint, Point, Rect};
+use super::precision::Decimals;
 use super::Result;
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 use serde_json::{json, Value};
@@ -27,62 +28,46 @@ fn field<'a>(doc: &'a Document, d: &'a Dictionary, name: &[u8]) -> Result<Option
     let obj = d.get_deref(name, doc).map_err(err)?;
     Ok((!matches!(obj, Object::Null)).then_some(obj))
 }
+// Keep the owning object and raw field so numeric operands can be recovered
+// from their source even when they are inherited or indirect.
 fn inherited<'a>(
     doc: &'a Document,
-    mut d: &'a Dictionary,
+    mut id: ObjectId,
     key: &[u8],
-) -> Result<Option<&'a Object>> {
+) -> Result<Option<(ObjectId, &'a Object)>> {
     for _ in 0..64 {
-        if let Some(v) = field(doc, d, key)? {
-            return Ok(Some(v));
+        let d = doc.get_dictionary(id).map_err(err)?;
+        if field(doc, d, key)?.is_some() {
+            return Ok(Some((id, d.get(key).map_err(err)?)));
         }
-        let Some(parent) = field(doc, d, b"Parent")? else {
+        let Ok(parent) = d.get(b"Parent") else {
             return Ok(None);
         };
-        d = parent.as_dict().map_err(err)?;
+        let (owner, value) = doc.dereference(parent).map_err(err)?;
+        if matches!(value, Object::Null) {
+            return Ok(None);
+        }
+        id = owner.ok_or("Invalid PDF page parent")?;
     }
     Err("Invalid PDF page tree or parent cycle".into())
 }
-fn number(o: &Object) -> Result<f64> {
-    let n = match o {
-        // lopdf stores real operands as f32. Widen the shortest round-trip
-        // decimal, so 1.1 w stays on an exact 0.1 pt tolerance boundary.
-        Object::Real(v) => v
-            .to_string()
-            .parse::<f64>()
-            .map_err(|_| "Invalid PDF real")?,
-        Object::Integer(v) => *v as f64,
-        _ => return Err("Expected numeric PDF operand".into()),
-    };
-    if !n.is_finite() || n.abs() > 1e12 {
-        return Err("Invalid PDF coordinate".into());
-    }
-    Ok(n)
-}
-fn nums<const N: usize>(a: &[Object]) -> Result<[f64; N]> {
+fn nums<const N: usize>(a: &[Operand]) -> Result<[f64; N]> {
     if a.len() != N {
         return Err(format!("Expected {N} PDF operands, got {}", a.len()));
     }
     let mut out = [0.; N];
     for (v, o) in out.iter_mut().zip(a) {
-        *v = number(o)?;
+        let Operand::Number(n) = o else {
+            return Err("Expected numeric PDF operand".into());
+        };
+        if n.abs() > 1e12 {
+            return Err("Invalid PDF coordinate".into());
+        }
+        *v = *n;
     }
     Ok(out)
 }
-fn numbers<const N: usize>(doc: &Document, o: &Object) -> Result<[f64; N]> {
-    let items = o.as_array().map_err(err)?;
-    if items.len() != N {
-        return Err(format!("Expected {N} PDF numbers"));
-    }
-    let mut result = [0.; N];
-    for (element, raw) in result.iter_mut().zip(items) {
-        *element = number(doc.dereference(raw).map_err(err)?.1)?;
-    }
-    Ok(result)
-}
-
-fn rect(doc: &Document, o: &Object) -> Result<Rect> {
-    let [a, b, c, d] = numbers(doc, o)?;
+fn rect([a, b, c, d]: [f64; 4]) -> Result<Rect> {
     if a == c || b == d {
         return Err("Empty PDF box".into());
     }
@@ -109,26 +94,70 @@ fn page_matrix([l, b, r, t]: Rect, rot: i64, unit: f64) -> Result<(Matrix, Point
     Ok((scale.compose(m), size))
 }
 
-// Explicit Flate end-of-stream validation avoids accepting truncated data
-// that just happens to contain a complete first drawing operation.
+// Page and Form streams are frequently ASCII85-wrapped Flate. Resolve
+// filters and the matching parameter entries before decoding any bytes.
+fn stream_filters(doc: &Document, dict: &Dictionary) -> Result<(bool, bool)> {
+    let entries = |key: &[u8]| -> Result<&[Object]> {
+        Ok(match field(doc, dict, key)? {
+            None => &[],
+            Some(Object::Array(items)) => items,
+            Some(v) => std::slice::from_ref(v),
+        })
+    };
+    let filters = entries(b"Filter")?;
+    let params = entries(b"DecodeParms")?;
+    if !params.is_empty() && params.len() != filters.len() {
+        return Err("Mismatched PDF filter parameters".into());
+    }
+    let (mut wrapped, mut compressed) = (false, false);
+    for (i, filter) in filters.iter().enumerate() {
+        let name = doc
+            .dereference(filter)
+            .map_err(err)?
+            .1
+            .as_name()
+            .map_err(err)?;
+        match name {
+            b"ASCII85Decode" | b"A85" if i == 0 => wrapped = true,
+            b"FlateDecode" | b"Fl" if i + 1 == filters.len() => compressed = true,
+            _ => return Err("Unsupported PDF stream filter chain".into()),
+        }
+        if let Some(p) = params.get(i) {
+            let p = doc.dereference(p).map_err(err)?.1;
+            if !matches!(p, Object::Null) {
+                let predictor = field(doc, p.as_dict().map_err(err)?, b"Predictor")?;
+                if predictor.is_some_and(|p| p.as_i64().ok() != Some(1)) {
+                    return Err("Unsupported PDF stream predictor".into());
+                }
+            }
+        }
+    }
+    Ok((wrapped, compressed))
+}
+
 fn stream_bytes(doc: &Document, s: &Stream, budget: &mut usize, out: &mut Vec<u8>) -> Result<()> {
-    let mut append = |bytes: &[u8]| -> Result<()> {
+    let mut append = |dst: &mut Vec<u8>, bytes: &[u8]| -> Result<()> {
         *budget = budget
             .checked_sub(bytes.len())
             .ok_or("PDF decoded stream limit exceeded")?;
-        out.extend_from_slice(bytes);
+        dst.extend_from_slice(bytes);
         Ok(())
     };
-    if super::loader::flate(doc, &s.dict)? {
-        if let Some(params) = super::loader::parameter(doc, &s.dict, b"DecodeParms")? {
-            let predictor = field(doc, params.as_dict().map_err(err)?, b"Predictor")?;
-            if predictor.is_some_and(|p| p.as_i64().ok() != Some(1)) {
-                return Err("Unsupported PDF stream predictor".into());
-            }
-        }
-        inflate(&s.content, append)?;
-    } else {
-        append(&s.content)?;
+    let (wrapped, compressed) = stream_filters(doc, &s.dict)?;
+    let mut unwrapped = Vec::new();
+    if wrapped {
+        let dst = if compressed {
+            &mut unwrapped
+        } else {
+            &mut *out
+        };
+        ascii85(&s.content, |chunk| append(dst, chunk))?;
+    }
+    if compressed {
+        let src = if wrapped { &unwrapped } else { &s.content };
+        inflate(src, |chunk| append(out, chunk))?;
+    } else if !wrapped {
+        append(out, &s.content)?;
     }
     out.push(b'\n');
     Ok(())
@@ -139,7 +168,7 @@ pub(super) fn extract(data: &[u8], page: u32, align: Matrix, tolerance: f64) -> 
         return Err("Invalid or incomplete PDF".into());
     }
     let mut budget = MAX_BYTES;
-    let doc = super::loader::load(data, &mut budget)?;
+    let (doc, decimals) = super::loader::load(data, &mut budget)?;
     if doc.is_encrypted() {
         return Err("Encrypted PDF requires manual review".into());
     }
@@ -148,13 +177,19 @@ pub(super) fn extract(data: &[u8], page: u32, align: Matrix, tolerance: f64) -> 
         .get(&page)
         .ok_or_else(|| format!("PDF page {page} not found ({} pages)", pages.len()))?;
     let d = doc.get_dictionary(id).map_err(err)?;
-    let media = rect(
-        &doc,
-        inherited(&doc, d, b"MediaBox")?.ok_or("PDF page has no MediaBox")?,
-    )?;
+    let page_field = |key: &[u8]| -> Result<Option<&Object>> {
+        inherited(&doc, id, key)?
+            .map(|(_, raw)| doc.dereference(raw).map(|(_, obj)| obj).map_err(err))
+            .transpose()
+    };
+    let page_box = |key| -> Result<Option<Rect>> {
+        inherited(&doc, id, key)?
+            .map(|(parent, value)| rect(decimals.numbers(&doc, parent, key, value)?))
+            .transpose()
+    };
+    let media = page_box(b"MediaBox")?.ok_or("PDF page has no MediaBox")?;
     let mut crop = media;
-    if let Some(v) = inherited(&doc, d, b"CropBox")? {
-        let b = rect(&doc, v)?;
+    if let Some(b) = page_box(b"CropBox")? {
         crop = [
             media[0].max(b[0]),
             media[1].max(b[1]),
@@ -162,24 +197,26 @@ pub(super) fn extract(data: &[u8], page: u32, align: Matrix, tolerance: f64) -> 
             media[3].min(b[3]),
         ];
     }
-    let rot = inherited(&doc, d, b"Rotate")?
+    let rot = page_field(b"Rotate")?
         .map(Object::as_i64)
         .transpose()
         .map_err(err)?
         .unwrap_or(0)
         .rem_euclid(360);
-    let unit = field(&doc, d, b"UserUnit")?
-        .map(number)
-        .transpose()?
-        .unwrap_or(1.);
+    let unit = if field(&doc, d, b"UserUnit")?.is_some() {
+        decimals.number(&doc, id, b"UserUnit", 0, d.get(b"UserUnit").map_err(err)?)?
+    } else {
+        1.
+    };
     let (page_matrix, size) = page_matrix(crop, rot, unit)?;
     let ctm = align.compose(page_matrix);
-    let res = inherited(&doc, d, b"Resources")?
+    let res = page_field(b"Resources")?
         .map(Object::as_dict)
         .transpose()
         .map_err(err)?;
     let mut reader = Reader {
         doc: &doc,
+        decimals: &decimals,
         edges: vec![],
         warnings: BTreeSet::new(),
         stack: vec![],
@@ -240,6 +277,7 @@ struct State {
 }
 struct Reader<'a> {
     doc: &'a Document,
+    decimals: &'a Decimals,
     edges: Vec<Edge>,
     warnings: BTreeSet<String>,
     stack: Vec<ObjectId>,
@@ -327,14 +365,27 @@ impl<'a> Reader<'a> {
             return Err("Recursive Form XObject or depth limit exceeded".into());
         }
         let mut state = state.clone();
-        if let Some(m) = field(self.doc, d, b"Matrix")? {
-            state.ctm = state.ctm.compose(Matrix(numbers(self.doc, m)?));
+        let geometry = |key| d.get(key).map_err(err);
+        let owner = id.unwrap_or((0, 0));
+        if field(self.doc, d, b"Matrix")?.is_some() {
+            state.ctm = state.ctm.compose(Matrix(self.decimals.numbers(
+                self.doc,
+                owner,
+                b"Matrix",
+                geometry(b"Matrix")?,
+            )?));
             if !state.ctm.valid() {
                 return Err("Invalid PDF Form matrix".into());
             }
         }
-        if let Some(b) = field(self.doc, d, b"BBox")? {
-            state.clips.push(Clip::rect(rect(self.doc, b)?, state.ctm));
+        if field(self.doc, d, b"BBox")?.is_some() {
+            state.clips.push(Clip::rect(
+                rect(
+                    self.decimals
+                        .numbers(self.doc, owner, b"BBox", geometry(b"BBox")?)?,
+                )?,
+                state.ctm,
+            ));
         } else {
             self.warn("Form XObject has no bounding box")
         }
@@ -560,10 +611,10 @@ impl<'a> Reader<'a> {
                     paths.clear();
                 }
                 "Do" => {
-                    if args.len() != 1 {
+                    let [Operand::Name(name)] = args.as_slice() else {
                         return Err("Invalid PDF Do operands".into());
-                    }
-                    self.form(args[0].as_name().map_err(err)?, &state, res)?;
+                    };
+                    self.form(name, &state, res)?;
                 }
                 "Tj" | "TJ" | "'" | "\"" => self.warn("PDF text and fonts require visual review"),
                 "BI" => self.warn("Inline image skipped; review image content visually"),
@@ -571,7 +622,7 @@ impl<'a> Reader<'a> {
                 "gs" | "BDC" => {
                     self.warn("External graphics state or optional content requires visual review")
                 }
-                "d" if !matches!(args.first(),Some(Object::Array(v)) if v.is_empty()) => {
+                "d" if !matches!(args.first(), Some(Operand::EmptyArray)) => {
                     self.warn("Dashed stroke requires visual review")
                 }
                 "BT" | "ET" | "Tc" | "Tw" | "Tz" | "TL" | "Tf" | "Tr" | "Ts" | "Td" | "TD"
@@ -592,6 +643,33 @@ impl<'a> Reader<'a> {
 mod tests {
     use super::*;
     #[test]
+    fn ascii85_and_flate_share_the_same_decoding_budget() {
+        let mut dict = Dictionary::new();
+        dict.set(
+            "Filter",
+            Object::Array(vec![
+                Object::Name(b"ASCII85Decode".to_vec()),
+                Object::Name(b"FlateDecode".to_vec()),
+            ]),
+        );
+        // ASCII85 of the 21-byte zlib stream for the command below.
+        let stream = Stream::new(dict, br#"GapQh0N,tl0NKl)aAE3I!"m0O[f~>"#.to_vec());
+        let command = b"1 2 m 3 4 l S";
+        let total = 21 + command.len();
+        let doc = Document::new();
+        for mut budget in [20, total - 1] {
+            assert!(stream_bytes(&doc, &stream, &mut budget, &mut Vec::new())
+                .unwrap_err()
+                .contains("limit"));
+        }
+        let mut budget = total;
+        let mut out = Vec::new();
+        stream_bytes(&doc, &stream, &mut budget, &mut out).unwrap();
+        assert_eq!(out, b"1 2 m 3 4 l S\n");
+        assert_eq!(budget, 0);
+    }
+
+    #[test]
     fn closing_empty_or_closed_subpaths_is_idempotent() {
         let mut paths = vec![];
         let mut budget = 1;
@@ -608,8 +686,21 @@ mod tests {
         let n = Object::Reference(doc.add_object(Object::Integer(3)));
         let bbox = Object::Array(vec![0.into(), n.clone(), 10.into(), 11.into()]);
         let matrix = Object::Array(vec![1.into(), 0.into(), 0.into(), 1.into(), n, 0.into()]);
-        assert_eq!(rect(&doc, &bbox).unwrap(), [0., 3., 10., 11.]);
-        assert_eq!(numbers(&doc, &matrix).unwrap(), [1., 0., 0., 1., 3., 0.]);
+        assert_eq!(
+            rect(
+                Decimals::default()
+                    .numbers(&doc, (1, 0), b"BBox", &bbox)
+                    .unwrap()
+            )
+            .unwrap(),
+            [0., 3., 10., 11.]
+        );
+        assert_eq!(
+            Decimals::default()
+                .numbers(&doc, (1, 0), b"Matrix", &matrix)
+                .unwrap(),
+            [1., 0., 0., 1., 3., 0.]
+        );
     }
     #[test]
     fn page_rotations_use_visible_bottom_left() {

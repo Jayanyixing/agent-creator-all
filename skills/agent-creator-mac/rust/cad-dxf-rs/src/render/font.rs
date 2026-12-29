@@ -7,7 +7,9 @@ use std::sync::OnceLock;
 use tiny_skia::{FillRule, Mask, Paint, PathBuilder, Pixmap, Stroke, Transform};
 use ttf_parser::{Face, OutlineBuilder};
 
-use crate::render::scene::{TextHAlign, TextVAlign};
+use crate::dxf::geom::Point2;
+use crate::dxf::summary::BBox2D;
+use crate::render::scene::{Scene, TextHAlign, TextVAlign};
 
 struct CachedFont {
     data: Vec<u8>,
@@ -41,28 +43,122 @@ fn system_font() -> Option<&'static CachedFont> {
     .as_ref()
 }
 
+fn glyph_advance(face: Option<&Face<'_>>, ch: char) -> f64 {
+    let Some(face) = face else { return 0.78 };
+    let upem = f64::from(face.units_per_em().max(1));
+    face.glyph_index(ch)
+        .map(|gid| {
+            f64::from(face.glyph_hor_advance(gid).unwrap_or((upem * 0.6) as u16)) / (upem * 0.72)
+        })
+        .unwrap_or(0.6)
+}
+
 /// Widest line measured in DXF cap heights using the same face as PNG.
 pub(super) fn text_advance(lines: &[String]) -> f64 {
     let face = system_font().and_then(|cf| Face::parse(&cf.data, cf.face_index).ok());
     lines
         .iter()
         .map(|line| {
-            let Some(face) = &face else {
-                return line.chars().count() as f64 * 0.78;
-            };
-            let upem = f64::from(face.units_per_em().max(1));
             line.chars()
-                .map(|ch| {
-                    face.glyph_index(ch)
-                        .map(|gid| {
-                            f64::from(face.glyph_hor_advance(gid).unwrap_or((upem * 0.6) as u16))
-                                / (upem * 0.72)
-                        })
-                        .unwrap_or(0.6)
-                })
+                .map(|ch| glyph_advance(face.as_ref(), ch))
                 .sum()
         })
         .fold(0.0, f64::max)
+}
+
+/// Keep paragraph breaks, prefer word boundaries and also handle unspaced CJK.
+/// A box narrower than a single glyph must still consume at least one character.
+pub(super) fn wrap_mtext(lines: &[String], width: f64) -> Vec<String> {
+    let face = system_font().and_then(|cf| Face::parse(&cf.data, cf.face_index).ok());
+    let mut result = Vec::new();
+    for line in lines {
+        let mut rest = line.as_str();
+        loop {
+            let mut advance = 0.0;
+            let mut space = None;
+            let mut end = rest.len();
+            for (i, ch) in rest.char_indices() {
+                if i > 0 && ch.is_whitespace() {
+                    space = Some(i);
+                }
+                advance += glyph_advance(face.as_ref(), ch);
+                if i > 0 && advance > width {
+                    end = space.unwrap_or(i);
+                    break;
+                }
+            }
+            result.push(rest[..end].to_owned());
+            rest = rest[end..].trim_start();
+            if rest.is_empty() {
+                break;
+            }
+        }
+    }
+    result
+}
+
+/// DXF text height is a cap height, not an ink limit. Keep the reported
+/// geometry and viewport clips unchanged; expand only the output frame.
+pub(super) fn preview_bounds(scene: &Scene) -> BBox2D {
+    let mut bounds = scene.bbox;
+    if scene.texts.is_empty() {
+        return bounds;
+    }
+    let face = system_font().and_then(|cf| Face::parse(&cf.data, cf.face_index).ok());
+    for t in &scene.texts {
+        let (sin, cos) = t.rotation_rad.sin_cos();
+        let point =
+            |x: f64, y: f64| Point2::new(t.pos.x + x * cos - y * sin, t.pos.y + x * sin + y * cos);
+        let h = t.height;
+        let step = 1.35 * h;
+        let block = h + t.lines.len().saturating_sub(1) as f64 * step;
+        let top = match t.valign {
+            TextVAlign::Baseline | TextVAlign::Bottom => block,
+            TextVAlign::Middle => 0.5 * block,
+            TextVAlign::Top => 0.0,
+        };
+        for (i, line) in t.lines.iter().enumerate() {
+            let baseline = top - h - i as f64 * step;
+            let mut ink = BBox2D::default();
+            let mut x = 0.;
+            for ch in line.chars() {
+                if let Some(f) = &face {
+                    if let Some(b) = f.glyph_index(ch).and_then(|g| f.glyph_bounding_box(g)) {
+                        let unit = h / (0.72 * f64::from(f.units_per_em().max(1)));
+                        let corner = |dx: i16, dy: i16| {
+                            Point2::new(
+                                x + f64::from(dx) * unit * t.width_factor,
+                                baseline + f64::from(dy) * unit,
+                            )
+                        };
+                        ink.expand(corner(b.x_min, b.y_min));
+                        ink.expand(corner(b.x_max, b.y_max));
+                    }
+                } else {
+                    // The built-in strokes extend half a pen beyond their endpoints.
+                    ink.expand(Point2::new(x, baseline - 0.06 * h));
+                    ink.expand(Point2::new(
+                        x + 0.62 * h * t.width_factor,
+                        baseline + 1.06 * h,
+                    ));
+                }
+                x += glyph_advance(face.as_ref(), ch) * h * t.width_factor;
+            }
+            if ink.has_data {
+                let shift = match t.halign {
+                    TextHAlign::Left => 0.,
+                    TextHAlign::Center => -0.5 * x,
+                    TextHAlign::Right => -x,
+                };
+                for dx in [ink.min_x, ink.max_x] {
+                    for dy in [ink.min_y, ink.max_y] {
+                        bounds.expand(point(dx + shift, dy));
+                    }
+                }
+            }
+        }
+    }
+    bounds
 }
 
 struct SkiaOutlineBuilder {

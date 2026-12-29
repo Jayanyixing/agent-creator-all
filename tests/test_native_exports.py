@@ -69,15 +69,19 @@ class NativeExportTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name).resolve()
         self.calls = []
+        self.custom_handler = None
         self.blender = self.home / "fake blender"
-        home, calls = self.home, self.calls
+        home, calls, test_case = self.home, self.calls, self
 
         class Handler(socketserver.StreamRequestHandler):
             def handle(self):
                 req = json.loads(self.rfile.readline())
                 calls.append((req["cmd"], req["params"]))
                 try:
-                    result = _reply(req["cmd"], req["params"], home)
+                    if test_case.custom_handler is not None:
+                        result = test_case.custom_handler(req["cmd"], req["params"])
+                    else:
+                        result = _reply(req["cmd"], req["params"], home)
                     reply = dict(id=req["id"], ok=True, result=result)
                 except Exception as exc:
                     reply = dict(id=req["id"], ok=False, error=str(exc))
@@ -158,6 +162,21 @@ class NativeExportTests(unittest.TestCase):
         self.call("install_sketchup_bridge", versions=["../../"], error=True)
         self.assertEqual(self.calls, [])
 
+    def test_whitespace_in_render_directory_must_not_select_a_neighbor(self):
+        neighbor = self.home / "校核"
+        neighbor.mkdir()
+        prior = neighbor / "House.obj"
+        prior.write_bytes(b"previous")
+        for enhanced in ("0", "1"):
+            with self.subTest(enhanced=enhanced):
+                self.mcp.close()
+                self.start_session(SKETCHUP_MCP_ENHANCED=enhanced)
+                folder = self.home / "校核 "
+                self.call("export_for_render", folder=str(folder), name="House",
+                          overwrite=True, export_sun=False)
+                self.assertEqual(prior.read_bytes(), b"previous")
+                self.assertTrue((folder / "House.obj").is_file())
+
     def test_render_bundle_and_disabled_files(self):
         folder = self.home / "效果 图"
         args = dict(folder=str(folder), name="客厅", scenes=["Hall", "Missing"], current_view=True,
@@ -186,6 +205,47 @@ class NativeExportTests(unittest.TestCase):
         self.assertNotIn("open(CAMERAS", script.read_text())
         self.assertNotIn("open(LIGHTS", script.read_text())
         compile(script.read_text(), str(script), "exec")
+
+    def test_render_rejects_redirected_texture_directory(self):
+        other = self.home / "artist"
+        other.mkdir()
+        texture = other / "clay.jpg"
+        texture.write_bytes(b"original")
+        for enhanced in ("0", "1"):
+            self.mcp.close()
+            self.start_session(SKETCHUP_MCP_ENHANCED=enhanced)
+            folder = self.home / ("export" + enhanced)
+            folder.mkdir()
+            (folder / "Studio").symlink_to(other, target_is_directory=True)
+            previous = folder / "Studio.obj"
+            previous.write_bytes(b"old")
+            message = self.call("export_for_render", error=True, folder=str(folder),
+                                name="Studio", overwrite=True)
+            self.assertIn("symlink", message)
+            self.assertEqual(texture.read_bytes(), b"original")
+            self.assertEqual(previous.read_bytes(), b"old")
+            self.assertEqual(set(folder.iterdir()), {previous, folder / "Studio"})
+
+    def test_failed_sun_read_does_not_reuse_previous_lighting(self):
+        self.mcp.close()
+        self.start_session(SKETCHUP_MCP_RUN_RUBY="0")
+        folder = self.home / "lighting"
+        folder.mkdir()
+        args = dict(folder=str(folder), name="House", overwrite=True)
+        previous = {"House.obj": b"old model", "House_sun.json": b'{"sun_elevation_deg": 45}'}
+        for name, content in previous.items():
+            (folder / name).write_bytes(content)
+        message = self.call("export_for_render", error=True, export_sun=True, **args)
+        self.assertIn("House_sun.json", message)
+        self.assertIn("export_sun", message)
+        self.assertEqual({p.name: p.read_bytes() for p in folder.iterdir()}, previous)
+        result = self.call("export_for_render", export_sun=False, **args)
+        self.assertFalse((folder / "House_sun.json").exists())
+        self.assertNotIn("sun", result["files"])
+        # A missing optional sun read is still only a warning in a clean directory.
+        result = self.call("export_for_render", export_sun=True, **args)
+        self.assertTrue(any("Sun metadata not exported" in note for note in result["notes"]))
+        self.assertNotIn("sun", result["files"])
 
     def test_unenhanced_render_publishes_the_whole_bundle_or_nothing(self):
         self.mcp.close()
@@ -367,3 +427,125 @@ print("WEBWALK_BAKE done")
                 break
             time.sleep(.025)
         self.assertTrue((folder / "model/lightmap.json").is_file())
+
+    def test_missing_parent_and_trailing_slash_blocked_before_bridge_in_native_and_walk(self):
+        # 1. export_png / export_file / unenhanced save_model must resolve missing/../
+        #    and reject trailing '/' or '/.' BEFORE touching the bridge.
+        existing_png = self.home / "existing.png"
+        existing_png.write_bytes(b"KEEP_PNG")
+        existing_obj = self.home / "existing.obj"
+        existing_obj.write_bytes(b"KEEP_OBJ")
+        existing_skp = self.home / "existing.skp"
+        existing_skp.write_bytes(b"KEEP_SKP")
+        sym_png = self.home / "sym.png"
+        sym_png.symlink_to(existing_png)
+        hard_png = self.home / "hard.png"
+        os.link(existing_png, hard_png)
+        dir_png = self.home / "dir.png"
+        dir_png.mkdir()
+
+        self.call("export_png", error=True, path=str(self.home / "m1" / ".." / "existing.png"), overwrite=False)
+        self.call("export_file", error=True, path=str(self.home / "m2" / ".." / "existing.obj"), overwrite=False)
+        self.call("export_png", error=True, path=str(self.home / "m3" / ".." / "sym.png"), overwrite=True)
+        self.call("export_png", error=True, path=str(self.home / "m4" / ".." / "hard.png"), overwrite=True)
+        self.call("export_png", error=True, path=str(self.home / "m5" / ".." / "dir.png"), overwrite=True)
+        self.call("export_png", error=True, path=str(self.home / "new.png") + "/", overwrite=True)
+        self.call("export_png", error=True, path=str(existing_png) + "/.", overwrite=True)
+
+        # 2. export_web_walk must block missing/../existing_walk (overwrite=False) and missing/../sym_walk.
+        walk_dir = self.home / "existing_walk"
+        (walk_dir / "model").mkdir(parents=True)
+        (walk_dir / "index.html").write_text("KEEP_HTML")
+        (walk_dir / "model/scene.gltf").write_text("KEEP_GLTF")
+        real_target = self.home / "real_target"
+        real_target.mkdir()
+        sym_walk = self.home / "sym_walk"
+        sym_walk.symlink_to(real_target)
+
+        self.call("export_web_walk", error=True, folder=str(self.home / "mw1" / ".." / "existing_walk"), overwrite=False)
+        self.call("export_web_walk", error=True, folder=str(self.home / "mw2" / ".." / "sym_walk"), overwrite=False)
+        self.call("export_web_walk", error=True, folder=str(self.home / "mw3" / ".." / "sym_walk") + "/", overwrite=True)
+
+        # 3. Unenhanced mode save_model must also block missing/../keep.skp before bridge.
+        self.start_session(SKETCHUP_MCP_ENHANCED="0")
+        self.call("save_model", error=True, path=str(self.home / "ms1" / ".." / "existing.skp"), overwrite=False)
+
+        self.assertEqual(self.calls, [], f"bridge should never be invoked on blocked paths: {self.calls}")
+        for leak in ("m1", "m2", "m3", "m4", "m5", "mw1", "mw2", "mw3", "ms1"):
+            self.assertFalse((self.home / leak).exists(), f"leaked dir {leak}")
+        self.assertEqual(existing_png.read_bytes(), b"KEEP_PNG")
+        self.assertEqual(existing_obj.read_bytes(), b"KEEP_OBJ")
+        self.assertEqual(existing_skp.read_bytes(), b"KEEP_SKP")
+        self.assertEqual((walk_dir / "model/scene.gltf").read_text(), "KEEP_GLTF")
+        self.assertEqual(list(real_target.iterdir()), [])
+
+    def test_r14_symlink_inplace_save_and_missing_parent_dir_normalization(self):
+        import subprocess
+        # 1. Calculations (interior_takeoff / plan_symbols) must reject trailing '/' and
+        #    missing/../existing.csv BEFORE dispatching any RPC to the bridge.
+        existing_csv = self.home / "existing.csv"
+        existing_csv.write_text("tag,area\n", encoding="utf-8")
+        self.call("interior_takeoff", error=True, csv_path=str(self.home / "new_takeoff.csv") + "/", overwrite=False)
+        self.call("interior_takeoff", error=True, csv_path=str(self.home / "mc1" / ".." / "existing.csv"), overwrite=False)
+        self.call("plan_symbols", error=True, json_path=str(self.home / "new_sym.json") + "/", overwrite=False)
+        self.assertEqual(self.calls, [], f"calculations preflight must block before bridge: {self.calls}")
+        self.assertFalse((self.home / "mc1").exists())
+        self.assertEqual(existing_csv.read_text(encoding="utf-8"), "tag,area\n")
+
+        # 2. In-place versioned save_model over a symlinked directory path must succeed
+        #    when SketchUp's active_model.path uses the symlink spelling (e.g. /tmp vs /private/tmp).
+        real_dir = self.home / "real_models"
+        real_dir.mkdir()
+        sym_dir = self.home / "sym_models"
+        sym_dir.symlink_to(real_dir)
+        model_file = real_dir / "live.skp"
+        model_file.write_bytes(b"placeholder")
+        sym_model = sym_dir / "live.skp"
+
+        ruby_code_seen = []
+        def handle_save(cmd, params):
+            if cmd == "model_info":
+                return {"path": str(sym_model), "title": "live"}
+            if cmd == "run_ruby":
+                ruby_code_seen.append(params.get("code", ""))
+                # Execute the generated Ruby against a minimal Sketchup::Model stub to verify
+                # the symlink path check really passes under Ruby.
+                stub = (
+                    "require 'fileutils'\n"
+                    "module Sketchup\n"
+                    "  class Model\n"
+                    "    VERSION_2020 = 20\n"
+                    f"    def path; {str(sym_model)!r}; end\n"
+                    "    def save(p = nil, _v = nil)\n"
+                    "      dst = p || path\n"
+                    "      hdr = (\"SketchUp Model{20.0.373}\").encode('utf-16le').b\n"
+                    "      File.binwrite(dst, \"\\xFF\\xFE\\xFF\\x0E\".b + hdr + (\"\\xAB\".b * 2048))\n"
+                    "      true\n"
+                    "    end\n"
+                    "  end\n"
+                    "  def self.active_model; @m ||= Model.new; end\n"
+                    "end\n"
+                )
+                proc = subprocess.run(
+                    ["/usr/bin/ruby", "-e", stub + "\n" + params["code"]],
+                    capture_output=True, text=True, check=True,
+                )
+                return {"result": proc.stdout, "stdout": proc.stdout}
+            return {}
+
+        self.custom_handler = handle_save
+        res = self.call("save_model", version="2020", overwrite=True)
+        self.assertTrue(res.get("ok"), res)
+        self.assertTrue(ruby_code_seen)
+
+        # 3. export_for_render / capture_views with missing/.. folder must normalize cleanly
+        #    without os error 17 or creating the intermediate missing dir.
+        self.custom_handler = None
+        out_res = self.call(
+            "export_for_render",
+            folder=str(self.home / "new_a" / ".." / "new_b"),
+            name="demo",
+            overwrite=False,
+        )
+        self.assertTrue((self.home / "new_b" / "demo.obj").is_file(), out_res)
+        self.assertFalse((self.home / "new_a").exists())

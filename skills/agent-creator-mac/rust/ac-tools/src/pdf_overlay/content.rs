@@ -4,13 +4,62 @@
 //! the operator scanner. Only geometry operands and resource names are used.
 use super::Result;
 use flate2::{Decompress, FlushDecompress, Status};
-use lopdf::Object;
+
+// Content operands are parsed directly. Storing coordinates in lopdf's
+// Object::Real (f32) can erase sub-point changes before the CTM translates
+// large survey coordinates back to the page.
+pub(super) enum Operand {
+    Number(f64),
+    Name(Vec<u8>),
+    EmptyArray,
+    Other,
+}
 
 fn space(b: u8) -> bool {
     matches!(b, 0 | 9 | 10 | 12 | 13 | 32)
 }
 fn delimiter(b: u8) -> bool {
     space(b) || b"()<>[]{}/%".contains(&b)
+}
+
+// PDF ASCII85 has no opening marker. A final group of 2..4 digits
+// encodes one fewer bytes. Never grow a buffer outside the caller's budget.
+pub(super) fn ascii85(input: &[u8], mut append: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    let mut bytes = input.iter().copied();
+    let (mut value, mut digits) = (0u64, 0usize);
+    let emit = |v: u64| {
+        u32::try_from(v)
+            .map(u32::to_be_bytes)
+            .map_err(|_| "Overflow in PDF ASCII85 group")
+    };
+    while let Some(c) = bytes.next() {
+        match c {
+            b'!'..=b'u' => {
+                value = value * 85 + (c - b'!') as u64;
+                digits += 1;
+                if digits == 5 {
+                    append(&emit(value)?)?;
+                    (value, digits) = (0, 0);
+                }
+            }
+            b'z' if digits == 0 => append(&[0; 4])?,
+            b'~' => {
+                if bytes.next() != Some(b'>') || !bytes.all(space) || digits == 1 {
+                    return Err("Invalid PDF ASCII85 end".into());
+                }
+                if digits > 1 {
+                    for _ in digits..5 {
+                        value = value * 85 + 84;
+                    }
+                    append(&emit(value)?[..digits - 1])?;
+                }
+                return Ok(());
+            }
+            _ if space(c) => {}
+            _ => return Err("Invalid PDF ASCII85 byte".into()),
+        }
+    }
+    Err("Truncated PDF ASCII85 stream".into())
 }
 
 pub(super) fn inflate(input: &[u8], mut append: impl FnMut(&[u8]) -> Result<()>) -> Result<usize> {
@@ -31,7 +80,7 @@ pub(super) fn inflate(input: &[u8], mut append: impl FnMut(&[u8]) -> Result<()>)
     }
 }
 
-fn name(raw: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn name(raw: &[u8]) -> Result<Vec<u8>> {
     let mut s = &raw[1..];
     let mut result = Vec::with_capacity(s.len());
     while let Some((&b, tail)) = s.split_first() {
@@ -72,7 +121,7 @@ impl<'a> Content<'a> {
             }
         }
     }
-    fn token(&mut self, depth: u8) -> Result<Option<&'a [u8]>> {
+    pub(super) fn token(&mut self, depth: u8) -> Result<Option<&'a [u8]>> {
         if depth > 64 {
             return Err("PDF content nesting limit exceeded".into());
         }
@@ -130,7 +179,7 @@ impl<'a> Content<'a> {
 
     pub fn operation(
         &mut self,
-        args: &mut Vec<Object>,
+        args: &mut Vec<Operand>,
         budget: &mut usize,
     ) -> Result<Option<&'a str>> {
         args.clear();
@@ -139,32 +188,28 @@ impl<'a> Content<'a> {
                 return Err("PDF operand limit exceeded".into());
             }
             let operand = match t[0] {
-                b'/' => Object::Name(name(t)?),
-                b'(' | b'<' => Object::Null,
+                b'/' => Operand::Name(name(t)?),
+                b'(' | b'<' => Operand::Other,
                 b'[' => {
                     // Geometry never consumes array contents; a dash pattern
                     // only needs to distinguish a solid [] from a nonempty list.
                     let mut inner = Self(&t[1..t.len() - 1]);
                     inner.whitespace();
                     if inner.0.is_empty() {
-                        Object::Array(vec![])
+                        Operand::EmptyArray
                     } else {
-                        Object::Null
+                        Operand::Other
                     }
                 }
                 b'0'..=b'9' | b'.' | b'+' | b'-' => {
                     let n = std::str::from_utf8(t).map_err(|_| "Invalid PDF number")?;
-                    if let Ok(v) = n.parse::<i64>() {
-                        Object::Integer(v)
-                    } else {
-                        let x = n.parse::<f32>().map_err(|_| "Invalid PDF real operand")?;
-                        if !x.is_finite() {
-                            return Err("Non-finite PDF operand".into());
-                        }
-                        Object::Real(x)
+                    let x = n.parse::<f64>().map_err(|_| "Invalid PDF real operand")?;
+                    if !x.is_finite() {
+                        return Err("Non-finite PDF operand".into());
                     }
+                    Operand::Number(x)
                 }
-                _ if matches!(t, b"null" | b"false" | b"true") => Object::Null,
+                _ if matches!(t, b"null" | b"false" | b"true") => Operand::Other,
                 _ => {
                     let op = std::str::from_utf8(t).map_err(|_| "Invalid PDF content operator")?;
                     if op == "BI" {
@@ -327,6 +372,22 @@ mod tests {
         }
         Ok(out)
     }
+    #[test]
+    fn ascii85_checks_groups_and_terminator() {
+        let decode = |src: &[u8]| -> Result<Vec<u8>> {
+            let mut dst = Vec::new();
+            ascii85(src, |s| {
+                dst.extend_from_slice(s);
+                Ok(())
+            })?;
+            Ok(dst)
+        };
+        assert_eq!(decode(b"z\r\n 87cUR DZ~>\n").unwrap(), b"\0\0\0\0Hello");
+        for bad in [&b"!!!"[..], b"!~>", b"!z~>", b"uuuuu~>", b"~>!"] {
+            assert!(decode(bad).is_err());
+        }
+    }
+
     #[test]
     fn comments_pdf_whitespace_and_literals() {
         assert_eq!(

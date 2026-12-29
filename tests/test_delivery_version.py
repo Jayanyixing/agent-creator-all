@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -33,8 +34,8 @@ class DeliveryVersionTest(unittest.TestCase):
         self.pdf.write_bytes(b"PDF test bytes")
         self.receipt = self.folder / "复核.json"
 
-    def cli(self, expected, *args):
-        result = subprocess.run([sys.executable, str(CLI), *map(str, args)], cwd=self.root,
+    def cli(self, expected, *args, cwd=None):
+        result = subprocess.run([sys.executable, str(CLI), *map(str, args)], cwd=cwd or self.root,
                                 capture_output=True, text=True, timeout=8)
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         return json.loads(result.stdout)
@@ -117,6 +118,184 @@ class DeliveryVersionTest(unittest.TestCase):
         moved = self.folder.rename(self.root / "新目录")
         self.assertEqual(self.cli(0, "verify", moved / self.receipt.name)["status"], "matched")
 
+    def test_shared_project_alias_keeps_sibling_delivery_in_the_copied_package(self):
+        for disabled in AC_MODES:
+            with self.subTest(disabled=disabled), patch.dict(os.environ, AC_TOOLS_DISABLE=disabled):
+                project = self.root / ("工程" + disabled)
+                (project / "记录").mkdir(parents=True)
+                for version in ("初版", "修订"):
+                    (project / version).mkdir()
+                    (project / version / "图纸.pdf").write_bytes(version.encode())
+                (project / "交付").symlink_to("初版", target_is_directory=True)
+                alias = self.root / ("目录别名" + disabled)
+                alias.symlink_to(project.name, target_is_directory=True)
+                parent = self.root / ("父目录入口" + disabled)
+                parent.symlink_to(".", target_is_directory=True)
+                logs = self.root / ("记录入口" + disabled)
+                logs.symlink_to(project / "记录", target_is_directory=True)
+                other = parent / project.name
+                # Mixed physical paths, shell $PWD and aliases must all record the
+                # same portable name without resolving the internal delivery link.
+                pairs = [(alias / "记录", alias), (Path("记录"), alias), (project / "记录", other),
+                         (alias / "记录", other), (logs, alias), (other / "记录", Path("."))]
+                names = []
+                for i, (records, drawings) in enumerate(pairs):
+                    name = f"版本{i}.json"
+                    rec = self.cli(0, "record", records / name, "--review", drawings / "交付/图纸.pdf",
+                                   "图纸", cwd=alias)
+                    self.assertEqual(list(rec["files"]), ["../交付/图纸.pdf"])
+                    names.append(Path("记录") / name)
+                copy = self.root / ("客户副本" + disabled)
+                shutil.copytree(project, copy, symlinks=True)
+                for receipt in names:
+                    self.cli(0, "verify", copy / receipt, "--root", copy)
+                (copy / "交付").unlink()
+                (copy / "交付").symlink_to("修订", target_is_directory=True)
+                for receipt in names:
+                    self.assertEqual(self.cli(1, "verify", copy / receipt)["files"][0]["status"], "changed")
+                self.cli(1, "verify", copy / names[0], "--root", copy)
+                self.cli(0, "verify", project / names[0], "--root", project)
+
+    def test_project_relative_alias_and_dot_prefixes_are_portable(self):
+        (self.folder / "记录").mkdir()
+        (self.folder / "交付").mkdir()
+        (self.folder / "交付/图纸.pdf").write_bytes(b"original")
+        (self.root / "入口").symlink_to(self.folder.name, target_is_directory=True)
+        receipts = []
+        for disabled in AC_MODES:
+            with patch.dict(os.environ, AC_TOOLS_DISABLE=disabled):
+                for i, (left, right) in enumerate([("./", ""), ("", "./"), ("././", ".//")]):
+                    name = f"核验{disabled}{i}.json"
+                    rec = self.cli(0, "record", f"{left}入口/记录/{name}", "--review",
+                                   f"{right}入口/交付/图纸.pdf", "一层")
+                    self.assertEqual(list(rec["files"]), ["../交付/图纸.pdf"])
+                    receipts.append("记录/" + name)
+        copy = self.root / "移交"
+        shutil.copytree(self.folder, copy)
+        (copy / "交付/图纸.pdf").write_bytes(b"changed")
+        for name in receipts:
+            self.assertEqual(self.cli(1, "verify", copy / name)["files"][0]["status"], "changed")
+            self.cli(0, "verify", self.folder / name, "--root", self.folder)
+
+    def test_reentering_a_project_does_not_reach_back_to_the_original(self):
+        project = self.root / "Design"
+        (project / "logs").mkdir(parents=True)
+        (project / "docs").mkdir()
+        (project / "docs/plan.pdf").write_bytes(b"first")
+        (project / "active").symlink_to("docs")
+        (self.root / "Entry").symlink_to("Design")
+        (self.root / "Inner").symlink_to("Design/docs")
+        cases = [(self.root, "Design/logs", "Entry/active/plan.pdf"),
+                 (self.root, "Design/logs", "Design/logs/../../Design/active/plan.pdf"),
+                 (project, "logs", "../Design/active/plan.pdf"),
+                 (project, "logs", project / "../Design/active/plan.pdf"),
+                 (project, "logs", "docs/../../Design/active/plan.pdf"),
+                 (self.root, "Design/logs", "Inner/../active/plan.pdf")]
+        if (self.root / "design").is_dir():
+            cases.append((self.root, "Design/logs", "design/active/plan.pdf"))
+            cases.append((self.root.parent, self.root.name + "/Design/logs",
+                          self.root.name + "/design/active/plan.pdf"))
+        receipts = []
+        for disabled in AC_MODES:
+            with patch.dict(os.environ, AC_TOOLS_DISABLE=disabled):
+                for i, (cwd, logs, file) in enumerate(cases):
+                    name = f"record{disabled}{i}.json"
+                    record = self.cli(0, "record", Path(logs) / name, "--review", file, "plan", cwd=cwd)
+                    self.assertEqual(list(record["files"]), ["../active/plan.pdf"], (logs, file))
+                    receipts.append(name)
+        copy = self.root / "Copy"
+        shutil.copytree(project, copy, symlinks=True)
+        (copy / "docs/plan.pdf").write_bytes(b"changed")
+        for name in receipts:
+            self.cli(1, "verify", copy / "logs" / name)
+            self.cli(1, "verify", copy / "logs" / name, "--root", copy)
+
+    def test_relative_delivery_link_to_the_receipt_ancestor_remains_live(self):
+        for disabled in AC_MODES:
+            with self.subTest(writer=disabled):
+                project = Path("工程" + disabled)
+                for version in ("初版", "修订"):
+                    (self.root / project / version / "记录").mkdir(parents=True)
+                    (self.root / project / version / "平面.pdf").write_text(version)
+                (self.root / project / "交付").symlink_to("初版", target_is_directory=True)
+                receipt = Path("初版/记录/核对.json")
+                with patch.dict(os.environ, AC_TOOLS_DISABLE=disabled):
+                    rec = self.cli(0, "record", project / receipt, "--review", project / "交付/平面.pdf", "一层")
+                    self.assertEqual(list(rec["files"]), ["../../交付/平面.pdf"])
+                copy = self.root / ("副本" + disabled)
+                shutil.copytree(self.root / project, copy, symlinks=True)
+                with patch.dict(os.environ, AC_TOOLS_DISABLE=AC_MODES[0] if disabled == "1" else "1"):
+                    self.cli(0, "verify", copy / receipt, "--root", copy)
+                    (copy / "交付").unlink()
+                    (copy / "交付").symlink_to("修订", target_is_directory=True)
+                    self.cli(1, "verify", copy / receipt, "--root", copy)
+                    self.cli(0, "verify", project / receipt, "--root", project)
+
+    def test_switching_either_link_after_moving_a_project_is_detected(self):
+        for writer in AC_MODES:
+            project = Path("工程" + writer)
+            for version in ("初版", "新版"):
+                folder = self.root / project / version
+                (folder / "记录").mkdir(parents=True)
+                for series in ("A", "B"):
+                    (folder / series).mkdir()
+                    (folder / series / "图纸.pdf").write_text(version + series)
+                (folder / "图纸").symlink_to("A")
+            (self.root / project / "交付").symlink_to("初版")
+            rec = Path("初版/记录/版本.json")
+            with patch.dict(os.environ, AC_TOOLS_DISABLE=writer):
+                res = self.cli(0, "record", project / rec, "--review", project / "交付/图纸/图纸.pdf", "一层")
+                self.assertEqual(list(res["files"]), ["../../交付/图纸/图纸.pdf"])
+            for link, target in (("交付", "新版"), ("初版/图纸", "B")):
+                copy = self.root / ("移交" + writer + target)
+                shutil.copytree(self.root / project, copy, symlinks=True)
+                with patch.dict(os.environ, AC_TOOLS_DISABLE=AC_MODES[-1] if writer == "0" else AC_MODES[0]):
+                    self.cli(0, "verify", copy / rec, "--root", copy)
+                    (copy / link).unlink()
+                    (copy / link).symlink_to(target)
+                    self.cli(1, "verify", copy / rec)
+                    self.cli(1, "verify", copy / rec, "--root", copy)
+
+    def test_case_variant_project_root_preserves_internal_delivery_symlink(self):
+        # On case-insensitive volumes (APFS), spelling the same physical project
+        # root as Proj/ vs proj/ must still preserve internal delivery links.
+        probe = self.root / "CaseProbe"
+        probe.mkdir()
+        if not (self.root / "caseprobe").is_dir():
+            self.skipTest("filesystem is case-sensitive")
+        for writer in AC_MODES:
+            proj_name = f"ProjCase{writer}"
+            proj = self.root / proj_name
+            for sub in ("乙", "甲"):
+                (proj / sub / "平面").mkdir(parents=True)
+                (proj / sub / "平面/a.pdf").write_text(f"{sub}-{writer}")
+                (proj / sub / "当前").symlink_to("平面")
+            (proj / "交付").symlink_to("乙")
+            rec = Path(proj_name) / "乙/r.json"
+            alt_review = Path(proj_name.lower()) / "交付/当前/a.pdf"
+            with patch.dict(os.environ, AC_TOOLS_DISABLE=writer):
+                res = self.cli(0, "record", rec, "--review", alt_review, "平面", cwd=self.root)
+                self.assertEqual(list(res["files"]), ["../交付/当前/a.pdf"])
+            copy = self.root / f"copy_{proj_name}"
+            shutil.copytree(proj, copy, symlinks=True)
+            with patch.dict(os.environ, AC_TOOLS_DISABLE=AC_MODES[-1] if writer == "0" else AC_MODES[0]):
+                self.cli(0, "verify", copy / "乙/r.json", "--root", copy)
+                # Verify --root case mismatch (Proj vs proj) must match Rust/Python parity on APFS.
+                self.cli(0, "verify", Path(proj_name) / "乙/r.json", "--root", Path(proj_name.lower()), cwd=self.root)
+                self.cli(0, "verify", Path(proj_name.lower()) / "乙/r.json", "--root", Path(proj_name), cwd=self.root)
+                (copy / "交付").unlink()
+                (copy / "交付").symlink_to("甲")
+                self.cli(1, "verify", copy / "乙/r.json", "--root", copy)
+            # Identical symlink project root spelled with different APFS case also keeps internal link.
+            entry_name = f"EntrySym{writer}"
+            (self.root / entry_name).symlink_to(proj_name)
+            with patch.dict(os.environ, AC_TOOLS_DISABLE=writer):
+                res_sym = self.cli(
+                    0, "record", Path(entry_name) / "乙/r_sym.json",
+                    "--review", Path(entry_name.lower()) / "交付/当前/a.pdf", "平面", cwd=self.root,
+                )
+                self.assertEqual(list(res_sym["files"]), ["../交付/当前/a.pdf"])
+
     def test_directory_link_switch_and_dangling_ancestor(self):
         for disabled in AC_MODES:
             with self.subTest(disabled=disabled), patch.dict(os.environ, AC_TOOLS_DISABLE=disabled):
@@ -158,8 +337,18 @@ class DeliveryVersionTest(unittest.TestCase):
                 file.write_bytes(b"first")
                 rec = self.cli(0, "record", source.resolve() / "版本.json", "--review", file, "图纸")
                 self.assertEqual(list(rec["files"]), ["plan.pdf"])
+                (source / "记录").mkdir()
+                alias = source.parent / "项目别名"
+                alias.symlink_to(source.name, target_is_directory=True)
+                physical = alias.parent.resolve() / alias.name
+                for i, (logs, drawings) in enumerate(((alias, physical), (physical, alias))):
+                    rec = self.cli(0, "record", logs / f"记录/版本{i}.json",
+                                   "--review", drawings / file.name, "图纸")
+                    self.assertEqual(list(rec["files"]), ["../plan.pdf"])
                 moved = source.rename(source.parent / "迁移")
                 self.cli(0, "verify", moved / "版本.json", "--root", moved)
+                for i in (0, 1):
+                    self.cli(0, "verify", moved / f"记录/版本{i}.json", "--root", moved)
 
     def test_verify_root_permits_sibling_paths_but_checks_resolved_targets(self):
         logs = self.root / "记录"
@@ -212,6 +401,47 @@ class DeliveryVersionTest(unittest.TestCase):
         ver = self.cli(0, "verify", self.receipt)
         self.assertEqual(ver["status"], "matched")
         self.assertEqual([item["file"] for item in ver["files"]], [p.name for p in extras])
+
+    def test_verify_missing_file_with_apfs_case_and_nfd_under_root_and_invalid_ac_tools_bin(self):
+        # Missing in-root files whose receipt spells an existing ancestor with different
+        # APFS case or NFD/NFC must report status=mismatch (exit 1), not outside-root (exit 2).
+        case_root = self.root / "MissingCase"
+        sub_dir = case_root / "sub"
+        sub_dir.mkdir(parents=True)
+        gone = sub_dir / "gone.pdf"
+        gone.write_bytes(b"gone-payload")
+        rec = case_root / "rec.json"
+        if (case_root / "Sub" / "gone.pdf").exists():
+            self.cli(0, "record", rec, "--review", case_root / "Sub" / "gone.pdf", "page 1")
+            gone.unlink()
+            for disable in ("0", "1"):
+                with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                    ver = self.cli(1, "verify", rec, "--root", sub_dir)
+                    self.assertEqual(ver["status"], "mismatch", ver)
+                    self.assertEqual(ver["files"][0]["status"], "missing", ver)
+
+        nfc_dir = self.root / "caf\u00e9"
+        nfc_dir.mkdir()
+        nfd_file = self.root / "cafe\u0301" / "gone.pdf"
+        (nfc_dir / "gone.pdf").write_bytes(b"nfd-payload")
+        rec_u = self.root / "rec_u.json"
+        if nfd_file.exists():
+            self.cli(0, "record", rec_u, "--review", nfd_file, "page 1")
+            (nfc_dir / "gone.pdf").unlink()
+            for disable in ("0", "1"):
+                with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                    ver_u = self.cli(1, "verify", rec_u, "--root", nfc_dir)
+                    self.assertEqual(ver_u["status"], "mismatch", ver_u)
+                    self.assertEqual(ver_u["files"][0]["status"], "missing", ver_u)
+
+        # Explicit invalid AC_TOOLS_BIN must fail closed with exit 2 instead of falling back.
+        bad_env = dict(os.environ, AC_TOOLS_BIN=str(self.root / "no_such_ac_tools"), AC_TOOLS_DISABLE="0")
+        proc = subprocess.run(
+            [sys.executable, str(CLI), "verify", str(rec)],
+            env=bad_env, capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("AC_TOOLS_BIN", proc.stderr + proc.stdout)
 
 
 if __name__ == "__main__":

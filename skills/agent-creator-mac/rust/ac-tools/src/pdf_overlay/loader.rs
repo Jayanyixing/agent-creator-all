@@ -1,7 +1,7 @@
 //! Read PDF structure without lopdf's eager, unbounded load_mem decompression.
 //! Keep lopdf's indirect-object parser, but supply only plain, budgeted bytes
 //! to its cross-reference and object-stream decoders.
-use super::{content::inflate, Result};
+use super::{content::inflate, precision::Decimals, Result};
 use lopdf::{
     xref::{decode_xref_stream, Xref, XrefEntry, XrefType},
     Dictionary, Document, Object, ObjectId, ObjectStream, Reader, Stream,
@@ -323,13 +323,14 @@ fn sections(data: &[u8], budget: &mut usize) -> Result<Document> {
     Ok(doc)
 }
 
-pub(super) fn load(data: &[u8], budget: &mut usize) -> Result<Document> {
+pub(super) fn load(data: &[u8], budget: &mut usize) -> Result<(Document, Decimals)> {
+    let mut decimals = Decimals::default();
     let mut r = reader(data);
     r.document = sections(data, budget)?;
     let mut containers = Vec::new();
     let mut pending = Vec::new();
     for (&num, entry) in &r.document.reference_table.entries {
-        let XrefEntry::Normal { generation, .. } = entry else {
+        let XrefEntry::Normal { generation, offset } = entry else {
             continue;
         };
         let id = (num, *generation);
@@ -342,6 +343,7 @@ pub(super) fn load(data: &[u8], budget: &mut usize) -> Result<Document> {
                 pending.push((id, pos));
             }
         }
+        decimals.capture(id, &obj, &data[*offset as usize..], true)?;
         r.document.objects.insert(id, obj);
     }
     let mut doc = r.document;
@@ -355,11 +357,23 @@ pub(super) fn load(data: &[u8], budget: &mut usize) -> Result<Document> {
         }
         // set_plain_content stripped the filter, so this parses already
         // bounded data and cannot start a second decompressor.
-        for (member, obj) in ObjectStream::new(s).map_err(error)?.objects {
+        let mut objects = ObjectStream::new(s).map_err(error)?.objects;
+        let mut index = &s.content[..first];
+        for _ in 0..integer(&s.dict, b"N")? {
+            let member = (uint(&mut index)?, 0);
+            let offset = uint(&mut index)? as usize;
             if matches!(
                 doc.reference_table.get(member.0),
                 Some(XrefEntry::Compressed { container, .. }) if *container == id.0
             ) {
+                let obj = objects
+                    .remove(&member)
+                    .ok_or("Missing PDF object stream member")?;
+                let source = s
+                    .content
+                    .get(first + offset..)
+                    .ok_or("Invalid compressed object offset")?;
+                decimals.capture(member, &obj, source, false)?;
                 doc.objects.insert(member, obj);
             }
         }
@@ -380,7 +394,7 @@ pub(super) fn load(data: &[u8], budget: &mut usize) -> Result<Document> {
             .map_err(error)?
             .set_content(bytes.to_vec());
     }
-    Ok(doc)
+    Ok((doc, decimals))
 }
 
 #[cfg(test)]

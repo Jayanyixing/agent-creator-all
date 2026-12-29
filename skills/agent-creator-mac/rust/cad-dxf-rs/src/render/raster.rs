@@ -146,15 +146,28 @@ pub fn render_scene_png_bytes(
             .map_err(|e| format!("PNG encode failed: {e}"));
     }
 
-    let min_x = scene.bbox.min_x;
-    let min_y = scene.bbox.min_y;
-    let span_x = (scene.bbox.max_x - min_x).max(1e-6);
-    let span_y = (scene.bbox.max_y - min_y).max(1e-6);
+    let bounds = super::font::preview_bounds(scene);
+    let min_x = bounds.min_x;
+    let min_y = bounds.min_y;
+    let span_x = (bounds.max_x - min_x).max(1e-6);
+    let span_y = (bounds.max_y - min_y).max(1e-6);
+    if !(min_x.is_finite()
+        && min_y.is_finite()
+        && bounds.max_x.is_finite()
+        && bounds.max_y.is_finite()
+        && span_x.is_finite()
+        && span_y.is_finite())
+    {
+        return Err("Drawing coordinates exceed finite PNG preview bounds".into());
+    }
 
     let pad_px = (w_px.min(h_px) as f64 * 0.035).clamp(8.0, 96.0);
     let usable_w = ((w_px as f64) - 2.0 * pad_px).max(1.0);
     let usable_h = ((h_px as f64) - 2.0 * pad_px).max(1.0);
     let scale = (usable_w / span_x).min(usable_h / span_y);
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err("Drawing coordinates exceed finite PNG preview scale".into());
+    }
 
     let drawn_w = span_x * scale;
     let drawn_h = span_y * scale;
@@ -163,7 +176,7 @@ pub fn render_scene_png_bytes(
 
     let map_pt = |p: Point2| -> (f32, f32) {
         let sx = (offset_x + (p.x - min_x) * scale) as f32;
-        let sy = (offset_y + (scene.bbox.max_y - p.y) * scale) as f32;
+        let sy = (offset_y + (bounds.max_y - p.y) * scale) as f32;
         (sx, sy)
     };
 

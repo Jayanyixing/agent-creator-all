@@ -75,6 +75,15 @@ rust_crate_fingerprint() {
   [ -f "$base/Cargo.toml" ] || { echo ""; return; }
   (
     cd "$base"
+    if [ "$2" != "rust/photoshop-mcp-rs" ] && [ -f "$1/rust/paths.rs" ]; then
+      cksum < "$1/rust/paths.rs"
+    fi
+    if [ "$2" != "rust/ac-tools" ] && [ -f "$1/rust/pipe_io.rs" ]; then
+      cksum < "$1/rust/pipe_io.rs"
+    fi
+    if { [ "$2" = "rust/ac-tools" ] || [ "$2" = "rust/cad-dxf-rs" ]; } && [ -f "$1/rust/console_io.rs" ]; then
+      cksum < "$1/rust/console_io.rs"
+    fi
     for p in Cargo.toml Cargo.lock build.rs build_and_install.sh src assets native_data; do
       if [ -e "$p" ]; then find "$p" -type f; fi
     done | LC_ALL=C sort | while IFS= read -r f; do

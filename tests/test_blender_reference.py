@@ -1,5 +1,6 @@
 """Repeatable fixtures for the reference skills. No project files or live connections."""
 import json
+import math
 import os
 from pathlib import Path
 import runpy
@@ -34,6 +35,34 @@ class LocalChecks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sync(addon, old, True, backup)
 
+    def test_shared_addon_profile_previews_both_paths_before_apply(self):
+        sync = runpy.run_path(str(SKILL / "scripts/blender_mcp_addon.py"))["sync"]
+        old = "bl_info = {}\nblendermcp_port = 9877\nADDON_PROTOCOL_VERSION = 16\n"
+        new = old.replace("16", "19")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            backup = root / "backups"
+            first = root / "5.2/scripts/addons/blender_mcp.py"
+            second = root / "5.3/scripts/addons/blender_mcp.py"
+            first.parent.mkdir(parents=True)
+            first.write_text(old)
+            second.parent.parent.mkdir(parents=True)
+            second.parent.symlink_to(first.parent, target_is_directory=True)
+            for path in (first, second):
+                report = sync(path, new, False, backup)
+                self.assertEqual(report["resolved_file"], str(first))
+                self.assertEqual(report["affected_profiles"], ["5.2", "5.3"])
+                self.assertTrue(report["requires_shared_target"])
+                for unconfirmed in (None, second):
+                    with self.assertRaisesRegex(ValueError, "--shared-target"):
+                        sync(path, new, True, backup, shared_target=unconfirmed)
+                    self.assertEqual(first.read_text(), old)
+                    self.assertFalse(backup.exists())
+            report = sync(second, new, True, backup, shared_target=first)
+            self.assertEqual(Path(report["backup"]).read_text(), old)
+            self.assertEqual(first.read_text(), new)
+            self.assertTrue(second.parent.is_symlink())
+
     def test_tilt_and_local_ridge(self):
         measure = runpy.run_path(str(WORK / "section_probe.py"))["section"]
         radii = [1, 2, 3]
@@ -49,6 +78,15 @@ class LocalChecks(unittest.TestCase):
 
 @unittest.skipUnless(Path(BLENDER).is_file(), "requires local Blender")
 class RealBlender(unittest.TestCase):
+    def test_evaluated_dimensions_and_capture_settings(self):
+        with tempfile.TemporaryDirectory() as folder:
+            proc = subprocess.run([BLENDER, "-b", "--factory-startup", "--disable-autoexec",
+                                   "--python-exit-code", "1", "--python", str(Path(__file__).resolve()),
+                                   "--", str(Path(folder).resolve())],
+                                  env=dict(os.environ, HOME=folder), text=True, capture_output=True, timeout=120)
+            self.assertEqual(proc.returncode, 0, proc.stdout[-3000:] + proc.stderr[-3000:])
+            self.assertIn("PROBE_OK", proc.stdout)
+
     def test_measured_opening_and_inferred_width(self):
         # Opposing faces at x = -0.45 and +0.45, with an applied world scale of one metre.
         build = """
@@ -108,5 +146,162 @@ for sign, name in [(-1,'Left'), (1,'Right')]:
         self.assertEqual(data["missing_deg"], [0, 90])
 
 
+def _in_blender(root):
+    import bpy
+    from unittest.mock import patch
+    if not bpy.app.background:
+        raise RuntimeError("Only run in a disposable background Blender process")
+    check = unittest.TestCase()
+    probe = runpy.run_path(str(WORK / "scene_probe.py"))
+    evaluate = runpy.run_path(str(DIMENSIONS))["evaluate"]
+    scene = bpy.context.scene
+    cube = scene.objects["Cube"]
+    array = cube.modifiers.new("Repeat", "ARRAY")
+    array.count = 3
+    spec = {"mm_per_unit": 1000, "checks": [{
+        "name": "Width", "source": "survey", "axis": "X", "basis": "known",
+        "from": ["Cube", "min"], "to": ["Cube", "max"], "target_mm": 2000, "tolerance_mm": .1,
+    }]}
+    for visibility in ("visible", "hidden", "disabled"):
+        cube.hide_set(visibility == "hidden")
+        cube.hide_viewport = visibility == "disabled"
+        bpy.context.view_layer.update()
+        report = probe["run"](dict(out=root / visibility, objects=["Cube"], render=False))
+        if visibility == "disabled":
+            check.assertEqual(report["objects"][0]["geometry"]["status"], "not_audited")
+            with check.assertRaisesRegex(ValueError, "No measured world bounds"):
+                evaluate(report, spec)
+            check.assertTrue(cube.hide_viewport)
+        else:
+            result = evaluate(report, spec)
+            check.assertAlmostEqual(result["measurements"][0]["measured_mm"], 6000)
+            check.assertFalse(result["pass"])
+    cube.hide_viewport = False
+    cube.modifiers.remove(array)
+
+    render = scene.render
+    image = render.image_settings
+    render.engine = "BLENDER_WORKBENCH"
+    scene.display.render_aa = "8"
+    seen = []
+
+    def capture_settings(_):
+        seen.append((scene.display.render_aa, scene.eevee.taa_render_samples))
+
+    bpy.app.handlers.render_pre.append(capture_settings)
+    for media, requested in (("IMAGE", 2), ("VIDEO", 5), ("MULTI_LAYER_IMAGE", 5)):
+        if hasattr(image, "media_type"):
+            image.media_type = media
+        elif media != "IMAGE":
+            continue
+        if media == "VIDEO":
+            render.ffmpeg.format = "QUICKTIME"
+            render.ffmpeg.codec = "PRORES"
+        elif media == "MULTI_LAYER_IMAGE":
+            render.use_multiview = True
+            image.views_format = "MULTIVIEW"
+            image.color_depth = "16"
+
+        def state():
+            return (probe["render_settings"](scene), image.views_format, render.filepath, scene.camera,
+                    render.ffmpeg.format, render.ffmpeg.codec, scene.eevee.taa_render_samples)
+
+        before = state()
+        report = probe["run"](dict(out=root / media, samples=requested, width=64, height=64))
+        check.assertEqual(state(), before)
+        check.assertEqual(report["status"], "complete")
+        check.assertTrue(Path(report["captures"][0]["image"]).read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+        actual = "8" if requested == 2 else "5"
+        check.assertEqual(seen[-1], (actual, before[-1]))
+        check.assertEqual(report["capture_settings"]["workbench_render_aa"], actual)
+        check.assertEqual(any("Workbench does not support" in v for v in report["limitations"]), requested == 2)
+
+    # A timeline camera cut must not replace the requested view at render time.
+    active = scene.camera
+    away = active.copy()
+    scene.collection.objects.link(away)
+    away.location = (100, 100, 100)
+    marker = scene.timeline_markers.new("Cut", frame=scene.frame_current)
+    marker.camera = away
+    scene.camera = active
+    bpy.context.view_layer.update()
+    report = probe["run"](dict(out=root / "cut", width=64, height=64, cameras=[active.name, away.name]))
+    alpha = [sum(bpy.data.images.load(c["image"]).pixels[3::4]) for c in report["captures"]]
+    check.assertGreater(alpha[0], 100)
+    check.assertEqual(alpha[1], 0)
+    check.assertEqual(marker.camera, away)
+    check.assertEqual(state(), before)
+
+    def interrupt(*args):
+        check.assertIsNone(marker.camera)
+        scene.camera = away
+        check.assertEqual(image.file_format, "PNG")
+        check.assertEqual(scene.display.render_aa, "5")
+        raise RuntimeError("capture interrupted")
+
+    with patch.dict(probe["run"].__globals__, capture=interrupt):
+        with check.assertRaisesRegex(RuntimeError, "capture interrupted"):
+            probe["run"](dict(out=root / "interrupted", samples=5, width=64, height=64))
+    check.assertEqual(state(), before)
+    check.assertEqual(marker.camera, away)
+    check.assertEqual(json.loads((root / "interrupted/scene-probe.json").read_text())["status"], "failed")
+
+    # Viewport-disabled renderable object after reopen must report true saved transform
+    # and centered landmark projection (never bogus Identity), and dir collision must not leak temp files.
+    bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
+    sc = bpy.context.scene
+    bpy.ops.mesh.primitive_cube_add(size=2, location=(5.0, 0.0, 0.0))
+    hidden = bpy.context.object
+    hidden.name = "HiddenCube"
+    hidden.hide_viewport = True
+    hidden.hide_render = False
+    cam_data = bpy.data.cameras.new("Cam")
+    cam_obj = bpy.data.objects.new("Cam", cam_data)
+    sc.collection.objects.link(cam_obj)
+    cam_obj.location = (5.0, -8.0, 0.0)
+    cam_obj.rotation_euler = (math.radians(90.0), 0.0, 0.0)
+    sc.camera = cam_obj
+    hidden_blend = root / "hidden_lm.blend"
+    bpy.ops.wm.save_as_mainfile(filepath=str(hidden_blend))
+    bpy.ops.wm.open_mainfile(filepath=str(hidden_blend))
+    h_out = root / "hidden_probe"
+    h_rep = probe["run"](dict(
+        out=h_out, width=128, height=128, samples=1,
+        landmarks=[{"name": "center", "object": "HiddenCube", "point": [0, 0, 0]}],
+    ))
+    h_obj = next(o for o in h_rep["objects"] if o["name"] == "HiddenCube")
+    check.assertAlmostEqual(h_obj["matrix_world"][0][3], 5.0, places=4)
+    lm = h_rep["captures"][0]["landmarks"][0]
+    check.assertAlmostEqual(lm["world"][0], 5.0, places=4)
+    check.assertTrue(lm["inside_frame"], lm)
+    check.assertAlmostEqual(lm["pixel"][0], 64.0, places=1)
+
+    dir_out = root / "dir_collision"
+    (dir_out / "00-Cam.png").mkdir(parents=True)
+    with check.assertRaises(IsADirectoryError):
+        probe["run"](dict(out=dir_out, overwrite=True, width=64, height=64, samples=1))
+    check.assertEqual([p.name for p in dir_out.iterdir() if p.name.startswith(".00-Cam-")], [])
+
+    # R14: Excluded LayerCollection must NOT crash default scene_probe (without explicit objects),
+    # while explicitly naming an excluded object still raises ValueError.
+    ex_col = bpy.data.collections.new("ExcludedCol")
+    bpy.context.scene.collection.children.link(ex_col)
+    ex_mesh = bpy.data.meshes.new("ExMesh")
+    ex_obj = bpy.data.objects.new("ExcludedObj", ex_mesh)
+    ex_col.objects.link(ex_obj)
+    bpy.context.view_layer.layer_collection.children["ExcludedCol"].exclude = True
+    bpy.context.view_layer.update()
+    ex_rep = probe["run"](dict(out=root / "excluded_ok", render=False))
+    check.assertEqual(ex_rep["status"], "complete")
+    check.assertNotIn("ExcludedObj", [o["name"] for o in ex_rep["objects"]])
+    with check.assertRaisesRegex(ValueError, "excluded from active view layer"):
+        probe["run"](dict(out=root / "excluded_explicit", render=False, objects=["ExcludedObj"]))
+
+    print("PROBE_OK")
+
+
 if __name__ == "__main__":
-    unittest.main()
+    if "bpy" in sys.modules:
+        _in_blender(Path(sys.argv[sys.argv.index("--") + 1]))
+    else:
+        unittest.main()

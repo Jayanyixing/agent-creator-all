@@ -91,7 +91,8 @@ fn decode_dxf_bytes(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>, DxfLoadEr
     }
     // A pre-2007 ANSI_936 drawing can also be byte-valid UTF-8.
     let cp = String::from_utf8_lossy(codepage).to_ascii_uppercase();
-    let enc = if version >= b"AC1021" || raw.len() != bytes.len() {
+    let ver_upper = String::from_utf8_lossy(version).to_ascii_uppercase();
+    let enc = if ver_upper.as_str() >= "AC1021" || raw.len() != bytes.len() {
         encoding_rs::UTF_8
     } else {
         match cp.as_str() {
@@ -264,6 +265,7 @@ struct PairStream<'a> {
     tags: Vec<Tag<'a>>,
     pos: usize,
     last_line: usize,
+    is_r12: bool,
 }
 
 impl<'a> PairStream<'a> {
@@ -393,6 +395,7 @@ impl<'a> PairStream<'a> {
                 tags,
                 pos: 0,
                 last_line: line_no.max(1),
+                is_r12: false,
             },
             errors,
         ))
@@ -406,6 +409,12 @@ impl<'a> PairStream<'a> {
         let t = self.tags.get(self.pos).copied()?;
         self.pos += 1;
         Some(t)
+    }
+
+    fn unread(&mut self) {
+        if self.pos > 0 {
+            self.pos -= 1;
+        }
     }
 
     /// Collect all tags belonging to the current record (after its `(0, TYPE)` header),
@@ -491,6 +500,31 @@ pub fn parse_bytes(bytes: &[u8], source_label: &str) -> Result<DxfDocument, DxfL
                 "OBJECTS" => parse_objects(&mut stream, sec_line, &mut layouts, &mut errors),
                 _ => skip_section(&mut stream, &sec_name, sec_line, &mut errors),
             }
+        } else if tag.code == 999 {
+            // DXF comment lines (group code 999) are permitted before/between sections.
+            continue;
+        } else {
+            let line = if tag.code == 0 {
+                tag.value_line
+            } else {
+                tag.code_line
+            };
+            push_error(
+                &mut errors,
+                ParseErrorItem {
+                    handle: None,
+                    group_code: Some(tag.code),
+                    line,
+                    value: vtrim.to_string(),
+                    message: format!(
+                        "Unexpected record '{vtrim}' (group code {}) outside SECTION at line {line}",
+                        tag.code
+                    ),
+                },
+            );
+            if tag.code == 0 {
+                let _ = stream.collect_record();
+            }
         }
     }
 
@@ -532,27 +566,61 @@ fn skip_section(
     sec_line: usize,
     errors: &mut Vec<ParseErrorItem>,
 ) {
+    let mut record = sec_name.to_string();
+    let mut handle = String::new();
     while let Some(tag) = stream.next() {
         let vt = tag.value.trim();
-        if tag.code == 0 && vt == "ENDSEC" {
-            return;
+        if tag.code == 0 {
+            if vt == "ENDSEC" {
+                return;
+            }
+            if vt == "SECTION" {
+                push_error(
+                    errors,
+                    ParseErrorItem {
+                        handle: None,
+                        group_code: Some(0),
+                        line: tag.value_line,
+                        value: "SECTION".to_string(),
+                        message: format!(
+                            "Unclosed SECTION {sec_name} (started at line {sec_line}): missing ENDSEC before next SECTION at line {}",
+                            tag.value_line
+                        ),
+                    },
+                );
+                stream.unread();
+                return;
+            }
+            if vt == "EOF" {
+                push_error(
+                    errors,
+                    ParseErrorItem {
+                        handle: None,
+                        group_code: Some(0),
+                        line: tag.value_line,
+                        value: "EOF".to_string(),
+                        message: format!(
+                            "Unclosed SECTION {sec_name} (started at line {sec_line}): terminated prematurely by EOF at line {}",
+                            tag.value_line
+                        ),
+                    },
+                );
+                return;
+            }
+            record = vt.to_string();
+            handle.clear();
+            continue;
         }
-        if tag.code == 0 && vt == "EOF" {
-            push_error(
-                errors,
-                ParseErrorItem {
-                    handle: None,
-                    group_code: Some(0),
-                    line: tag.value_line,
-                    value: "EOF".to_string(),
-                    message: format!(
-                        "Unclosed SECTION {sec_name} (started at line {sec_line}): terminated prematurely by EOF at line {}",
-                        tag.value_line
-                    ),
-                },
-            );
-            return;
+        if tag.code == 5 || tag.code == 105 {
+            handle = vt.to_string();
+            continue;
         }
+        validate_tag(
+            tag,
+            &record,
+            (!handle.is_empty()).then_some(handle.as_str()),
+            errors,
+        );
     }
     push_error(
         errors,
@@ -588,6 +656,24 @@ fn parse_header(
             saw_endsec = true;
             break;
         }
+        if tag.code == 0 && vt == "SECTION" {
+            push_error(
+                errors,
+                ParseErrorItem {
+                    handle: None,
+                    group_code: Some(0),
+                    line: tag.value_line,
+                    value: "SECTION".to_string(),
+                    message: format!(
+                        "Unclosed HEADER section (started at line {sec_line}): missing ENDSEC before next SECTION at line {}",
+                        tag.value_line
+                    ),
+                },
+            );
+            stream.unread();
+            saw_endsec = true;
+            break;
+        }
         if tag.code == 0 && vt == "EOF" {
             push_error(
                 errors,
@@ -618,7 +704,10 @@ fn parse_header(
         validate_tag(tag, ctx, None, errors);
 
         match current_var.as_str() {
-            "$ACADVER" if tag.code == 1 => header.acadver = vt.to_string(),
+            "$ACADVER" if tag.code == 1 => {
+                header.acadver = vt.to_string();
+                stream.is_r12 = vt.eq_ignore_ascii_case("AC1009");
+            }
             "$INSUNITS" if tag.code == 70 => {
                 if let Some(v) = try_i32(vt) {
                     header.insunits = v;
@@ -717,6 +806,38 @@ fn parse_tables(
             }
             return;
         }
+        if tag.code == 0 && vt == "SECTION" {
+            if let Some((tname, tline)) = in_table.take() {
+                push_error(
+                    errors,
+                    ParseErrorItem {
+                        handle: None,
+                        group_code: Some(0),
+                        line: tag.value_line,
+                        value: "SECTION".to_string(),
+                        message: format!(
+                            "Unclosed TABLE {tname} (started at line {tline}): missing ENDTAB before next SECTION at line {}",
+                            tag.value_line
+                        ),
+                    },
+                );
+            }
+            push_error(
+                errors,
+                ParseErrorItem {
+                    handle: None,
+                    group_code: Some(0),
+                    line: tag.value_line,
+                    value: "SECTION".to_string(),
+                    message: format!(
+                        "Unclosed TABLES section (started at line {sec_line}): missing ENDSEC before next SECTION at line {}",
+                        tag.value_line
+                    ),
+                },
+            );
+            stream.unread();
+            return;
+        }
         if tag.code == 0 && vt == "EOF" {
             if let Some((tname, tline)) = in_table.take() {
                 push_error(
@@ -775,6 +896,21 @@ fn parse_tables(
             continue;
         }
         if tag.code == 0 && vt == "ENDTAB" {
+            if in_table.is_none() {
+                push_error(
+                    errors,
+                    ParseErrorItem {
+                        handle: None,
+                        group_code: Some(0),
+                        line: tag.value_line,
+                        value: "ENDTAB".to_string(),
+                        message: format!(
+                            "Unexpected ENDTAB outside TABLE at line {}",
+                            tag.value_line
+                        ),
+                    },
+                );
+            }
             let rec = stream.collect_record();
             validate_record_tags(&rec, "ENDTAB", None, errors);
             in_table = None;
@@ -912,6 +1048,8 @@ fn build_block_record(rec: &[Tag<'_>]) -> Option<BlockRecord> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SeqOutcome {
     Terminated,
+    HitBlock(usize),
+    HitSection(usize),
     HitEndSec(usize),
     HitEof(usize),
     HitStreamEnd(usize),
@@ -927,6 +1065,38 @@ fn parse_blocks(
         let vt = tag.value.trim();
         if tag.code == 0 && vt == "ENDSEC" {
             return;
+        }
+        if tag.code == 0 && vt == "SECTION" {
+            push_error(
+                errors,
+                ParseErrorItem {
+                    handle: None,
+                    group_code: Some(0),
+                    line: tag.value_line,
+                    value: "SECTION".to_string(),
+                    message: format!(
+                        "Unclosed BLOCKS section (started at line {sec_line}): missing ENDSEC before next SECTION at line {}",
+                        tag.value_line
+                    ),
+                },
+            );
+            stream.unread();
+            return;
+        }
+        if tag.code == 0 && vt.eq_ignore_ascii_case("ENDBLK") {
+            push_error(
+                errors,
+                ParseErrorItem {
+                    handle: None,
+                    group_code: Some(0),
+                    line: tag.value_line,
+                    value: "ENDBLK".to_string(),
+                    message: format!("Unexpected ENDBLK outside BLOCK at line {}", tag.value_line),
+                },
+            );
+            let rec = stream.collect_record();
+            validate_record_tags(&rec, "ENDBLK", None, errors);
+            continue;
         }
         if tag.code == 0 && vt == "EOF" {
             push_error(
@@ -951,6 +1121,52 @@ fn parse_blocks(
             let outcome = parse_entity_sequence(stream, &mut block.entities, "ENDBLK", errors);
             match outcome {
                 SeqOutcome::Terminated => {}
+                SeqOutcome::HitBlock(line) => {
+                    push_error(
+                        errors,
+                        ParseErrorItem {
+                            handle: blk_handle,
+                            group_code: Some(0),
+                            line,
+                            value: "BLOCK".to_string(),
+                            message: format!(
+                                "Unclosed BLOCK '{}' (started at line {}): missing ENDBLK before next BLOCK at line {line}",
+                                block.name, tag.value_line
+                            ),
+                        },
+                    );
+                }
+                SeqOutcome::HitSection(line) => {
+                    push_error(
+                        errors,
+                        ParseErrorItem {
+                            handle: blk_handle,
+                            group_code: Some(0),
+                            line,
+                            value: "SECTION".to_string(),
+                            message: format!(
+                                "Unclosed BLOCK '{}' (started at line {}): missing ENDBLK before next SECTION at line {line}",
+                                block.name, tag.value_line
+                            ),
+                        },
+                    );
+                    push_error(
+                        errors,
+                        ParseErrorItem {
+                            handle: None,
+                            group_code: Some(0),
+                            line,
+                            value: "SECTION".to_string(),
+                            message: format!(
+                                "Unclosed BLOCKS section (started at line {sec_line}): missing ENDSEC before next SECTION at line {line}"
+                            ),
+                        },
+                    );
+                    if !block.name.is_empty() {
+                        blocks.insert(block.name.clone(), block);
+                    }
+                    return;
+                }
                 SeqOutcome::HitEndSec(line) => {
                     push_error(
                         errors,
@@ -1110,7 +1326,21 @@ fn parse_entities_section(
     errors: &mut Vec<ParseErrorItem>,
 ) {
     match parse_entity_sequence(stream, entities, "ENDSEC", errors) {
-        SeqOutcome::Terminated | SeqOutcome::HitEndSec(_) => {}
+        SeqOutcome::Terminated | SeqOutcome::HitEndSec(_) | SeqOutcome::HitBlock(_) => {}
+        SeqOutcome::HitSection(line) => {
+            push_error(
+                errors,
+                ParseErrorItem {
+                    handle: None,
+                    group_code: Some(0),
+                    line,
+                    value: "SECTION".to_string(),
+                    message: format!(
+                        "Unclosed ENTITIES section (started at line {sec_line}): missing ENDSEC before next SECTION at line {line}"
+                    ),
+                },
+            );
+        }
         SeqOutcome::HitEof(line) => {
             push_error(
                 errors,
@@ -1157,6 +1387,17 @@ fn parse_entity_sequence(
             }
             return SeqOutcome::Terminated;
         }
+        if tag.code == 0
+            && terminator.eq_ignore_ascii_case("ENDBLK")
+            && vt.eq_ignore_ascii_case("BLOCK")
+        {
+            stream.unread();
+            return SeqOutcome::HitBlock(tag.value_line);
+        }
+        if tag.code == 0 && vt == "SECTION" {
+            stream.unread();
+            return SeqOutcome::HitSection(tag.value_line);
+        }
         if tag.code == 0 && vt == "ENDSEC" {
             return SeqOutcome::HitEndSec(tag.value_line);
         }
@@ -1174,7 +1415,7 @@ fn parse_entity_sequence(
 
         match etype.as_str() {
             "POLYLINE" => {
-                let mut ent = build_entity(&etype, &rec);
+                let mut ent = build_entity(&etype, &rec, stream.is_r12);
                 let mut verts: Vec<(Point3, f64)> = Vec::new();
                 let mut saw_seqend = false;
                 while let Some(stag) = stream.peek() {
@@ -1278,7 +1519,7 @@ fn parse_entity_sequence(
                 let has_attribs = rec
                     .iter()
                     .any(|t| t.code == 66 && try_i32(t.value).is_some_and(|v| v != 0));
-                let mut ent = build_entity(&etype, &rec);
+                let mut ent = build_entity(&etype, &rec, stream.is_r12);
                 if has_attribs {
                     let mut attribs = Vec::new();
                     let mut saw_seqend = false;
@@ -1304,7 +1545,7 @@ fn parse_entity_sequence(
                                 arec.extend(stream.collect_record());
                             }
                             validate_record_tags(&arec, "ATTRIB", ent_handle.as_deref(), errors);
-                            attribs.push(build_entity("ATTRIB", &arec));
+                            attribs.push(build_entity("ATTRIB", &arec, stream.is_r12));
                         } else if svt == "SEQEND" {
                             stream.next();
                             let srec = stream.collect_record();
@@ -1350,7 +1591,7 @@ fn parse_entity_sequence(
                 // Orphaned sub-entity; skip quietly
             }
             _ => {
-                out.push(build_entity(&etype, &rec));
+                out.push(build_entity(&etype, &rec, stream.is_r12));
             }
         }
     }
@@ -1431,7 +1672,7 @@ fn parse_common(etype: &str, rec: &[Tag<'_>]) -> CommonEntity {
     common
 }
 
-fn build_entity(etype: &str, rec: &[Tag<'_>]) -> Entity {
+fn build_entity(etype: &str, rec: &[Tag<'_>], is_r12: bool) -> Entity {
     // R2018 ATTRIB stores a plain first-line fallback and a separate MTEXT
     // record. Group 1, positioning, colour and alignment codes can repeat.
     let (rec, embedded) = if etype == "ATTRIB" {
@@ -1985,6 +2226,7 @@ fn build_entity(etype: &str, rec: &[Tag<'_>]) -> Entity {
         }
         "DIMENSION" => {
             let mut block_name = String::new();
+            let mut insert = Point3::ZERO;
             let mut defpoint = Point3::ZERO;
             let mut text_midpoint = Point3::ZERO;
             let mut defpoint2 = None;
@@ -2026,6 +2268,9 @@ fn build_entity(etype: &str, rec: &[Tag<'_>]) -> Entity {
                             text_midpoint.z = v;
                         }
                     }
+                    12 => insert.x = try_f64(tag.value).unwrap_or_default(),
+                    22 => insert.y = try_f64(tag.value).unwrap_or_default(),
+                    32 => insert.z = try_f64(tag.value).unwrap_or_default(),
                     13 => {
                         if let Some(v) = try_f64(tag.value) {
                             defpoint2.get_or_insert(Point3::ZERO).x = v;
@@ -2061,6 +2306,7 @@ fn build_entity(etype: &str, rec: &[Tag<'_>]) -> Entity {
             }
             EntityKind::Dimension {
                 block_name,
+                insert,
                 defpoint,
                 text_midpoint,
                 defpoint2,
@@ -2069,7 +2315,8 @@ fn build_entity(etype: &str, rec: &[Tag<'_>]) -> Entity {
                 measurement,
             }
         }
-        "TEXT" | "ATTRIB" => {
+        "TEXT" | "ATTRIB" | "ATTDEF" => {
+            let is_attr = etype == "ATTRIB" || etype == "ATTDEF";
             let mut text = String::new();
             let mut chunks = String::new();
             let mut insert = Point3::ZERO;
@@ -2080,10 +2327,24 @@ fn build_entity(etype: &str, rec: &[Tag<'_>]) -> Entity {
             let mut halign = 0;
             let mut valign = 0;
             let mut multiline = false;
+            let mut generation_flags = 0;
+            let mut attdef_constant = false;
+            // R12 ATTRIB/ATTDEF has no subclasses. Without an explicit R12 header,
+            // keep reporting ambiguous 71=2 records as incomplete MTEXT.
+            let mut text_fields = etype == "TEXT" || is_r12;
+            let mut attribute_fields = false;
 
             for &tag in rec {
                 match tag.code {
-                    100 if etype == "ATTRIB" && tag.value.trim() == "AcDbXrecord" => break,
+                    100 if is_attr && tag.value.trim() == "AcDbXrecord" => break,
+                    // ATTRIB/ATTDEF reuse 71/72 after the AcDbText subclass for
+                    // attribute type and record count, not text placement.
+                    100 if is_attr => {
+                        let sub = tag.value.trim();
+                        text_fields = sub == "AcDbText";
+                        attribute_fields =
+                            sub == "AcDbAttribute" || sub == "AcDbAttributeDefinition";
+                    }
                     3 if etype == "ATTRIB" => chunks.push_str(tag.value),
                     1 => text = tag.value.to_string(),
                     10 => {
@@ -2131,20 +2392,23 @@ fn build_entity(etype: &str, rec: &[Tag<'_>]) -> Entity {
                             rotation_deg = v;
                         }
                     }
-                    70 if etype == "ATTRIB" => {
+                    70 if is_attr => {
                         if let Some(v) = try_i32(tag.value) {
                             common.invisible |= (v & 1) != 0;
+                            if etype == "ATTDEF" {
+                                attdef_constant = (v & 2) != 0;
+                            }
                         }
                     }
-                    71 if etype == "ATTRIB" => multiline = try_i32(tag.value) == Some(2),
-                    72 => {
+                    71 if text_fields => generation_flags = try_i32(tag.value).unwrap_or(0),
+                    71 if is_attr => multiline = try_i32(tag.value) == Some(2),
+                    72 if !attribute_fields => {
                         if let Some(v) = try_i32(tag.value) {
                             halign = v;
                         }
                     }
                     73 | 74
-                        if (etype == "TEXT" && tag.code == 73)
-                            || (etype == "ATTRIB" && tag.code == 74) =>
+                        if (etype == "TEXT" && tag.code == 73) || (is_attr && tag.code == 74) =>
                     {
                         if let Some(v) = try_i32(tag.value) {
                             valign = v;
@@ -2155,6 +2419,22 @@ fn build_entity(etype: &str, rec: &[Tag<'_>]) -> Entity {
             }
             if common.invisible && etype == "ATTRIB" {
                 EntityKind::Other
+            } else if etype == "ATTDEF" {
+                let inner = EntityKind::Text(TextData {
+                    text,
+                    insert,
+                    align,
+                    height,
+                    rotation_deg,
+                    width_factor,
+                    generation_flags,
+                    halign,
+                    valign,
+                });
+                EntityKind::AttDef {
+                    constant: attdef_constant,
+                    content: Box::new(inner),
+                }
             } else if etype == "ATTRIB"
                 && (embedded.is_some() || multiline || !chunks.is_empty() || text.contains(r"\P"))
             {
@@ -2166,7 +2446,7 @@ fn build_entity(etype: &str, rec: &[Tag<'_>]) -> Entity {
                         .unwrap_or(body.len());
                     let multiple = end < body.len();
                     let body = &body[..end];
-                    let mut mtext = build_entity("MTEXT", body);
+                    let mut mtext = build_entity("MTEXT", body, is_r12);
                     if body.iter().any(|t| t.code == 210) {
                         common.extrusion = mtext.common.extrusion;
                     }
@@ -2255,6 +2535,7 @@ fn build_entity(etype: &str, rec: &[Tag<'_>]) -> Entity {
                     height,
                     rotation_deg,
                     width_factor,
+                    generation_flags,
                     halign,
                     valign,
                 })
@@ -3004,6 +3285,23 @@ fn parse_objects(
     while let Some(tag) = stream.next() {
         let vt = tag.value.trim();
         if tag.code == 0 && vt == "ENDSEC" {
+            return;
+        }
+        if tag.code == 0 && vt == "SECTION" {
+            push_error(
+                errors,
+                ParseErrorItem {
+                    handle: None,
+                    group_code: Some(0),
+                    line: tag.value_line,
+                    value: "SECTION".to_string(),
+                    message: format!(
+                        "Unclosed OBJECTS section (started at line {sec_line}): missing ENDSEC before next SECTION at line {}",
+                        tag.value_line
+                    ),
+                },
+            );
+            stream.unread();
             return;
         }
         if tag.code == 0 && vt == "EOF" {

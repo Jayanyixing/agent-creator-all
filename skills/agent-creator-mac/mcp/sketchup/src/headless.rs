@@ -61,85 +61,69 @@ fn vec_round(v: SUVector3D, decimals: i32) -> Value {
     ])
 }
 
-/// Resolve a possibly non-existent path by canonicalizing its existing ancestor.
-pub fn normalize_path_best_effort(p: &Path) -> PathBuf {
-    if let Ok(c) = fs::canonicalize(p) {
-        return c;
-    }
-    let abs = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(p))
-            .unwrap_or_else(|_| p.to_path_buf())
-    };
-    let mut tail = Vec::new();
-    let mut cur = abs.as_path();
-    while !cur.exists() {
-        if let Some(name) = cur.file_name() {
-            tail.push(name.to_os_string());
-        } else {
-            break;
-        }
-        match cur.parent() {
-            Some(parent) => cur = parent,
-            None => break,
-        }
-    }
-    let mut base = fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
-    for seg in tail.into_iter().rev() {
-        base.push(seg);
-    }
-    base
-}
+#[path = "../../../rust/paths.rs"]
+mod paths;
+pub use paths::resolve_best_effort as normalize_path_best_effort;
 
-/// Returns true if `a` and `b` refer to the same file, accounting for symlinks and hardlinks.
+/// Compare the files after resolving existing ancestors, including cases
+/// where creating a missing directory makes a following ".." traversable.
 pub fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
-    if normalize_path_best_effort(a) == normalize_path_best_effort(b) {
-        return true;
-    }
-    if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
-        if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
-            return true;
-        }
-    }
-    // Check symlink target when `b` is a symlink pointing to `a`.
-    if let Ok(link_target) = fs::read_link(b) {
-        let resolved = if link_target.is_absolute() {
-            link_target
-        } else {
-            b.parent()
-                .map(|p| p.join(&link_target))
-                .unwrap_or(link_target)
-        };
-        if normalize_path_best_effort(a) == normalize_path_best_effort(&resolved) {
-            return true;
-        }
-    }
-    false
+    let a = normalize_path_best_effort(a);
+    let b = normalize_path_best_effort(b);
+    a == b
+        || matches!(
+            (fs::metadata(&a), fs::metadata(&b)),
+            (Ok(ma), Ok(mb)) if ma.dev() == mb.dev() && ma.ino() == mb.ino()
+        )
 }
 
-/// Validate a single-segment output filename stem (rejects path separators and traversal).
+/// Validate a single-segment output filename stem (rejects path separators, traversal, and leading/trailing whitespace).
 pub fn validate_export_stem(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.trim().is_empty() {
         return Err("Export 'name' must not be empty".to_string());
     }
-    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('\0') {
+    if raw.trim() != raw {
         return Err(format!(
-            "Export 'name' must be a single filename without path separators: '{trimmed}'"
+            "Export 'name' must not have leading or trailing whitespace: '{raw}'"
         ));
     }
-    if trimmed == "." || trimmed == ".." {
+    if raw.contains('/') || raw.contains('\\') || raw.contains('\0') {
         return Err(format!(
-            "Export 'name' must not contain relative path traversal ('..'): '{trimmed}'"
+            "Export 'name' must be a single filename without path separators: '{raw}'"
         ));
     }
-    let mut comps = Path::new(trimmed).components();
+    if raw == "." || raw == ".." {
+        return Err(format!(
+            "Export 'name' must not contain relative path traversal ('..'): '{raw}'"
+        ));
+    }
+    let mut comps = Path::new(raw).components();
     match (comps.next(), comps.next()) {
-        (Some(Component::Normal(_)), None) => Ok(trimmed.to_string()),
-        _ => Err(format!("Invalid export 'name': '{trimmed}'")),
+        (Some(Component::Normal(_)), None) => Ok(raw.to_string()),
+        _ => Err(format!("Invalid export 'name': '{raw}'")),
     }
+}
+
+/// Normalize parent directories of an output file path without dereferencing the leaf
+/// or creating nonexistent intermediate directories.
+fn resolve_output_path(dst: &Path) -> Result<PathBuf, String> {
+    let raw = dst.to_string_lossy();
+    if raw.is_empty()
+        || raw.ends_with('/')
+        || raw.ends_with("/.")
+        || raw.ends_with("/..")
+        || matches!(raw.as_ref(), "." | "..")
+    {
+        return Err(format!("Output path '{}' is a directory", dst.display()));
+    }
+    let leaf = dst
+        .file_name()
+        .ok_or_else(|| format!("Output path '{}' has no filename", dst.display()))?;
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Ok(normalize_path_best_effort(parent).join(leaf))
 }
 
 /// Atomically publish bytes to `dst` while refusing to alias `src_guard` and honoring `overwrite`.
@@ -149,8 +133,9 @@ fn write_bytes_safe(
     bytes: &[u8],
     overwrite: bool,
 ) -> Result<PathBuf, String> {
+    let resolved_dst = resolve_output_path(dst)?;
     if let Some(src) = src_guard {
-        if paths_refer_to_same_file(src, dst) {
+        if paths_refer_to_same_file(src, &resolved_dst) {
             return Err(format!(
                 "Refusing to overwrite source file '{}' via output path '{}'",
                 src.display(),
@@ -158,27 +143,28 @@ fn write_bytes_safe(
             ));
         }
     }
-    if let Ok(meta) = fs::symlink_metadata(dst) {
-        if meta.is_dir() || (meta.is_symlink() && dst.is_dir()) {
+    if let Ok(meta) = fs::symlink_metadata(&resolved_dst) {
+        if meta.is_dir() || (meta.is_symlink() && resolved_dst.is_dir()) {
             return Err(format!(
                 "Output path '{}' is an existing directory",
-                dst.display()
+                resolved_dst.display()
             ));
         }
         if !overwrite {
             return Err(format!(
                 "{} already exists (pass overwrite=true to replace it).",
-                dst.display()
+                resolved_dst.display()
             ));
         }
     }
-    let parent = dst
+    let parent = resolved_dst
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)
         .map_err(|e| format!("Failed to create parent dir '{}': {e}", parent.display()))?;
 
+    let dst = resolved_dst.as_path();
     if !overwrite {
         let mut f = OpenOptions::new()
             .write(true)
@@ -261,10 +247,23 @@ pub fn validate_jpeg_bytes(bytes: &[u8]) -> Result<(u16, u16), String> {
     Ok((info.width, info.height))
 }
 
+/// Normalize a directory target path so `missing/../dir` resolves cleanly before
+/// preflight checks or `fs::create_dir`, while keeping a symlinked final directory
+/// component undereferenced for `symlink_metadata` checks.
+pub(crate) fn normalize_dir_target(dir: &Path) -> PathBuf {
+    let trimmed = dir.components().as_path();
+    match (trimmed.parent(), trimmed.file_name()) {
+        (Some(parent), Some(leaf)) => normalize_path_best_effort(parent).join(leaf),
+        _ => normalize_path_best_effort(trimmed),
+    }
+}
+
 fn ensure_dir_tracking(dir: &Path, created: &mut Vec<PathBuf>) -> Result<(), String> {
     if dir.as_os_str().is_empty() {
         return Ok(());
     }
+    let dir_buf = normalize_dir_target(dir);
+    let dir = dir_buf.as_path();
     if let Ok(meta) = fs::metadata(dir) {
         if meta.is_dir() {
             return Ok(());
@@ -330,6 +329,19 @@ pub fn publish_staged_files_transactionally(
     src_guard: Option<&Path>,
     overwrite: bool,
 ) -> Result<(), String> {
+    // For a generated bundle only the root was chosen by the caller. Never
+    // follow a link in an automatic subdirectory such as room_textures.
+    // Explicit JSON/DXF destinations use the multi-path publisher directly.
+    for dst in retire.iter().chain(staged_pairs.iter().map(|(_, dst)| dst)) {
+        for dir in dst.ancestors().skip(1).take_while(|p| *p != dest_root) {
+            if fs::symlink_metadata(dir).is_ok_and(|m| m.is_symlink()) {
+                return Err(format!(
+                    "Export subdirectory '{}' is a symlink; refusing to redirect output",
+                    dir.display()
+                ));
+            }
+        }
+    }
     publish_staged_files_with_hook(
         staged_pairs,
         retire,
@@ -593,15 +605,25 @@ where
 }
 
 fn publish_file(src: &Path, dst: &Path, overwrite: bool) -> Result<(), String> {
+    let resolved_dst = resolve_output_path(dst)?;
+    let dst = resolved_dst.as_path();
+    if let Ok(meta) = fs::symlink_metadata(dst) {
+        if meta.is_dir() || (meta.is_symlink() && dst.is_dir()) {
+            return Err(format!(
+                "Output path '{}' is an existing directory",
+                dst.display()
+            ));
+        }
+        if !overwrite {
+            return Err(format!(
+                "{} already exists (pass overwrite=true to replace it).",
+                dst.display()
+            ));
+        }
+    }
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create dir '{}': {e}", parent.display()))?;
-    }
-    if !overwrite && fs::symlink_metadata(dst).is_ok() {
-        return Err(format!(
-            "{} already exists (pass overwrite=true to replace it).",
-            dst.display()
-        ));
     }
     if fs::rename(src, dst).is_ok() {
         return Ok(());
@@ -1321,18 +1343,27 @@ pub fn headless_extract_thumbnail(
     output_path: &Path,
     overwrite: bool,
 ) -> Result<Value, String> {
-    if paths_refer_to_same_file(path, output_path) {
+    let resolved_out = resolve_output_path(output_path)?;
+    if paths_refer_to_same_file(path, &resolved_out) {
         return Err(format!(
             "Refusing to overwrite input .skp '{}' with extracted thumbnail '{}'",
             path.display(),
             output_path.display()
         ));
     }
-    if !overwrite && fs::symlink_metadata(output_path).is_ok() {
-        return Err(format!(
-            "{} already exists (pass overwrite=true to replace it).",
-            output_path.display()
-        ));
+    if let Ok(meta) = fs::symlink_metadata(&resolved_out) {
+        if meta.is_dir() || (meta.is_symlink() && resolved_out.is_dir()) {
+            return Err(format!(
+                "Output path '{}' is an existing directory",
+                resolved_out.display()
+            ));
+        }
+        if !overwrite {
+            return Err(format!(
+                "{} already exists (pass overwrite=true to replace it).",
+                resolved_out.display()
+            ));
+        }
     }
     let raw = fs::read(path).map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
     let search_len = raw.len().min(4096);
@@ -4008,7 +4039,9 @@ pub fn headless_export_obj(
     overwrite: bool,
 ) -> Result<Value, String> {
     let t0 = Instant::now();
-    let raw_stem = match name.map(str::trim).filter(|s| !s.is_empty()) {
+    let folder_buf = normalize_dir_target(folder);
+    let folder = folder_buf.as_path();
+    let raw_stem = match name.filter(|s| !s.is_empty()) {
         Some(n) => n.to_string(),
         None => path
             .file_stem()
@@ -4438,23 +4471,24 @@ pub fn headless_save_version(
     overwrite: bool,
 ) -> Result<Value, String> {
     let t0 = Instant::now();
-    if paths_refer_to_same_file(path, output_path) {
+    let resolved_out = resolve_output_path(output_path)?;
+    if paths_refer_to_same_file(path, &resolved_out) {
         return Err(format!(
             "Refusing to overwrite input .skp '{}' in place; specify a distinct output_path",
             path.display()
         ));
     }
-    if let Ok(meta) = fs::symlink_metadata(output_path) {
-        if meta.is_dir() || (meta.is_symlink() && output_path.is_dir()) {
+    if let Ok(meta) = fs::symlink_metadata(&resolved_out) {
+        if meta.is_dir() || (meta.is_symlink() && resolved_out.is_dir()) {
             return Err(format!(
                 "Output path '{}' is an existing directory",
-                output_path.display()
+                resolved_out.display()
             ));
         }
         if !overwrite {
             return Err(format!(
                 "{} already exists (pass overwrite=true to replace it).",
-                output_path.display()
+                resolved_out.display()
             ));
         }
     }
@@ -4620,12 +4654,12 @@ pub fn headless_save_version(
             ));
         }
 
-        publish_file(&staged_skp, output_path, overwrite)?;
+        publish_file(&staged_skp, &resolved_out, overwrite)?;
     }
 
     api.invalidate_model_cache();
-    let size_bytes = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
-    let header_ver = read_skp_header_version(output_path);
+    let size_bytes = fs::metadata(&resolved_out).map(|m| m.len()).unwrap_or(0);
+    let header_ver = read_skp_header_version(&resolved_out);
 
     Ok(json!({
         "ok": true,
@@ -4633,7 +4667,7 @@ pub fn headless_save_version(
         "api_version": api_ver,
         "elapsed_ms": round_n(t0.elapsed().as_secs_f64() * 1000.0, 1),
         "source": path.to_string_lossy(),
-        "output_path": output_path.to_string_lossy(),
+        "output_path": resolved_out.to_string_lossy(),
         "requested_version": version,
         "skp_header_version": header_ver,
         "version_verified": true,

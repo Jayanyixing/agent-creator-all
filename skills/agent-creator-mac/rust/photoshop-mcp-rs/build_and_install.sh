@@ -15,10 +15,25 @@ fi
 
 echo "Building $bin_name (release)..."
 target_dir="${CARGO_TARGET_DIR:-$dir/target}"
-cargo build --release --locked --target-dir "$target_dir" --manifest-path "$dir/Cargo.toml"
-
-built="$target_dir/release/$bin_name"
-[ -x "$built" ] || { echo "Expected built binary at $built" >&2; exit 1; }
+# Cargo can put the binary under a target triple selected by environment or
+# .cargo/config.toml. The usual release/ directory may contain an older build.
+events="$(cargo build --release --locked --bin "$bin_name" --target-dir "$target_dir" \
+  --manifest-path "$dir/Cargo.toml" --message-format=json-render-diagnostics)"
+built=""
+while IFS= read -r event; do
+  # Cargo build scripts have crate type "bin" but no executable field value.
+  [[ "$event" == *'"compiler-artifact"'* && "$event" == *\""$bin_name"\"* ]] || continue
+  if [ -x /usr/bin/plutil ]; then
+    path="$(/usr/bin/plutil -extract executable raw -expect string -o - - <<< "$event")" || continue
+  else
+    # Portable fallback for testing the build scripts outside macOS.
+    path="$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("executable") or "")' <<< "$event")"
+  fi
+  [ "${path##*/}" = "$bin_name" ] || continue
+  [ -z "$built" ] || { echo "Multiple Cargo outputs for $bin_name" >&2; exit 1; }
+  built="$path"
+done <<< "$events"
+[ -f "$built" ] && [ -x "$built" ] || { echo "Cargo did not produce an executable for $bin_name" >&2; exit 1; }
 
 mkdir -p "$dir/dist" "$HOME/.local/bin"
 # Stage next to each destination. Running processes keep their old inode.

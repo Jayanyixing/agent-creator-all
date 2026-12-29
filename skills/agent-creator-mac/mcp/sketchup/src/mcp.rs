@@ -4,6 +4,9 @@
 //!    with bounded timeouts, dead-child recovery (no auto-replay of writes), single-handshake passthrough,
 //!    and strict receipt validation.
 
+#[path = "../../../rust/pipe_io.rs"]
+mod pipe_io;
+
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
@@ -445,8 +448,7 @@ fn verify_active_model_matches(
     let active_path = info_json
         .get("path")
         .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| {
             ActivePathError::Transient(format!(
                 "model_info returned an empty active model path (requested '{requested_path}')"
@@ -589,11 +591,13 @@ impl UpstreamClient {
         } else {
             json!({ "jsonrpc": "2.0", "method": method })
         };
-        writeln!(self.stdin, "{msg}")
-            .map_err(|e| UpstreamErr::Transport(format!("Upstream write failed: {e}")))?;
-        self.stdin
-            .flush()
-            .map_err(|e| UpstreamErr::Transport(format!("Upstream flush failed: {e}")))
+        pipe_io::write_line(
+            &mut self.stdin,
+            &msg,
+            Instant::now() + Duration::from_secs(5),
+            None,
+        )
+        .map_err(|e| UpstreamErr::Transport(format!("Upstream write failed: {e}")))
     }
 
     fn request_with_timeout(
@@ -609,13 +613,12 @@ impl UpstreamClient {
         } else {
             json!({ "jsonrpc": "2.0", "id": id, "method": method })
         };
-        writeln!(self.stdin, "{msg}")
-            .map_err(|e| UpstreamErr::Transport(format!("Upstream write failed: {e}")))?;
-        self.stdin
-            .flush()
-            .map_err(|e| UpstreamErr::Transport(format!("Upstream flush failed: {e}")))?;
-
         let deadline = Instant::now() + timeout;
+        pipe_io::write_line(&mut self.stdin, &msg, deadline, None).map_err(|e| {
+            UpstreamErr::Transport(format!(
+                "Upstream write failed: {e}. Check state before retrying."
+            ))
+        })?;
         loop {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
@@ -657,7 +660,18 @@ impl UpstreamClient {
                         message: msg.to_string(),
                     });
                 }
-                return Ok(resp.get("result").cloned().unwrap_or(Value::Null));
+                let result = resp.get("result").filter(|v| method != "tools/list" || v["tools"].is_array()).ok_or_else(|| {
+                    UpstreamErr::Transport(format!("Missing or invalid response to '{method}'. Check state before retrying."))
+                })?;
+                if method == "tools/call"
+                    && !result["content"].is_array()
+                    && !result["structuredContent"].is_object()
+                {
+                    return Err(UpstreamErr::Transport(
+                        "Missing tool result content. Check state before retrying.".into(),
+                    ));
+                }
+                return Ok(result.clone());
             }
         }
     }
@@ -761,12 +775,13 @@ impl McpServer {
     }
 
     fn handle_headless_tool(&self, name: &str, args: &Value) -> Value {
+        // Reject blank arguments while preserving every byte of a real
+        // path. Trimming an output can select a different existing file.
         let req_path = |key: &str| -> Result<PathBuf, String> {
             let s = args
                 .get(key)
                 .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| format!("'{key}' is required"))?;
             Ok(PathBuf::from(s))
         };
@@ -958,9 +973,8 @@ impl McpServer {
         let keep_dir = args
             .get("output_dir")
             .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| crate::headless::normalize_dir_target(Path::new(s)));
         let overwrite = args
             .get("overwrite")
             .and_then(|v| v.as_bool())
@@ -1000,8 +1014,8 @@ impl McpServer {
             mime: &'static str,
             fmt: String,
             label: Value,
-            width: Value,
-            height: Value,
+            width: u32,
+            height: u32,
             size_bytes: usize,
         }
 
@@ -1016,8 +1030,7 @@ impl McpServer {
             let fp_str = cap
                 .get("path")
                 .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| format!("capture_views shot #{} missing output path", idx + 1))?;
             let fp = PathBuf::from(fp_str);
             if rel_within_dir(&fp, scratch.path(), &scratch_canon).is_none() {
@@ -1047,7 +1060,7 @@ impl McpServer {
                         fp.display()
                     )
                 })?;
-                ("image/png", w as u64, h as u64)
+                ("image/png", w, h)
             } else if fmt == "jpg" || fmt == "jpeg" {
                 let (w, h) = validate_jpeg_bytes(&bytes).map_err(|e| {
                     format!(
@@ -1055,7 +1068,7 @@ impl McpServer {
                         fp.display()
                     )
                 })?;
-                ("image/jpeg", w as u64, h as u64)
+                ("image/jpeg", u32::from(w), u32::from(h))
             } else {
                 return Err(format!("Unsupported captured image format '{fmt}'"));
             };
@@ -1085,8 +1098,8 @@ impl McpServer {
                     .get("label")
                     .cloned()
                     .unwrap_or_else(|| json!(format!("view_{}", idx + 1))),
-                width: cap.get("width").cloned().unwrap_or_else(|| json!(dec_w)),
-                height: cap.get("height").cloned().unwrap_or_else(|| json!(dec_h)),
+                width: dec_w,
+                height: dec_h,
             });
         }
 
@@ -1111,8 +1124,14 @@ impl McpServer {
             }));
             let mut m = Map::new();
             m.insert("label".into(), shot.label);
-            m.insert("width".into(), shot.width);
-            m.insert("height".into(), shot.height);
+            m.insert("width".into(), shot.width.into());
+            m.insert("height".into(), shot.height.into());
+            if let Some(info @ Value::Object(_)) = caps[idx].get("shared_placements") {
+                m.insert("shared_placements".into(), info.clone());
+            }
+            if caps[idx]["conservative_bounds"] == true {
+                m.insert("conservative_bounds".into(), Value::Bool(true));
+            }
             m.insert("size_bytes".into(), json!(shot.size_bytes));
             m.insert("format".into(), json!(shot.fmt));
             if let Some(ref paths) = published_paths {
@@ -1202,6 +1221,24 @@ impl McpServer {
         if !target.is_absolute() {
             return Err("save_model requires an absolute path".into());
         }
+        let target_raw = target.to_string_lossy();
+        if target_raw.ends_with('/')
+            || target_raw.ends_with("/.")
+            || target_raw.ends_with("/..")
+            || matches!(target_raw.as_ref(), "." | "..")
+        {
+            return Err(format!(
+                "Output '{}' is not a regular file",
+                target.display()
+            ));
+        }
+        let leaf = target
+            .file_name()
+            .ok_or_else(|| format!("Output '{}' is not a regular file", target.display()))?;
+        let raw_parent = target
+            .parent()
+            .ok_or_else(|| format!("Output '{}' is not a regular file", target.display()))?;
+        let target = crate::headless::normalize_path_best_effort(raw_parent).join(leaf);
         let before = match fs::symlink_metadata(&target) {
             Ok(_) => {
                 if !target.is_file()
@@ -1227,6 +1264,7 @@ impl McpServer {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Cannot create '{}': {e}", parent.display()))?;
         }
+        let resolved_explicit = explicit.map(|_| target.to_string_lossy().into_owned());
         let mut receipt = if let Some(spec) =
             spec.filter(|_| !version.unwrap_or_default().eq_ignore_ascii_case("current"))
         {
@@ -1235,7 +1273,7 @@ impl McpServer {
                 .unwrap_or_else(|| "current".to_string());
             self.run_ruby_json(
                 build_save_model_versioned(&json!({
-                    "path":explicit.unwrap_or_default(), "version":ruby_ver,
+                    "path": resolved_explicit.as_deref().unwrap_or_default(), "version":ruby_ver,
                     "expected_path": explicit.is_none().then_some(&target),
                 })),
                 false,
@@ -1243,7 +1281,7 @@ impl McpServer {
         } else {
             let mut upstream_args = args.clone();
             upstream_args.as_object_mut().unwrap().remove("version");
-            if let Some(path) = explicit {
+            if let Some(path) = resolved_explicit.as_deref() {
                 upstream_args["path"] = json!(path);
             }
             let res = self.call_upstream_tool("save_model", upstream_args)?;
@@ -1311,8 +1349,7 @@ impl McpServer {
                 let req_path = args
                     .get("path")
                     .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
+                    .filter(|s| !s.trim().is_empty());
                 let first = self.handle_ping(json!({}))?;
                 let first_err = first.get("isError").and_then(|v| v.as_bool()) == Some(true);
                 let first_text = extract_tool_text(&first);
@@ -1571,13 +1608,13 @@ impl McpServer {
                     .get("folder")
                     .or_else(|| args.get("output_dir"))
                     .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| "'folder' is required for export_for_render".to_string())?;
-                let real_folder = PathBuf::from(raw_folder);
-                if !real_folder.is_absolute() {
+                let raw_folder_path = PathBuf::from(raw_folder);
+                if !raw_folder_path.is_absolute() {
                     return Err("folder must be an absolute path".into());
                 }
+                let real_folder = crate::headless::normalize_dir_target(&raw_folder_path);
                 if fs::symlink_metadata(&real_folder).is_ok()
                     && !fs::metadata(&real_folder)
                         .map(|m| m.is_dir())
@@ -1759,13 +1796,20 @@ impl McpServer {
                 if explicit_name.as_deref().is_some_and(|name| name != stem) {
                     return Err(format!("Desktop returned an unexpected OBJ name: {stem}"));
                 }
-                let retire = disabled_metadata(
-                    &real_folder.join(rel_obj.parent().unwrap_or(Path::new(""))),
-                    stem,
-                    export_cameras,
-                    export_lights,
-                    export_sun,
-                );
+                let obj_folder = real_folder.join(rel_obj.parent().unwrap_or(Path::new("")));
+                if export_sun && parsed["files"]["sun"].is_null() {
+                    // Blender auto-loads this exact companion. A failed sun
+                    // read must not pair a new OBJ with the previous lighting.
+                    let previous = obj_folder.join(format!("{stem}_sun.json"));
+                    if fs::symlink_metadata(&previous).is_ok() {
+                        return Err(format!(
+                            "Sun metadata unavailable. Export cancelled to avoid reusing stale '{}'. Retry the sun read or set export_sun=false and overwrite=true to remove the old file if sunlight is not needed.",
+                            previous.display()
+                        ));
+                    }
+                }
+                let retire =
+                    disabled_metadata(&obj_folder, stem, export_cameras, export_lights, export_sun);
                 for (key, enabled, empty) in [
                     ("cameras", export_cameras, json!([])),
                     ("lights", export_lights, json!(0)),

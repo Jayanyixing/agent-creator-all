@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -202,6 +203,22 @@ class InstallTest(unittest.TestCase):
             self.assertIn('mcp/sketchup/build_and_install.sh', out)
             self.assertNotIn('rust/ac-tools/build_and_install.sh', out)
 
+        # The child-pipe helper is shared by the three desktop executables.
+        (dst / 'rust/pipe_io.rs').write_text('old helper')
+        out = self.install('--client', 'codex')
+        for crate, _, _ in crates:
+            self.assertEqual(f'{crate}/build_and_install.sh' in out, crate != 'rust/ac-tools')
+
+        (dst / 'rust/console_io.rs').write_text('old console helper')
+        out = self.install('--client', 'codex')
+        for crate, _, _ in crates:
+            self.assertEqual(f'{crate}/build_and_install.sh' in out, crate in ('rust/ac-tools', 'rust/cad-dxf-rs'))
+
+        (dst / 'rust/paths.rs').write_text('older path resolver')
+        out = self.install('--client', 'codex')
+        for crate, _, _ in crates:
+            self.assertEqual(f'{crate}/build_and_install.sh' in out, crate != 'rust/photoshop-mcp-rs')
+
         # Upgrading from an older install that lacks build.rs must succeed under pipefail and prompt rebuild
         (dst / 'mcp/sketchup/build.rs').unlink()
         out_missing_build_rs = self.install('--client', 'codex')
@@ -212,34 +229,75 @@ class InstallTest(unittest.TestCase):
         cargo = self.home / '.cargo/bin/cargo'
         cargo.parent.mkdir(parents=True)
         cargo.write_text("""#!/bin/bash
-set -eu
-case " $* " in *" --locked "*) ;; *) exit 2 ;; esac
-target="$CARGO_TARGET_DIR"
-while [ "$#" -gt 0 ]; do
-    if [ "$1" = --target-dir ]; then shift; target="$1"; fi
-    shift
-done
-mkdir -p "$target/release"
-cp "$HOME/new binary" "$target/release/$EXPECTED_NAME"
+exec "$TEST_PYTHON" - "$@" <<'STUB'
+import json, os, shutil, sys
+from pathlib import Path
+args = sys.argv[1:]
+assert '--locked' in args and '--release' in args
+assert '--message-format=json-render-diagnostics' in args
+crate = Path(args[args.index('--manifest-path') + 1]).parent
+target = Path(args[args.index('--target-dir') + 1])
+assert target == Path(os.environ.get('CARGO_TARGET_DIR', crate / 'target'))
+name = args[args.index('--bin') + 1]
+mode = os.environ['TEST_OUTPUT']
+if mode not in ('default', 'custom'):
+    target /= 'aarch64-apple-darwin'
+path = target / 'release' / name
+print(json.dumps(dict(reason='compiler-artifact', target=dict(name='lib', kind=['lib']), executable=None)))
+print(json.dumps(dict(reason='compiler-artifact',
+                      target=dict(name='build-script-build', kind=['custom-build'], crate_types=['bin']),
+                      executable=None)))
+if mode != 'missing':
+    path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(Path.home() / 'new binary', path)
+    print(json.dumps(dict(reason='compiler-artifact', target=dict(name=name, kind=['bin']), executable=str(path))))
+print(json.dumps(dict(reason='build-finished', success=True)))
+STUB
 """)
         cargo.chmod(0o755)
         fresh = self.home / "new binary"
-        fresh.write_text("#!/bin/sh\necho fresh\n")
-        fresh.chmod(0o755)
-        for crate, name in (('mcp/sketchup', 'sketchup-mcp-rs'), ('rust/ac-tools', 'ac-tools'),
-                            ('rust/cad-dxf-rs', 'cad-dxf-rs'), ('rust/photoshop-mcp-rs', 'photoshop-mcp-rs')):
-            with self.subTest(crate=crate):
-                local = self.home / crate
-                stale = local / 'target/release' / name
-                stale.parent.mkdir(parents=True)
-                stale.write_text("#!/bin/sh\necho stale\n")
-                stale.chmod(0o755)
-                script = local / 'build_and_install.sh'
-                shutil.copyfile(ROOT / 'skills' / NEW / crate / script.name, script)
-                env = dict(self.env, EXPECTED_NAME=name, CARGO_TARGET_DIR=str(self.home / 'custom target'))
-                subprocess.run(['bash', str(script)], env=env, check=True, capture_output=True, timeout=10)
-                for installed in [local / 'dist' / name, self.home / '.local/bin' / name]:
-                    self.assertEqual(fresh.read_bytes(), installed.read_bytes())
+        crates = (('mcp/sketchup', 'sketchup-mcp-rs'), ('rust/ac-tools', 'ac-tools'),
+                  ('rust/cad-dxf-rs', 'cad-dxf-rs'), ('rust/photoshop-mcp-rs', 'photoshop-mcp-rs'))
+        env = dict(self.env, TEST_PYTHON=sys.executable)
+        env.pop('CARGO_TARGET_DIR', None)
+        for crate, name in crates:
+            local = self.home / crate
+            stale = local / 'target/release' / name
+            stale.parent.mkdir(parents=True)
+            stale.write_text("#!/bin/sh\necho stale\n")
+            stale.chmod(0o755)
+            script = local / 'build_and_install.sh'
+            shutil.copyfile(ROOT / 'skills' / NEW / crate / script.name, script)
+            outputs = (local / 'dist' / name, self.home / '.local/bin' / name)
+            # An explicit target leaves the prior unqualified release binary
+            # intact. A successful build without a binary must publish neither.
+            for mode in ('default', 'custom', 'target', 'missing'):
+                with self.subTest(crate=crate, mode=mode):
+                    fresh.write_text(f"#!/bin/sh\necho {mode}\n")
+                    fresh.chmod(0o755)
+                    run_env = dict(env, TEST_OUTPUT=mode)
+                    if mode != 'default':
+                        run_env['CARGO_TARGET_DIR'] = str(self.home / 'custom "target"')
+                    result = subprocess.run(['bash', str(script)], env=run_env, capture_output=True, timeout=10)
+                    if mode == 'missing':
+                        self.assertNotEqual(result.returncode, 0)
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertNotIn(b'Value at [executable]', result.stderr)
+                    expected = 'target' if mode == 'missing' else mode
+                    for installed in outputs:
+                        self.assertEqual(installed.read_text(), f"#!/bin/sh\necho {expected}\n")
+
+        # The aggregate entry point must publish exactly the same artifacts
+        # as the four standalone scripts, also with target-specific output.
+        all_script = self.home / 'rust/build_all.sh'
+        shutil.copyfile(ROOT / 'skills' / NEW / 'rust/build_all.sh', all_script)
+        fresh.write_text("#!/bin/sh\necho combined\n")
+        subprocess.run(['bash', str(all_script)], env=dict(env, TEST_OUTPUT='combined'),
+                       check=True, capture_output=True, timeout=15)
+        for crate, name in crates:
+            for installed in (self.home / crate / 'dist' / name, self.home / '.local/bin' / name):
+                self.assertEqual(installed.read_bytes(), fresh.read_bytes())
 
     def test_dry_run_is_quiet_for_mtime_but_syncs_same_size_changes(self):
         self.install('--client', 'codex')

@@ -35,7 +35,9 @@ Spec example (mask paths relative to the spec file):
 
 Choose one selector per side: {"mask":"binary.png"}, {"alpha":true}, or hsv.
 HSV uses H=0..179, S/V=0..255 inclusive, without hue wrapping. Masks and alpha
-use >127. Opaque inputs without explicit selectors remain visual-only.
+use >127 (raw samples for 16-bit grayscale mask files). Source images are
+scaled to 8-bit for HSV and display. If every alpha value is above 127, the
+image remains visual-only unless you specify a selector.
 Region rectangles are normalized in each source. Landmark coordinates are
 original image pixels. Deltas are candidate minus reference. Metrics describe
 2D image features only."#;
@@ -150,7 +152,7 @@ fn extract(
                 "{label}: mask dimensions must match its source image"
             ));
         }
-        let external = external.decode()?;
+        let external = external.decode_mask()?;
         inputs.push(path);
         return Ok(Some(
             external
@@ -206,7 +208,8 @@ fn extract(
     if obj.get("alpha").is_some_and(|v| v != true) {
         return Err(format!("{label}.alpha must be true"));
     }
-    if obj.is_empty() && img.pixels().par_iter().all(|p| p[3] == 255) {
+    // An inferred mask covering the whole frame would score the canvas edges.
+    if obj.is_empty() && img.pixels().par_iter().all(|p| p[3] > 127) {
         return Ok(None);
     }
     Ok(Some(
@@ -347,7 +350,7 @@ fn compare(mut args: Options) -> Result<String> {
             "Bboxes are half-open [x0,y0,x1,y1]. Centroid deltas are candidate minus reference.",
             "Counts describe segmented 2D components/holes, not verified mesh features.",
             "Segmentation, camera, lighting and occlusion can affect measurements.",
-            "Opaque inputs without explicit masks/HSV remain visual-only; no fabricated scores."
+            "Without an explicit selector, images with alpha above 127 everywhere are visual-only."
         ],
         "raw":raw,"regions":[],"landmarks":points,
         "alignment":{"requested":if args.align{"bbox"}else{"none"},"applied":matrix.is_some(),"candidate_affine_2x3":matrix,

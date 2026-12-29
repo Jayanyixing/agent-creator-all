@@ -132,6 +132,13 @@ fn cache() -> &'static Mutex<LruCache> {
 }
 
 fn file_signature(path: &Path) -> Result<CacheKey, DxfLoadError> {
+    let raw = path.to_string_lossy();
+    if crate::accore::is_dir_like_path(&raw) {
+        return Err(DxfLoadError::simple(format!(
+            "Expected a regular DXF file: {}",
+            path.display()
+        )));
+    }
     let canonical = fs::canonicalize(path)
         .map_err(|e| DxfLoadError::simple(format!("cannot read {}: {e}", path.display())))?;
     let meta = fs::metadata(&canonical)
@@ -156,6 +163,13 @@ where
     F: FnMut(&Path, usize),
 {
     for attempt in 0..2 {
+        let raw = path.to_string_lossy();
+        if crate::accore::is_dir_like_path(&raw) {
+            return Err(DxfLoadError::simple(format!(
+                "Expected a regular DXF file: {}",
+                path.display()
+            )));
+        }
         let canonical = fs::canonicalize(path)
             .map_err(|e| DxfLoadError::simple(format!("cannot read {}: {e}", path.display())))?;
         let mut file = fs::OpenOptions::new()
@@ -649,6 +663,7 @@ fn accumulate_entity_bbox(
         }
         EntityKind::Dimension {
             block_name,
+            insert,
             defpoint,
             text_midpoint,
             defpoint2,
@@ -656,70 +671,58 @@ fn accumulate_entity_bbox(
             ..
         } => {
             if !block_name.is_empty() {
-                if let Some(blk) = doc.find_block(block_name) {
+                if let Some(blk) = doc
+                    .find_block(block_name)
+                    .filter(|b| !b.entities.is_empty())
+                {
+                    let frame = ocs_tf.dimension_block(ocs_z, *text_midpoint, *insert);
                     if expansion.enter(&blk.name) {
                         for child in &blk.entities {
                             if !expansion.take(child) {
                                 break;
                             }
-                            accumulate_entity_bbox(doc, child, xform, z_vec, bbox, expansion);
+                            accumulate_entity_bbox(doc, child, frame, ocs_z, bbox, expansion);
                         }
                         expansion.leave();
                     }
                     return;
                 }
             }
-            bbox.expand(xform.apply(defpoint.xy()));
-            bbox.expand(xform.apply(text_midpoint.xy()));
+            expansion.partial(
+                ent,
+                "missing dimension graphics block, definition points only",
+            );
+            bbox.expand(xform.project_point(z_vec, *defpoint));
+            bbox.expand(ocs_tf.project_point(ocs_z, *text_midpoint));
             if let Some(p2) = defpoint2 {
-                bbox.expand(xform.apply(p2.xy()));
+                bbox.expand(xform.project_point(z_vec, *p2));
             }
             if let Some(p3) = defpoint3 {
-                bbox.expand(xform.apply(p3.xy()));
+                bbox.expand(xform.project_point(z_vec, *p3));
             }
         }
-        EntityKind::Text(td) => {
-            let pt = match td.align {
-                Some(a) if td.halign != 0 || td.valign != 0 => a,
-                _ => td.insert,
-            };
-            let ocs_tf = ocs_tf.at_height(ocs_z, pt.z);
-            let p0 = ocs_tf.apply(pt.xy());
-            bbox.expand(p0);
-            let h = td.height.abs().max(0.0);
-            let approx_w = (td.text.chars().count() as f64) * h * 0.65 * td.width_factor.abs();
-            let rad = td.rotation_deg.to_radians();
-            let (s, c) = rad.sin_cos();
-            let p1 = ocs_tf.apply(Point2::new(
-                pt.x + approx_w * c - h * s,
-                pt.y + approx_w * s + h * c,
-            ));
-            bbox.expand(p1);
-        }
-        EntityKind::MText { .. } if ent.common.dxftype == "ATTRIB" => {
-            if let Some(label) =
-                crate::render::scene::project_mtext(ent, xform, z_vec, [0; 3], expansion)
-            {
-                bbox.expand_iter(crate::render::scene::text_bbox_corners(&label));
-            }
-        }
-        EntityKind::MText {
-            text,
-            insert,
-            height,
-            ref_width,
-            ..
-        } => {
-            let xform = xform.at_height(z_vec, insert.z);
-            let p0 = xform.apply(insert.xy());
-            bbox.expand(p0);
-            let h = height.abs().max(0.0);
-            let w = if *ref_width > 0.0 {
-                *ref_width
+        EntityKind::Text(_) | EntityKind::MText { .. } => {
+            use crate::render::scene::{project_mtext, project_text, text_bbox_corners};
+            let label = if matches!(ent.kind, EntityKind::Text(_)) {
+                project_text(ent, ocs_tf, ocs_z, [0; 3], expansion)
             } else {
-                (text.chars().count().min(40) as f64) * h * 0.6
+                project_mtext(ent, xform, z_vec, [0; 3], expansion)
             };
-            bbox.expand(xform.apply(Point2::new(insert.x + w, insert.y - h)));
+            if let Some(label) = label {
+                bbox.expand_iter(text_bbox_corners(&label));
+            }
+        }
+        EntityKind::AttDef { constant, content } => {
+            if !expansion.in_block() || *constant {
+                use crate::render::scene::{project_text, text_bbox_corners};
+                let inner_ent = Entity {
+                    common: ent.common.clone(),
+                    kind: (**content).clone(),
+                };
+                if let Some(label) = project_text(&inner_ent, ocs_tf, ocs_z, [0; 3], expansion) {
+                    bbox.expand_iter(text_bbox_corners(&label));
+                }
+            }
         }
         EntityKind::MultiLeader {
             lines,
@@ -889,7 +892,12 @@ fn sorted_counts_map(counts: HashMap<String, usize>) -> Value {
 }
 
 fn round3(v: f64) -> f64 {
-    (v * 1000.0).round() / 1000.0
+    let scaled = v * 1000.0;
+    if scaled.is_finite() {
+        scaled.round() / 1000.0
+    } else {
+        v
+    }
 }
 
 /// Produce the complete `drawing_summary` JSON response matching `drawings.py`.
@@ -1034,14 +1042,34 @@ pub fn summary(
             let min_y = round3(bbox.min_y);
             let max_x = round3(bbox.max_x);
             let max_y = round3(bbox.max_y);
-            out.insert(
-                "extents".into(),
-                json!({
-                    "min": [min_x, min_y],
-                    "max": [max_x, max_y],
-                    "size": [round3(max_x - min_x), round3(max_y - min_y)],
-                }),
-            );
+            let size_x = max_x - min_x;
+            let size_y = max_y - min_y;
+            if min_x.is_finite()
+                && min_y.is_finite()
+                && max_x.is_finite()
+                && max_y.is_finite()
+                && size_x.is_finite()
+                && size_y.is_finite()
+            {
+                out.insert(
+                    "extents".into(),
+                    json!({
+                        "min": [min_x, min_y],
+                        "max": [max_x, max_y],
+                        "size": [round3(size_x), round3(size_y)],
+                    }),
+                );
+            } else {
+                out.insert("incomplete".into(), json!(true));
+                let mut warns = out
+                    .get("warnings")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                warns.push(json!("ModelSpace coordinate span overflows finite bounds"));
+                out.insert("warnings".into(), Value::Array(warns));
+                out.insert("extents".into(), Value::Null);
+            }
         } else {
             out.insert("extents".into(), Value::Null);
         }

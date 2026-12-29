@@ -140,13 +140,37 @@ impl Desktop {
                         return Err("Missing path.".into());
                     }
                 } else {
-                    let path = std::path::Path::new(file);
-                    if !path.is_absolute() {
+                    if file.ends_with('/')
+                        || file.ends_with("/.")
+                        || file.ends_with("/..")
+                        || matches!(file, "." | "..")
+                    {
+                        return Err(format!("Output path is a directory: {file}"));
+                    }
+                    let raw_path = std::path::Path::new(file);
+                    if !raw_path.is_absolute() {
                         return Err(format!("path must be absolute, got: {file}"));
                     }
-                    if linked_output(path)? || (path.exists() && !overwrite) {
-                        return Err(format!("{file} already exists: choose a different file or allow overwrite=true for a regular file."));
+                    let leaf = raw_path
+                        .file_name()
+                        .ok_or_else(|| format!("Output path has no filename: {file}"))?;
+                    let parent = raw_path
+                        .parent()
+                        .ok_or_else(|| format!("Invalid output path: {file}"))?;
+                    let resolved = crate::headless::normalize_path_best_effort(parent).join(leaf);
+                    if resolved.symlink_metadata().is_ok_and(|m| m.is_dir()) || resolved.is_dir() {
+                        return Err(format!(
+                            "Output path is an existing directory: {}",
+                            resolved.display()
+                        ));
                     }
+                    if linked_output(&resolved)? || (resolved.exists() && !overwrite) {
+                        return Err(format!(
+                            "{} already exists: choose a different file or allow overwrite=true for a regular file.",
+                            resolved.display()
+                        ));
+                    }
+                    args["path"] = json!(resolved.to_string_lossy());
                 }
                 Ok(text(self.bridge.call(name, args)?))
             }

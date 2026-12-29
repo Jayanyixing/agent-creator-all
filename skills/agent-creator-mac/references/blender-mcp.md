@@ -20,6 +20,8 @@ uv run "$skill_dir/scripts/blender_mcp_addon.py" --version 5.3
 uv run "$skill_dir/scripts/blender_mcp_addon.py" --version 5.3 --apply
 ```
 
+如果预演显示 `requires_shared_target=true`，先核对 `resolved_file` 与 `affected_profiles`，避免误改其他 Blender 版本。确定需同步这个共享文件时，在 `--apply` 后附加 `--shared-target "预演返回的实际路径"`。
+
 第一条只检查文件，退出 0 表示内容匹配，3 表示需要核对。`--apply` 从已固定版本的 Python 包读取插件，保存旧文件后替换该版本的 `blender_mcp.py`，将两个默认端口改为 9877。备份位置见 JSON 的 `backup`。不覆盖 Blender 偏好设置。自定义过插件时先对比本地补丁。已有场景可能单独保存端口，仍需核对实际监听地址。
 
 在 Blender 中启用 MCP for Blender，确认 N 面板端口 9877。客户端按[注册示例](client-setup.md#mcp-注册)使用 `uvx mcp-for-blender@2.5.2 --port 9877` 和 `BLENDER_PORT=9877`。重开客户端会话后检查 `protocol_version` 和 `expected_protocol_version` 一致，再读场景。离线时区分未打开 Blender、端口占用、插件未启用和协议不符。升级时同步更新包版本、检查脚本和客户端，重新测试。回退时配套恢复服务端版本及插件备份。

@@ -84,15 +84,20 @@ OBJ 导出检测到循环或超出深度上限时停止发布。可先在副本�
 | 精确定位相机或特写聚焦构件 | `set_camera` | 支持 `eye`+`target`+`fov` 或 `zoom_to_ids`+`direction` |
 | 批量显隐标签 / 独显标签 / 隐显实体 | `set_visibility` | 支持 `solo_tags`、`show_tags`、`hide_tags`、`hide_ids` |
 | 读写地理位置、真北与日照时刻 | `set_shadow_info` | 正确处理 SketchUp UTC 太阳钟偏移，直接返回太阳高度角与方位角 |
-| **一次调用批量多视角审图/出序列图** | `capture_views` | 1–8 视角合并单次往返，默认 JPEG 提速省 token，支持单视角临时标签/阴影覆写并自动无损还原视口 |
+| **一次调用批量多视角审图/出序列图** | `capture_views` | 1–8 视角合并单次往返，默认 JPEG 提速省 token，支持临时标签和阴影设置。混用场景、当前视图和构件特写时，每张从原视图开始。可通过回执 `restored` 核对活动场景是否恢复 |
 | 材质贴图、透明度、强制清子面材质 | `edit_material` | 支持 `alpha`、`texture_path`、`texture_width_mm` 与 `clear_inner_face_materials: true` |
 | 反面修复、阵列/镜像复制、炸开、无弹窗导 CAD | `fix_geometry` | `orient_faces` 闭环修复反面实体；`import_file` 自动关摘要弹窗并预警大坐标 |
-| 模型体检与清理 | `check_model` / `purge_unused` | 交付前必跑，定位未编组裸面、裸面挂标签、反面实体、重叠重复件与超大贴图 |
+| 模型体检 | `check_model` | 只读检查当前桌面模型的未编组裸面、裸面挂标签、反面实体、重叠件与超大贴图。先核对活动路径。 |
+| 清理未使用资源 | `purge_unused` | 会删除未使用的组件定义、材质和标签。仅在本轮允许清理时使用，保留后续编辑要用的资源。 |
 | 安全保存与旧版 SKP 交付 | `save_model` / `skp_headless_save_version` | 自动建父目录、校验落盘字节数并回读 `.skp` 头版本；支持 `"2021"` / `"2020"` / `"2018"` 等 |
 | 导出效果图底图 | `capture_views` / `export_png` | 按[渲染路线](pipeline-handoff.md#渲染路线)选择图生图或三维流程，定稿先锁定机位和方案几何。 |
 | 导出三维渲染包 | `skp_headless_export_obj` / `export_for_render` | 磁盘定稿用无头导出，未保存修改走桌面。核对 OBJ、材质、相机、灯光和日光文件。两种导出在 `overwrite=true` 时会同步移除明确设为 `false` 的 `export_cameras`、`export_lights`、`export_sun` 对应的同名 JSON。发布失败时一起回滚。 |
 
 ---
+
+构件特写会叠加嵌套实例的变换。一个实体 ID 在多个位置出现时，默认合并取景，回执中的 `shared_placements` 列出对应的放置数量。若只想看其中一个，可指定上级实例、用明确的 `eye` 和 `target`，或用 Ruby 沿实例路径定位。出现 `conservative_bounds` 时，范围包含了大量不同朝向或缩放的实例，宜用于总览，精确尺寸另行核对。截图回执的宽高来自实际图像。
+
+日照时间 `time_iso` 和 `shadow_time_iso` 按输入的当地钟面时间取值，可写到分钟或秒。日期必须有效。时区后缀不会再次换算时刻，时区与夏令时分别由 `tz_offset` 和 `daylight_savings` 控制。
 
 ## 5. 建筑分析图在 SketchUp 中的操作规程
 
@@ -118,7 +123,7 @@ OBJ 导出检测到循环或超出深度上限时停止发布。可先在副本�
 4. **`z = 0` 平面法线默认朝 `-Z`**：在地面绘制闭合面后 `pushpull` 前必须判断 `face.reverse! if face.normal.z < 0`，否则会往下挤出反面实体。
 5. **编辑上下文陷阱**：用户双击进入某群组时，`model.active_entities` 不是顶层且坐标处于局部坐标系（需 `model.edit_transform`）。写脚本前核对 `active_edit_path`。
 6. **macOS 中文名 NFD/NFC 陷阱**：`model.layers["名称"]` / `model.materials["名称"]` 为精确字节匹配，查找已有名称请按 `.unicode_normalize(:nfc)` 比较。
-7. **组材质被子面遮盖**：SketchUp 中面级材质优先级高于组材质；给整组换材质无效时，用 `edit_material(..., clear_inner_face_materials: true)` 清理子面材质后再赋组材质。
+7. **组材质与共享组件**。面级材质优先。先用 `inspect_entity` 查看子面和实例数。要让子面继承指定组的材质，可用 `edit_material(..., clear_inner_face_materials: true)`。工具递归清理正面，`back_too: true` 同时清理背面，按需隔离与未选实例共享的定义。若目标本身在重复的父组件内，先将目标所在的父级路径逐层设为唯一，再重新读取子实体 ID。检查选中与未选实例。改同名材质的颜色、透明度或贴图会影响全部引用处。局部改色可另建材质，复用旧材质且要保留原属性时传 `update_existing: false`。
 8. **太阳钟时间（`ShadowTime`）陷阱**：SketchUp 将**当地太阳时**装在 `Time` 的 **UTC 字段**中（如北京时间 14:35 存为 `14:35 UTC`）。读取请用 `.utc`，写入请用 `Time.utc(y, m, d, hh, mm, ss)`，或直接使用 `set_shadow_info`。
 9. **新建组件避坑**：在群组内建形再调用 `group.to_component`，不要向裸 `definitions.add` 填几何（易触发 deleted Entities 异常）；`add_faces_from_mesh` 须传三角形并手动柔化边线。
 
@@ -129,7 +134,7 @@ OBJ 导出检测到循环或超出深度上限时停止发布。可先在副本�
 正式交付可编辑 `.skp` 时按以下四级核验。只做盘点、局部研究或方案探索时，按任务核对所用数据和受影响部分。
 
 - **L1 执行回执**。核对 `ok`、`bounds_mm` 和预期位置。写入结果不明先回读，确认改错且可以安全撤销时才撤销。不要盲目重放或连续撤销。
-- **L2 模型健康（必跑 `check_model`）**：
+- **L2 模型健康**。桌面建模用 `check_model`。仅转存磁盘版本时，可对照转存前后的无头盘点、层级和关键尺寸核查，不必切换桌面模型。
   - 核查并清零本轮引入的 `raw_top_faces`（顶层裸面）、`raw_tagged`（原始边面挂标签）、`inside_out`（反面实体，可用 `fix_geometry(action="orient_faces")` 修正）、`duplicates`（同位重叠件）；
   - 复核 `mixed_orientation`、`heavy_textures`、`untagged_geometry`；正式交付前按需执行 `purge_unused` 瘦身。
   - 若为室内精装/算量任务，加跑 `check_design` 与 `interior_takeoff` 核对净高、门宽、碰撞与房面积差。

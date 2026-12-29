@@ -68,7 +68,7 @@ Probe pixels use a top-left origin and continuous image-edge coordinates, `x=ndc
 
 ## Compare a reference and a render
 
-Use `ac-tools img-compare` directly or the Python 3 wrapper with the same arguments. The wrapper looks for an executable in `AC_TOOLS_BIN`, then `~/.local/bin/ac-tools`, then `rust/ac-tools/dist/ac-tools` under the parent skill. It needs only the Python standard library. The native command reads PNG, JPEG, BMP, GIF, TIFF and WebP. Each source, external mask and actual output canvas must be at most 65,535 pixels per side and 100 million pixels in area. For a comparison of width W and height H, the overlay measures W × (H + 24) and the contact sheet measures (2W + 8) × (H + 48). Both must fit independently, including when no resize is requested. These checks run before full image decoding. A larger candidate can use `--fit reference` when it meets the source limits and both outputs at reference size fit. The per-image decoder budget is 1 GiB to accommodate 16-bit RGBA inputs. Actual memory use depends on the input, masks and parallel processing.
+Use `ac-tools img-compare` directly or the Python 3 wrapper with the same arguments. The wrapper looks for an executable in `AC_TOOLS_BIN`, then `~/.local/bin/ac-tools`, then `rust/ac-tools/dist/ac-tools` under the parent skill. It needs only the Python standard library. 16-bit grayscale source images are mapped to the full 8-bit range for the preview and HSV selectors. A separate 16-bit grayscale mask retains the earlier Pillow rule of testing its original sample values against 127. The native command reads PNG, JPEG, BMP, GIF, TIFF and WebP. Each source, external mask and actual output canvas must be at most 65,535 pixels per side and 100 million pixels in area. For a comparison of width W and height H, the overlay measures W × (H + 24) and the contact sheet measures (2W + 8) × (H + 48). Both must fit independently, including when no resize is requested. These checks run before full image decoding. A larger candidate can use `--fit reference` when it meets the source limits and both outputs at reference size fit. The per-image decoder budget is 1 GiB to accommodate 16-bit RGBA inputs. Actual memory use depends on the input, masks and parallel processing.
 
 ```sh
 python3 "$WORKBENCH/scripts/compare.py" \
@@ -76,7 +76,7 @@ python3 "$WORKBENCH/scripts/compare.py" \
   --out review/compare-01
 ```
 
-This works without annotations: meaningful alpha is used when available; opaque images produce a **visual-only** comparison with unavailable metrics as `null`. A mask for only one side cannot score the pair. To measure opaque references, supply an explicit selector for each side that needs one:
+Automatic selection uses alpha when it separates the subject from the background. If all pixels have alpha above 127, the comparison stays **visual-only** and unavailable metrics are `null`. A mask for only one side cannot score the pair. To measure opaque references, supply an explicit selector for each side that needs one:
 
 ```json
 {

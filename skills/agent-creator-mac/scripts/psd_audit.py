@@ -30,10 +30,12 @@ def _find_ac_tools() -> Path | None:
     if os.environ.get("AC_TOOLS_DISABLE") == "1":
         return None
     env_bin = os.environ.get("AC_TOOLS_BIN")
-    if env_bin:
-        p = Path(env_bin)
-        if p.is_file() and os.access(str(p), os.X_OK):
-            return p
+    if env_bin is not None:
+        raw = env_bin.strip()
+        p = Path(env_bin).expanduser()
+        if not raw or raw.endswith(("/", os.sep, "/.", "/..")) or raw in (".", "..") or not (p.is_file() and os.access(str(p), os.X_OK)):
+            raise RuntimeError(f"AC_TOOLS_BIN is not an executable file: {env_bin!r}")
+        return p
     # All clients share one installation. Prefer it over stale per-client builds.
     for candidate in (Path.home() / ".local/bin/ac-tools",
                       Path(__file__).resolve().parents[1] / "rust/ac-tools/dist/ac-tools"):
@@ -43,7 +45,11 @@ def _find_ac_tools() -> Path | None:
 
 
 def _dispatch_ac_tools(argv: list[str]) -> int | None:
-    bin_path = _find_ac_tools()
+    try:
+        bin_path = _find_ac_tools()
+    except RuntimeError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 2
     if bin_path is None:
         return None
     if sys.stdout is sys.__stdout__ and sys.stderr is sys.__stderr__:
@@ -71,12 +77,21 @@ MIN_LAYERS = 8
 MIN_GROUPS = 3
 
 
-def walk(container, depth=0, path=""):
+def walk(container, depth=0, path="", parent_zero_fill_hidden=False, parent_zero_fill_styled=False, parent_clipped_hidden=False):
+    active_base = None
     for layer in container:
         p = f"{path}/{layer.name}" if path else layer.name
-        yield layer, depth, p
+        is_clipped = bool(getattr(layer, "clipping", False))
+        if not is_clipped:
+            active_base = layer
+        zero_fill = getattr(layer, "fill_opacity", 255) == 0
+        styled = zero_fill and has_enabled_style(layer)
+        eff_zero_fill_hidden = parent_zero_fill_hidden or (zero_fill and not styled)
+        eff_zero_fill_styled = parent_zero_fill_styled or styled
+        eff_clipped_hidden = parent_clipped_hidden or (is_clipped and clipping_base_unusable(active_base))
+        yield layer, depth, p, eff_zero_fill_hidden, eff_zero_fill_styled, eff_clipped_hidden
         if layer.is_group():
-            yield from walk(layer, depth + 1, p)
+            yield from walk(layer, depth + 1, p, eff_zero_fill_hidden, eff_zero_fill_styled, eff_clipped_hidden)
 
 
 def text_lines(text):
@@ -91,6 +106,43 @@ def has_zero_opacity(layer):
         if getattr(layer, "opacity", 255) == 0:
             return True
         layer = getattr(layer, "parent", None)
+    return False
+
+
+def group_has_visible_content(group):
+    active_base = None
+    for child in group:
+        is_clipped = bool(getattr(child, "clipping", False))
+        if not is_clipped:
+            active_base = child
+        if not getattr(child, "visible", True) or getattr(child, "opacity", 255) == 0:
+            continue
+        if getattr(child, "fill_opacity", 255) == 0 and not has_enabled_style(child):
+            continue
+        if is_clipped and clipping_base_unusable(active_base):
+            continue
+        if child.is_group():
+            if group_has_visible_content(child):
+                return True
+        elif child.kind in ("pixel", "type", "smartobject"):
+            if child.width > 0 and child.height > 0:
+                return True
+        else:
+            return True
+    return False
+
+
+def clipping_base_unusable(base):
+    if base is None:
+        return True
+    if not getattr(base, "visible", True) or getattr(base, "opacity", 255) == 0:
+        return True
+    if getattr(base, "fill_opacity", 255) == 0 and not has_enabled_style(base):
+        return True
+    if base.is_group():
+        return not group_has_visible_content(base)
+    if base.kind in ("pixel", "type", "smartobject"):
+        return base.width <= 0 or base.height <= 0
     return False
 
 
@@ -122,9 +174,22 @@ def validate_image_data(psd):
         table = rows * entry.size
         if len(data) < table:
             raise ValueError("Truncated RLE scanline table")
-        size = sum(n for n, in entry.iter_unpack(data[:table]))
-        if not size or size > len(data) - table:
-            raise ValueError("Invalid or truncated RLE Image Data")
+        row_bytes = (header.width * header.depth + 7) // 8
+        pos = table
+        for (size,) in entry.iter_unpack(data[:table]):
+            end = pos + size
+            if end > len(data):
+                raise ValueError("Truncated RLE Image Data")
+            decoded = 0
+            while pos < end:
+                control = data[pos]
+                pos += 1
+                if control == 128:  # PackBits no-op
+                    continue
+                decoded += control + 1 if control < 128 else 257 - control
+                pos += control + 1 if control < 128 else 1
+            if pos != end or decoded != row_bytes:
+                raise ValueError("Invalid RLE Image Data: incomplete or oversized scanline")
     elif compression in (2, 3):
         decoder = zlib.decompressobj()
         total = 0
@@ -148,7 +213,7 @@ def validate_image_data(psd):
 
 def has_enabled_style(layer):
     """Use the same effect precedence on both old and new psd-tools."""
-    from psd_tools.psd.descriptor import Descriptor, List
+    from psd_tools.psd.descriptor import Descriptor, Double, Integer, List, UnitFloat
 
     for tag in (b"lfx2", b"lmfx", b"lfxs"):
         block = layer.tagged_blocks.get_data(tag)
@@ -170,6 +235,11 @@ def has_enabled_style(layer):
             continue
         for item in value if isinstance(value, List) else (value,):
             if isinstance(item, Descriptor) and item.classID in styles and item.get(b"enab"):
+                # A transparent gradient stop does not disable its parent effect.
+                opacity = item.get(b"Opct")
+                if isinstance(opacity, (Double, Integer, UnitFloat)) and opacity == 0:
+                    if not isinstance(opacity, UnitFloat) or opacity.unit == b"#Prc":
+                        continue
                 return True
     return False
 
@@ -197,10 +267,10 @@ def audit(path, expected_text=None, strict_structure=False):
     independent_layers = 0
     hidden_text, empty_text, unreadable_text = [], [], []
     zero_bounds_text, off_canvas_text = [], []
-    zero_fill_text, styled_text = [], []
+    zero_fill_text, clipped_text, styled_text = [], [], []
     available_text = Counter()
 
-    for layer, _depth, p in walk(psd):
+    for layer, _depth, p, eff_zero_fill_hidden, eff_zero_fill_styled, eff_clipped_hidden in walk(psd):
         if layer.is_group():
             c["groups"] += 1
             groups.append((id(layer), p))
@@ -225,14 +295,16 @@ def audit(path, expected_text=None, strict_structure=False):
                     empty_text.append(p)
                 elif not layer.is_visible() or has_zero_opacity(layer):
                     hidden_text.append(p)
-                elif getattr(layer, "fill_opacity", 255) == 0 and not has_enabled_style(layer):
+                elif eff_zero_fill_hidden:
                     zero_fill_text.append(p)
+                elif eff_clipped_hidden:
+                    clipped_text.append(p)
                 elif layer.width <= 0 or layer.height <= 0:
                     zero_bounds_text.append(p)
                 elif layer.right <= 0 or layer.bottom <= 0 or layer.left >= psd.width or layer.top >= psd.height:
                     off_canvas_text.append(p)
                 else:
-                    if getattr(layer, "fill_opacity", 255) == 0:
+                    if eff_zero_fill_styled:
                         styled_text.append(p)
                     available_text.update(lines)
         elif kind == "smartobject":
@@ -253,7 +325,7 @@ def audit(path, expected_text=None, strict_structure=False):
             generative_default_named.append(p)
         elif GENERATIVE_RE.search(layer.name):
             generative.append(p)
-        if kind == "pixel" and (layer.width == 0 or layer.height == 0):
+        if kind == "pixel" and (layer.width <= 0 or layer.height <= 0):
             empty.append(p)
 
     only_background = c["layers"] <= 1 and c["groups"] == 0
@@ -288,7 +360,9 @@ def audit(path, expected_text=None, strict_structure=False):
     if hidden_text:
         report["warn"].append(f"文字图层或上级组已隐藏或透明度为零 {len(hidden_text)} 处：{hidden_text[:10]}")
     if zero_fill_text:
-        report["warn"].append(f"文字填充为零且无效果 {len(zero_fill_text)} 处，未计入覆盖核对：{zero_fill_text[:10]}")
+        report["warn"].append(f"文字填充为零且无可见效果 {len(zero_fill_text)} 处，未计入覆盖核对：{zero_fill_text[:10]}")
+    if clipped_text:
+        report["warn"].append(f"文字图层被裁切到隐藏、零透明度或空底图 {len(clipped_text)} 处，未计入覆盖核对：{clipped_text[:10]}")
     if styled_text:
         report["warn"].append(f"文字填充为零但含图层效果，请在 Photoshop 核实可见性 {len(styled_text)} 处：{styled_text[:10]}")
     if zero_bounds_text:

@@ -9,6 +9,8 @@ import json
 import os
 import re
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -19,10 +21,12 @@ def _find_ac_tools() -> Path | None:
     if os.environ.get("AC_TOOLS_DISABLE") == "1":
         return None
     env_bin = os.environ.get("AC_TOOLS_BIN")
-    if env_bin:
-        p = Path(env_bin)
-        if p.is_file() and os.access(str(p), os.X_OK):
-            return p
+    if env_bin is not None:
+        raw = env_bin.strip()
+        p = Path(env_bin).expanduser()
+        if not raw or raw.endswith(("/", os.sep, "/.", "/..")) or raw in (".", "..") or not (p.is_file() and os.access(str(p), os.X_OK)):
+            raise RuntimeError(f"AC_TOOLS_BIN is not an executable file: {env_bin!r}")
+        return p
     # All clients share one installation. Prefer it over stale per-client builds.
     for candidate in (Path.home() / ".local/bin/ac-tools",
                       Path(__file__).resolve().parents[1] / "rust/ac-tools/dist/ac-tools"):
@@ -32,7 +36,12 @@ def _find_ac_tools() -> Path | None:
 
 
 def _dispatch_ac_tools(argv: list[str]) -> int | None:
-    bin_path = _find_ac_tools()
+    try:
+        bin_path = _find_ac_tools()
+    except RuntimeError as exc:
+        print(json.dumps({"status": "error", "reason": str(exc)}, ensure_ascii=False, indent=2))
+        sys.stderr.write(f"{exc}\n")
+        return 2
     if bin_path is None:
         return None
     if sys.stdout is sys.__stdout__ and sys.stderr is sys.__stderr__:
@@ -70,7 +79,7 @@ def run_console(console: str, drawing: Path, script: Path, workdir: Path, readon
     cmd = [console, "/i", str(drawing), "/s", str(script)]
     if readonly:
         cmd.append("/readonly")
-    proc = subprocess.run(
+    with subprocess.Popen(
         cmd,
         cwd=str(workdir),
         stdin=subprocess.DEVNULL,
@@ -79,12 +88,25 @@ def run_console(console: str, drawing: Path, script: Path, workdir: Path, readon
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=timeout,
-    )
-    if proc.returncode != 0:
-        tail = proc.stdout[-800:] if proc.stdout else "(no output)"
-        raise RuntimeError(f"AcCoreConsole failed (rc={proc.returncode}):\n{tail}")
-    return proc.stdout
+        start_new_session=os.name == "posix",
+    ) as proc:
+        try:
+            output, _ = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # An exited but unreaped console can still have helpers writing
+            # to its inherited pipes. Signal the isolated group before wait.
+            if os.name == "posix" and proc.returncode is None and proc.pid > 1 and proc.pid != os.getpgrp():
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+            else:
+                proc.kill()
+            raise
+        if proc.returncode != 0:
+            tail = output[-800:] if output else "(no output)"
+            raise RuntimeError(f"AcCoreConsole failed (rc={proc.returncode}):\n{tail}")
+        return output
 
 
 # Leading/trailing newlines separate values from the command echoed by AutoCAD.
@@ -113,6 +135,20 @@ def readback(output: str) -> dict:
     return dict(counts, layouts=layouts)
 
 
+def _stage_siblings(src: Path, dst: Path, work: Path) -> None:
+    """Expose sibling data files for both passes without copying entire projects."""
+    excluded = [src.stat()]
+    if dst.exists():
+        excluded.append(dst.stat())
+    for path in src.parent.iterdir():
+        if (path.name.startswith(".") or path.name.lower() in {"in.dxf", "out.dwg"}
+                or path.suffix.lower() not in {".dwg", ".dxf", ".ctb", ".stb"}):
+            continue
+        meta = path.lstat()
+        if stat.S_ISREG(meta.st_mode) and not any(os.path.samestat(meta, m) for m in excluded):
+            (work / path.name).symlink_to(path)
+
+
 class VersionMismatch(RuntimeError):
     def __init__(self, version, expected, actual):
         self.fields = dict(requested_version=version, expected_magic=expected.decode("ascii"),
@@ -120,8 +156,18 @@ class VersionMismatch(RuntimeError):
         super().__init__(f"DWG version mismatch: expected {expected!r}, got {actual!r}")
 
 
-def dxf_to_dwg(src_dxf: Path, dst_dwg: Path, version: str = "2018", verify: bool = True, timeout: int = 120) -> dict:
+def _is_dir_like(raw: str) -> bool:
+    return not raw or raw.endswith(("/", os.sep, "/.", "/..")) or raw in (".", "..")
+
+
+def dxf_to_dwg(src_dxf: Path | str, dst_dwg: Path | str, version: str = "2018", verify: bool = True, timeout: int = 120) -> dict:
     """Convert src_dxf to native DWG atomically using isolated temp staging."""
+    if isinstance(src_dxf, str) and _is_dir_like(src_dxf):
+        raise IsADirectoryError(src_dxf)
+    if isinstance(dst_dwg, str) and _is_dir_like(dst_dwg):
+        raise IsADirectoryError(dst_dwg)
+    src_dxf = Path(src_dxf)
+    dst_dwg = Path(dst_dwg)
     if dst_dwg.suffix.lower() != ".dwg":
         raise ValueError(f"Expected a .dwg output path: {dst_dwg}")
     src_dxf = src_dxf.expanduser().resolve()
@@ -149,6 +195,7 @@ def dxf_to_dwg(src_dxf: Path, dst_dwg: Path, version: str = "2018", verify: bool
         tmp_out = tmp_dir / "out.dwg"
         save_scr = tmp_dir / "save.scr"
         shutil.copy2(src_dxf, tmp_in)
+        _stage_siblings(src_dxf, dst_dwg, tmp_dir)
         output_literal = json.dumps(tmp_out.as_posix(), ensure_ascii=False)
         save_scr.write_text((READBACK if verify else "") + f'(command "_.SAVEAS" "{version}" {output_literal})\n_.QUIT\n', encoding="utf-8")
 
@@ -191,14 +238,14 @@ def main() -> int:
     if dispatched is not None:
         return dispatched
     ap = argparse.ArgumentParser(description="Headless DXF to DWG via macOS AutoCAD AcCoreConsole.")
-    ap.add_argument("input_dxf", type=Path)
-    ap.add_argument("output_dwg", type=Path, nargs="?")
+    ap.add_argument("input_dxf")
+    ap.add_argument("output_dwg", nargs="?")
     ap.add_argument("--version", default="2018", choices=sorted(DWG_VERSIONS))
     ap.add_argument("--no-verify", action="store_true")
     ap.add_argument("--timeout", type=int, default=120)
     args = ap.parse_args()
 
-    out = args.output_dwg if args.output_dwg else args.input_dxf.with_suffix(".dwg")
+    out = args.output_dwg if args.output_dwg is not None else Path(args.input_dxf).with_suffix(".dwg")
     # Exit codes match dxf_qa.py and delivery_version.py: 0 done, 1 conversion or readback failed,
     # 2 input or environment problem. A failure never replaces an existing DWG.
     try:

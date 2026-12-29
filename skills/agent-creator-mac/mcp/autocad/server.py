@@ -359,6 +359,8 @@ def autocad_run_lisp(
             raise accore.ToolError("Unsupported drawing version")
         if not 1 <= timeout <= 3600:
             raise accore.ToolError("Invalid timeout")
+        if output_dwg and accore.is_dir_like_path(output_dwg):
+            raise accore.ToolError(f"Output path is a directory: {output_dwg}")
         _validate_output_extension(output_dwg, dwg_version)
         if readonly and output_dwg:
             raise accore.ToolError("Cannot combine readonly=True with output_dwg")
@@ -381,10 +383,12 @@ def autocad_run_lisp(
                 return {"ok": False, "error": f"Input drawing not found: {src_path}"}
             accore.write_file(in_local, src_path.read_bytes())
             if stage_siblings:
+                excl = (Path(output_dwg).expanduser(),) if output_dwg else ()
                 staged_siblings = accore.stage_siblings(
                     src_path,
                     wpath,
                     reserved_names={in_name.lower(), out_name.lower(), "job.lsp", "job.scr", "verify_readback.scr"},
+                    exclude_paths=excl,
                 )
         else:
             accore.write_file(in_local, drawings.blank_dxf_bytes("R2010"))
@@ -512,6 +516,10 @@ def autocad_convert(
     Always stages sibling files, verifies units/layouts/entity counts with a
     /readonly readback when `verify=True`, and atomically replaces `output_path`.
     """
+    if accore.is_dir_like_path(input_path):
+        return {"ok": False, "error": f"Input path is a directory: {input_path}"}
+    if accore.is_dir_like_path(output_path):
+        return {"ok": False, "error": f"Output path is a directory: {output_path}"}
     src = Path(input_path).expanduser().resolve()
     dst = Path(output_path).expanduser()
     dst = dst.parent.resolve() / dst.name
@@ -666,7 +674,9 @@ def autocad_live_run_lisp(
     Args:
         code: AutoLISP expressions (multi-line & comments supported).
         undo_group: wrap edits in ONE `_.UNDO _BEGIN ... _END` group so the user
-                    can undo the entire operation with a single Cmd+Z (default True).
+                    can undo the operation with a single Cmd+Z (default True).
+                    Ignored in fast mode. For cadmac:run, pass False with fast=False
+                    because the batch helper owns its own undo group.
         fast: True runs pure AutoLISP synchronously (~15-50ms, zero echo) for
               read-only queries & entget/entmake/ssget — do NOT call `(command ...)`
               when `fast=True`. False (default) runs in AutoCAD's real command

@@ -7,12 +7,13 @@ use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
-use std::os::unix::process::CommandExt;
+use std::os::unix::fs::{symlink, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+
+#[path = "../../console_io.rs"]
+mod console_io;
 
 const DWG_VERSIONS: &[&str] = &["R14", "2000", "2004", "2007", "2010", "2013", "2018"];
 
@@ -131,6 +132,33 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+// Both console passes use the same input directory. Link only data files,
+// never startup scripts, directories or an alias of either drawing.
+fn stage_siblings(src: &Path, dst: &Path, work: &Path) -> std::io::Result<()> {
+    let id = |m: &fs::Metadata| (m.dev(), m.ino());
+    let source = id(&src.metadata()?);
+    let previous = dst.metadata().ok().as_ref().map(id);
+    for entry in fs::read_dir(src.parent().unwrap())? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let lower = name.to_string_lossy().to_ascii_lowercase();
+        if lower.starts_with('.')
+            || matches!(lower.as_str(), "in.dxf" | "out.dwg")
+            || !matches!(
+                Path::new(&lower).extension().and_then(|s| s.to_str()),
+                Some("dwg" | "dxf" | "ctb" | "stb")
+            )
+        {
+            continue;
+        }
+        let meta = entry.metadata()?; // DirEntry does not follow symlinks.
+        if meta.is_file() && id(&meta) != source && Some(id(&meta)) != previous {
+            symlink(entry.path(), work.join(name))?;
+        }
+    }
+    Ok(())
+}
+
 fn tail_chars(s: &str, max_chars: usize) -> String {
     let chars: Vec<char> = s.chars().collect();
     if chars.len() <= max_chars {
@@ -159,85 +187,26 @@ fn run_console(
         .arg(drawing)
         .arg("/s")
         .arg(script)
-        .current_dir(workdir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .current_dir(workdir);
     if readonly {
         cmd.arg("/readonly");
     }
 
-    // Isolate child and any spawned Autodesk helpers in their own process group for clean timeout kill.
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setpgid(0, 0) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| ConvertError::Failed("OSError", e.to_string()))?;
-    let pid = child.id() as libc::pid_t;
-
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-
-    let out_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut p) = stdout_pipe {
-            let _ = p.read_to_end(&mut buf);
+    let output = console_io::run(&mut cmd, None, timeout_secs).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::TimedOut {
+            ConvertError::Failed(
+                "TimeoutExpired",
+                format!("AcCoreConsole timed out after {timeout_secs}s"),
+            )
+        } else {
+            ConvertError::Failed("OSError", err.to_string())
         }
-        buf
-    });
-    let err_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut p) = stderr_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        buf
-    });
-
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) => {
-                if start.elapsed() >= Duration::from_secs(timeout_secs) {
-                    unsafe {
-                        libc::killpg(pid, libc::SIGKILL);
-                    }
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(e) => {
-                unsafe {
-                    libc::killpg(pid, libc::SIGKILL);
-                }
-                let _ = child.wait();
-                return Err(ConvertError::Failed("OSError", e.to_string()));
-            }
-        }
-    };
-
-    let out_bytes = out_thread.join().unwrap_or_default();
-    let err_bytes = err_thread.join().unwrap_or_default();
+    })?;
+    let (status, out_bytes, err_bytes) = (output.status, output.stdout, output.stderr);
     let mut combined = String::from_utf8_lossy(&out_bytes).into_owned();
     if !err_bytes.is_empty() {
         combined.push_str(&String::from_utf8_lossy(&err_bytes));
     }
-
-    let Some(status) = status else {
-        return Err(ConvertError::Failed(
-            "TimeoutExpired",
-            format!("AcCoreConsole timed out after {timeout_secs}s"),
-        ));
-    };
 
     if !status.success() {
         let rc = status.code().unwrap_or(-1);
@@ -336,6 +305,20 @@ fn dxf_to_dwg(
     dxf_to_dwg_with_console(src_dxf, dst_dwg, version, verify, timeout, None)
 }
 
+fn expand_tilde(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if raw == "~" {
+        if let Some(h) = std::env::var_os("HOME") {
+            return PathBuf::from(h);
+        }
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(h) = std::env::var_os("HOME") {
+            return PathBuf::from(h).join(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
 fn dxf_to_dwg_with_console(
     src_dxf: &Path,
     dst_dwg: &Path,
@@ -344,6 +327,35 @@ fn dxf_to_dwg_with_console(
     timeout: u64,
     console_override: Option<&str>,
 ) -> Result<Map<String, Value>, ConvertError> {
+    let raw_src = src_dxf.to_string_lossy();
+    if raw_src.is_empty()
+        || raw_src.ends_with('/')
+        || raw_src.ends_with("/.")
+        || raw_src.ends_with("/..")
+        || matches!(raw_src.as_ref(), "." | "..")
+    {
+        return Err(ConvertError::InputOrEnv(
+            "IsADirectoryError",
+            src_dxf.display().to_string(),
+        ));
+    }
+    let raw_dst = dst_dwg.to_string_lossy();
+    if raw_dst.is_empty()
+        || raw_dst.ends_with('/')
+        || raw_dst.ends_with("/.")
+        || raw_dst.ends_with("/..")
+        || matches!(raw_dst.as_ref(), "." | "..")
+    {
+        return Err(ConvertError::InputOrEnv(
+            "IsADirectoryError",
+            dst_dwg.display().to_string(),
+        ));
+    }
+    let src_dxf = expand_tilde(src_dxf);
+    let dst_dwg = expand_tilde(dst_dwg);
+    let src_dxf = src_dxf.as_path();
+    let dst_dwg = dst_dwg.as_path();
+
     if !has_dwg_ext(dst_dwg) {
         return Err(ConvertError::InputOrEnv(
             "ValueError",
@@ -417,6 +429,8 @@ fn dxf_to_dwg_with_console(
     let save_scr = tmp_dir.join("save.scr");
 
     fs::copy(&src_resolved, &tmp_in).map_err(|e| ConvertError::Failed("OSError", e.to_string()))?;
+    stage_siblings(&src_resolved, &dst_resolved, tmp_dir)
+        .map_err(|e| ConvertError::Failed("OSError", e.to_string()))?;
     let save_body = format!(
         "{}(command \"_.SAVEAS\" \"{version}\" \"{}\")\n_.QUIT\n",
         if verify { READBACK_LISP } else { "" },
@@ -734,6 +748,7 @@ pub fn run(args: &[String]) -> u8 {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
     use tempfile::TempDir;
 
     #[test]

@@ -254,6 +254,17 @@ impl McpServer {
 
     fn handle_inspect_canvas(&mut self, args: &Map<String, Value>) -> Value {
         let res: Result<Value, String> = (|| {
+            let unknown: Vec<&str> = args
+                .keys()
+                .map(String::as_str)
+                .filter(|k| !matches!(*k, "document_id" | "feedback" | "focus_rect" | "compare"))
+                .collect();
+            if !unknown.is_empty() {
+                return Err(format!(
+                    "Unknown argument(s) for photoshop_inspect_canvas: {}",
+                    unknown.join(", ")
+                ));
+            }
             let opts = validate_options(args)?;
             if opts.feedback == FeedbackMode::Off {
                 return Err("Inspection needs a visible frame".into());
@@ -505,7 +516,30 @@ impl McpServer {
 
     fn handle_request(&mut self, msg: Value, enqueued_at: Instant) -> Option<Value> {
         let id = msg.get("id")?.clone();
-        let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        if id.is_null() {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": {
+                    "code": -32600,
+                    "message": "Invalid Request: request id must not be null"
+                }
+            }));
+        }
+        let Some(method) = msg
+            .get("method")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32600,
+                    "message": "Invalid Request: missing or non-string method"
+                }
+            }));
+        };
         let params = msg.get("params").cloned();
 
         // Pure passthrough mode (`PSMCP_VISUAL=0`): single initialize handshake, zero visual decoration.
@@ -586,12 +620,31 @@ impl McpServer {
                 }
             }
             "tools/call" => {
-                let name = params
-                    .as_ref()
-                    .and_then(|p| p.get("name"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let arguments = params.as_ref().and_then(|p| p.get("arguments")).cloned();
+                let Some(params_obj) = params.as_ref().and_then(Value::as_object) else {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32602,
+                            "message": "Invalid params: tools/call requires an object params"
+                        }
+                    }));
+                };
+                let Some(name) = params_obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32602,
+                            "message": "Invalid params: tools/call requires a non-empty string 'name'"
+                        }
+                    }));
+                };
+                let arguments = params_obj.get("arguments").cloned();
                 Ok(self.handle_tool_call(name, arguments, enqueued_at))
             }
             _ => self

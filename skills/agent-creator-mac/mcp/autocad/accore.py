@@ -18,6 +18,7 @@ import glob
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -78,10 +79,10 @@ def run(argv, timeout=180, encoding=None, cwd=None, merge_stderr=False, stdin_by
         raw_out, raw_err = proc.communicate(input=stdin_bytes, timeout=timeout)
     except subprocess.TimeoutExpired as e:
         _terminate_process_tree(proc)
-        try:
-            proc.communicate(timeout=3)
-        except Exception:
-            pass
+        proc.wait()
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe:
+                pipe.close()
         raise ToolError(f"{cmd[0]} did not finish within {timeout}s") from e
 
     out_text = (raw_out or b"").decode(enc, "replace")
@@ -90,29 +91,21 @@ def run(argv, timeout=180, encoding=None, cwd=None, merge_stderr=False, stdin_by
 
 
 def _terminate_process_tree(proc: subprocess.Popen) -> None:
-    """Kill only the spawned child process group, never Desktop AutoCAD."""
-    if proc.poll() is not None:
+    """Stop the private session before reaping its leader on a timeout."""
+    if proc.returncode is not None:
         return
-    if IS_WINDOWS:
+    # Do not poll first. A helper can inherit a pipe and outlive the leader.
+    # The unreaped leader pins the pid until after we signal its group.
+    if not IS_WINDOWS and proc.pid > 1 and proc.pid != os.getpgrp():
         try:
-            proc.kill()
-        except OSError:
-            pass
-        return
-    try:
-        pgid = os.getpgid(proc.pid)
-        os.killpg(pgid, signal.SIGTERM)
-        try:
-            proc.wait(timeout=2)
+            os.killpg(proc.pid, signal.SIGKILL)
             return
-        except subprocess.TimeoutExpired:
-            pass
-        os.killpg(pgid, signal.SIGKILL)
-    except OSError:
-        try:
-            proc.kill()
         except OSError:
             pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
 
 
 def write_file(path, data: bytes) -> int:
@@ -131,8 +124,15 @@ def read_file(path) -> bytes:
         raise ToolError(f"cannot read {path}: {e}") from e
 
 
+def is_dir_like_path(dest_path) -> bool:
+    raw = os.fspath(dest_path)
+    return not raw or raw.endswith(("/", os.sep, "/.", "/..")) or raw in (".", "..")
+
+
 def atomic_write_bytes(dest_path, data: bytes) -> dict:
     """Write bytes atomically via a temp file on the destination volume."""
+    if is_dir_like_path(dest_path):
+        raise ToolError(f"Destination is a directory: {dest_path}")
     dst = Path(dest_path).expanduser()
     dst = dst.parent.resolve() / dst.name
     if dst.is_dir():
@@ -145,17 +145,35 @@ def atomic_write_bytes(dest_path, data: bytes) -> dict:
     return {"path": str(dst), "bytes": len(data)}
 
 
-def stage_siblings(src_file: Path, wdir: Path, reserved_names: set[str]) -> list[str]:
-    """Symlink sibling files/dirs into wdir so relative XREFs, CTBs, and fonts resolve.
+_SAFE_SIBLING_EXTS = {
+    ".dwg", ".dxf", ".ctb", ".stb", ".shx", ".ttf", ".otf",
+    ".pc3", ".pmp", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".pdf",
+}
 
-    Never modifies or copies the originals; skips hidden dotfiles and reserved
-    scratch filenames (e.g. in.dwg, out.dwg, job.lsp, job.scr).
+
+def stage_siblings(
+    src_file: Path,
+    wdir: Path,
+    reserved_names: set[str],
+    exclude_paths: tuple[Path, ...] = (),
+) -> list[str]:
+    """Symlink safe regular sibling CAD assets into wdir so relative XREFs, CTBs, and fonts resolve.
+
+    Never symlinks startup scripts (.lsp/.fas/.vlx/.scr/.mnl), directories, symlinks,
+    hidden dotfiles, reserved scratch names, or aliases of src_file / excluded outputs.
     """
     staged: list[str] = []
     src_resolved = src_file.resolve()
     parent = src_resolved.parent
     if not parent.is_dir():
         return staged
+    excluded_ids: set[tuple[int, int]] = set()
+    for p in (src_resolved, *exclude_paths):
+        try:
+            st = Path(p).stat()
+            excluded_ids.add((st.st_dev, st.st_ino))
+        except OSError:
+            pass
     try:
         entries = list(parent.iterdir())
     except OSError:
@@ -165,10 +183,15 @@ def stage_siblings(src_file: Path, wdir: Path, reserved_names: set[str]) -> list
         name = entry.name
         if name.startswith(".") or name.lower() in reserved_names:
             continue
+        if entry.suffix.lower() not in _SAFE_SIBLING_EXTS:
+            continue
         try:
-            if entry.resolve() == src_resolved:
-                continue
+            lmeta = entry.lstat()
         except OSError:
+            continue
+        if not stat.S_ISREG(lmeta.st_mode):
+            continue
+        if (lmeta.st_dev, lmeta.st_ino) in excluded_ids:
             continue
         dst = wdir / name
         if dst.exists() or dst.is_symlink():

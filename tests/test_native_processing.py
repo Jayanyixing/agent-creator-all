@@ -127,6 +127,18 @@ class DesktopProcessing(unittest.TestCase):
                 self.assertTrue(dxf.read_bytes().rstrip().endswith(b"EOF"))
                 self.assertEqual(len(json.loads(data.read_text())["instances"]), 1)
 
+    def test_explicit_symbol_paths_can_use_separate_directories(self):
+        drawings = self.root / "drawings"
+        drawings.mkdir()
+        link = self.root / "chosen"
+        link.symlink_to(drawings, target_is_directory=True)
+        data = self.root / "desk.json"
+        args = dict(json_path=str(data), dxf_path=str(link / "desk.dxf"), preview=False)
+        replies, _ = exercise(self.binary, self.root, [("plan_symbols", args)])
+        self.assertFalse(replies[-1].get("isError"), replies[-1])
+        self.assertTrue((drawings / "desk.dxf").read_bytes().rstrip().endswith(b"EOF"))
+        self.assertEqual(len(json.loads(data.read_text())["instances"]), 1)
+
     def test_symbol_outputs_reject_invalid_parents_before_bridge(self):
         parent = self.root / "ordinary-file"
         parent.write_text("original")

@@ -341,6 +341,8 @@ pub struct TextData {
     pub height: f64,
     pub rotation_deg: f64,
     pub width_factor: f64,
+    /// AcDbText group 71: backwards (2) and upside down (4).
+    pub generation_flags: i32,
     pub halign: i32,
     pub valign: i32,
 }
@@ -472,6 +474,8 @@ pub enum EntityKind {
     },
     Dimension {
         block_name: String,
+        /// Group 12: OCS offset of the graphics block for cloned dimensions.
+        insert: Point3,
         defpoint: Point3,
         text_midpoint: Point3,
         defpoint2: Option<Point3>,
@@ -480,6 +484,10 @@ pub enum EntityKind {
         measurement: Option<f64>,
     },
     Text(TextData),
+    AttDef {
+        constant: bool,
+        content: Box<EntityKind>,
+    },
     MText {
         text: String,
         insert: Point3,

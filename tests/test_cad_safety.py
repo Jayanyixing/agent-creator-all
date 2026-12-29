@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -74,12 +75,12 @@ print("__CAD_LAYOUT_COUNT="+str(len(doc.layouts)))
         # Simulate an installed binary without a sibling checkout.
         binary = shutil.copy2(str(CAD_DXF_BIN), self.root / 'cad-dxf-rs')
         self.env.update(CAD_DRAWINGS_PY='')
-        for name in ('gemini', 'CODEX_HOME', 'HERMES_HOME'):
+        for name in ('gemini', 'claude', 'CODEX_HOME', 'HERMES_HOME'):
             with self.subTest(profile=name):
                 home = self.root / name
                 self.env.update(HOME=str(home), CODEX_HOME='', HERMES_HOME='')
-                root = home / '.gemini'
-                if name != 'gemini':
+                root = home / ('.'+name)
+                if name not in ('gemini', 'claude'):
                     root = home / 'custom'
                     self.env[name] = str(root)
                 worker = root / 'skills/agent-creator-mac/mcp/autocad/drawings.py'
@@ -88,6 +89,161 @@ print("__CAD_LAYOUT_COUNT="+str(len(doc.layouts)))
                 response = self.rpc([('drawing_run', dict(code='pass'))], binary=binary)[0]
                 result = json.loads(response['content'][0]['text'])
                 self.assertEqual(result.get('path'), str(worker), result)
+
+    @unittest.skipUnless(HAS_EZDXF, 'requires ezdxf')
+    def test_python_worker_dispatch_is_bounded_and_cleanup_is_complete(self):
+        import drawings
+        worker = drawings._DrawingWorker()
+        self.addCleanup(worker._kill)
+        child = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(2)"],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, bufsize=0)
+        worker._proc = child
+        report = worker.call("run", {"code": "x" * 850_000}, timeout=0.25)
+        self.assertFalse(report["ok"])
+        self.assertIn("timed out writing", report["error"])
+        self.assertIsNotNone(child.poll())
+        self.assertTrue(child.stdin.closed and child.stdout.closed and child.stderr.closed)
+
+    @unittest.skipUnless(HAS_EZDXF, 'requires ezdxf')
+    def test_worker_cleanup_never_signals_unowned_or_reaped_groups(self):
+        import drawings
+        worker = drawings._DrawingWorker()
+        with patch.object(drawings.os, 'killpg') as signal_group, \
+             patch.object(drawings.subprocess, 'Popen') as launch:
+            launch.side_effect = OSError('session creation failed')
+            self.assertFalse(worker.call('run', dict(code='pass'))['ok'])
+            worker._kill()
+            launch.side_effect = None
+            for pid, status in ((os.getpgrp(), None), (12345, 0)):
+                launch.return_value.pid = pid
+                launch.return_value.returncode = status
+                worker._ensure_started()
+                self.assertTrue(launch.call_args.kwargs['start_new_session'])
+                worker._kill()
+                worker._kill()
+            signal_group.assert_not_called()
+
+    @unittest.skipUnless(HAS_EZDXF, 'requires ezdxf')
+    def test_worker_timeout_stops_ordinary_and_term_ignoring_helpers(self):
+        import drawings
+        for native in ([False, True] if CAD_DXF_BIN else [False]):
+            with self.subTest(native=native):
+                folder = self.root / str(native)
+                folder.mkdir()
+                helper = """import pathlib, signal, sys, time
+folder = pathlib.Path(sys.argv[1])
+if sys.argv[2] == 'ignore':
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+target = folder / sys.argv[2]
+target.write_text('started')
+for _ in range(300):
+    if (folder / 'release').exists():
+        target.write_text('late write')
+        break
+    time.sleep(.02)
+"""
+                code = f"""import subprocess, sys
+children = [subprocess.Popen([sys.executable, '-c', {helper!r}, {str(folder)!r}, mode])
+            for mode in ('normal', 'ignore')]
+for child in children:
+    child.wait()
+"""
+                recover = f"""import pathlib, time
+pathlib.Path({str(folder / 'release')!r}).touch()
+time.sleep(.3)
+emit('recovered')
+"""
+                requests = [('emit(1)', 6), (code, 1), (recover, 6)]
+                if native:
+                    replies = self.rpc([('drawing_run', dict(code=c, timeout=t)) for c, t in requests])
+                    results = [json.loads(r['content'][0]['text']) for r in replies]
+                else:
+                    worker = drawings._DrawingWorker()
+                    self.addCleanup(worker._kill)
+                    results = [worker.call('run', dict(code=c), timeout=t) for c, t in requests]
+                self.assertTrue(results[0]['ok'], results)
+                self.assertIn('timed out', results[1]['error'])
+                self.assertEqual(results[2]['emitted'], ['recovered'])
+                for mode in ('normal', 'ignore'):
+                    self.assertEqual((folder / mode).read_text(), 'started', mode)
+
+    @unittest.skipUnless(HAS_EZDXF, 'requires ezdxf')
+    def test_worker_stderr_is_bounded_binary_safe_and_per_request(self):
+        import drawings
+        import ezdxf
+        for native in ([False, True] if CAD_DXF_BIN else [False]):
+            with self.subTest(native=native):
+                target = self.root / f"logs{native}.dxf"
+                batch = """import os, sys
+for ix in range(320):
+    msp.add_line((ix, 0), (ix, 100))
+    print('建筑轴线加注第', ix, '根，已完成', file=sys.stderr, flush=True)
+os.write(2, b'\\xff' * 300000 + b'previous request')
+sys.stderr.write('stale buffered message')
+emit(len(msp))
+"""
+                requests = [
+                    dict(code=batch, save_as=str(target)),
+                    dict(code="import os, sys; print('current request', file=sys.stderr, flush=True); os._exit(1)"),
+                    dict(code="import os; os.write(2, b'prefix' + b'X'*300000 + b'\\xffend'); os._exit(1)"),
+                    dict(code="emit('recovered')"),
+                ]
+                if native:
+                    replies = self.rpc([('drawing_run', dict(args, timeout=4)) for args in requests])
+                    results = [json.loads(r['content'][0]['text']) for r in replies]
+                else:
+                    worker = drawings._DrawingWorker()
+                    self.addCleanup(worker._kill)
+                    results = [worker.call('run', args, timeout=4) for args in requests]
+                batch_result, current, long_log, recovered = results
+                self.assertTrue(batch_result['ok'], batch_result)
+                self.assertEqual(batch_result['emitted'], ['320'])
+                self.assertEqual(len(ezdxf.readfile(target).modelspace()), 320)
+                self.assertFalse(current['ok'])
+                self.assertIn('current request', current['error'])
+                self.assertNotIn('previous request', current['error'])
+                self.assertNotIn('stale buffered message', current['error'])
+                self.assertFalse(long_log['ok'])
+                self.assertNotIn('prefix', long_log['error'])
+                self.assertTrue(long_log['error'].endswith('\ufffdend'), long_log)
+                self.assertLess(len(long_log['error']), 2100)
+                self.assertEqual(recovered['emitted'], ['recovered'])
+
+    @unittest.skipUnless(HAS_EZDXF, 'requires ezdxf')
+    def test_native_stdout_cannot_replace_or_shift_worker_replies(self):
+        import drawings
+        noisy = r"""import os, subprocess, sys
+subprocess.run([sys.executable, "-c", "print(12345)"], check=True)
+os.write(1, b'\xff' * 300000)
+print('首层 plan')
+emit('绘图成功')
+"""
+        failed = r"""import os
+os.write(1, b'{"ok":true}\n')
+raise ValueError('drawing failed')
+"""
+        for native in ([False, True] if CAD_DXF_BIN else [False]):
+            with self.subTest(native=native):
+                target = self.root / 'existing.dxf'
+                target.write_bytes(b'previous delivery')
+                requests = [dict(code=noisy), dict(code=failed, save_as=str(target)),
+                            dict(code="emit('third')")]
+                if native:
+                    replies = self.rpc([('drawing_run', dict(args, timeout=5)) for args in requests])
+                    results = [json.loads(r['content'][0]['text']) for r in replies]
+                else:
+                    worker = drawings._DrawingWorker()
+                    self.addCleanup(worker._kill)
+                    results = [worker.call('run', args, timeout=5) for args in requests]
+                first, second, third = results
+                self.assertTrue(first['ok'], first)
+                self.assertEqual(first['stdout'], '首层 plan\n')
+                self.assertEqual(first['emitted'], ['绘图成功'])
+                self.assertFalse(second['ok'], second)
+                self.assertIn('ValueError: drawing failed', second['error'])
+                self.assertEqual(target.read_bytes(), b'previous delivery')
+                self.assertEqual(third['emitted'], ['third'])
 
     @unittest.skipUnless(HAS_EZDXF, 'requires ezdxf')
     def test_invalid_timeout_never_starts_worker(self):
@@ -113,18 +269,59 @@ print("__CAD_LAYOUT_COUNT="+str(len(doc.layouts)))
         self.assertEqual(run.call_args.args[0], f'(command "_.DXFOUT" "{escaped}" "16") T')
 
     @unittest.skipUnless(HAS_EZDXF, 'requires ezdxf')
+    def test_convert_resolves_output_parent_before_comparing_drawings(self):
+        import ezdxf
+        source = self.root / "source.dxf"
+        doc = ezdxf.new("R2018", units=4)
+        doc.modelspace().add_line((0, 0), (100, 10))
+        doc.saveas(source)
+        original = source.read_bytes()
+        alias = self.root / "alias.dxf"
+        os.link(source, alias)
+        relative = self.root / "link"
+        relative.symlink_to(self.root, target_is_directory=True)
+        for i, target in enumerate((source, alias, relative / source.name)):
+            with self.subTest(file=target):
+                dest = target.parent / f"new{i}" / ".." / target.name
+                opts = dict(input_path=str(source), output_path=str(dest), version="R2010", verify=True)
+                result = self.rpc([("autocad_convert", opts)])[0]
+                self.assertTrue(result.get("isError"), result)
+                self.assertIn("different", result["content"][0]["text"])
+                self.assertEqual(source.read_bytes(), original)
+                self.assertTrue(alias.samefile(source))
+                if HAS_MCP:
+                    import server
+                    self.assertFalse(server.autocad_convert(**opts)["ok"])
+        self.assertFalse((self.root / "called").exists())
+        allowed = self.root / "missing" / ".." / "separate.dxf"
+        result = self.rpc([("autocad_convert", dict(input_path=str(source), output_path=str(allowed),
+                                                    version="R2010", verify=True))])[0]
+        self.assertFalse(result.get("isError"), result)
+        self.assertEqual(ezdxf.readfile(self.root / "separate.dxf").dxfversion, "AC1024")
+        self.assertEqual(source.read_bytes(), original)
+
+    @unittest.skipUnless(HAS_EZDXF, 'requires ezdxf')
     def test_retarget_preserves_multiline_attributes_and_layer_colors(self):
         import ezdxf
         from ezdxf.entities import MText
         src, dest = self.root / 'base.dxf', self.root / 'delivery.dxf'
-        for key, version in [('multiline_attributes', 'R2010'), ('layer_true_colors', 'R2000')]:
-            with self.subTest(diff=key):
+        for kind, key, version in [
+                ('ATTRIB', 'multiline_attributes', 'R2010'),
+                ('ATTDEF', 'multiline_attributes', 'R2010'),
+                ('ATTRIB', 'appearance', 'R2000'),
+                ('LAYER', 'layer_true_colors', 'R2000')]:
+            with self.subTest(kind=kind, diff=key):
                 doc = ezdxf.new('R2018', units=4)
-                if key == 'multiline_attributes':
-                    doc.blocks.new('ROOM').add_line((0, 0), (300, 0))
+                if kind in ('ATTRIB', 'ATTDEF'):
+                    block = doc.blocks.new('ROOM')
+                    block.add_line((0, 0), (300, 0))
                     insert = doc.modelspace().add_blockref('ROOM', (0, 0))
-                    attr = insert.add_attrib('NAME', '')
-                    attr.set_mtext(MText.new(dxfattribs={'text': r'OFFICE\PAREA: 30 sqm'}))
+                    attr = (insert.add_attrib('NAME', 'OFFICE') if kind == 'ATTRIB'
+                            else block.add_attdef('NAME', insert=(0, 0)))
+                    if key == 'multiline_attributes':
+                        attr.set_mtext(MText.new(dxfattribs={'text': r'OFFICE\PAREA: 30 sqm'}))
+                    else:
+                        attr.rgb = (255, 128, 0)
                 else:
                     doc.layers.add('WALL', color=7).rgb = (255, 0, 0)
                     doc.modelspace().add_line((0, 0), (200, 400), dxfattribs={'layer': 'WALL'})
@@ -136,6 +333,138 @@ print("__CAD_LAYOUT_COUNT="+str(len(doc.layouts)))
                 self.assertFalse(report['ok'], report)
                 self.assertIn(key, report['verification']['diffs'])
                 self.assertEqual(dest.read_bytes(), b'previous delivery')
+
+    @unittest.skipUnless(HAS_EZDXF, 'requires ezdxf')
+    def test_retarget_checks_fill_mask_and_lineweight_before_publish(self):
+        import ezdxf
+        src, dst = self.root / 'source.dxf', self.root / 'delivery.dxf'
+        doc = ezdxf.new('R2018', units=4)
+        msp = doc.modelspace()
+        hatch = msp.add_hatch()
+        hatch.paths.add_polyline_path([(0, 0), (500, 0), (500, 200)], is_closed=True)
+        hatch.set_gradient(color1=(0, 255, 0), color2=(255, 0, 0), rotation=35)
+        msp.add_mtext('6000').set_bg_color((255, 255, 255), scale=1.3)
+        doc.saveas(src)
+
+        def convert(version, verify=True):
+            args = dict(input_path=str(src), output_path=str(dst), version=version, verify=verify)
+            result = self.rpc([('autocad_convert', args)])[0]
+            return json.loads(result['content'][0]['text'])
+
+        # A compatible version must still succeed and retain the original effects.
+        self.assertTrue(convert('R2010')['ok'])
+        actual = ezdxf.readfile(dst).modelspace()
+        self.assertEqual(tuple(actual[0].gradient.color1), (0, 255, 0))
+        self.assertEqual(actual[1].dxf.bg_fill_true_color, 0xFFFFFF)
+        previous = dst.read_bytes()
+        report = convert('R2000')
+        self.assertFalse(report['ok'], report)
+        self.assertEqual(set(report['verification']['diffs']), {'gradients', 'background_masks'})
+        self.assertEqual(dst.read_bytes(), previous)
+        self.assertTrue(convert('R2000', verify=False)['ok'])
+        self.assertEqual(ezdxf.readfile(dst).dxfversion, 'AC1015')
+
+        # Unitless input isolates the R12 loss from the separate INSUNITS check.
+        doc = ezdxf.new('R2018', units=0)
+        doc.layers.add('墙线', color=3, lineweight=50)
+        doc.modelspace().add_line((0, 0), (100, 0),
+                                  dxfattribs={'layer': '墙线', 'color': 1, 'lineweight': 35})
+        doc.saveas(src)
+        self.assertTrue(convert('R2000')['ok'])
+        previous = dst.read_bytes()
+        report = convert('R12')
+        self.assertFalse(report['ok'], report)
+        self.assertEqual(set(report['verification']['diffs']), {'appearance', 'layer_appearance'})
+        self.assertEqual(dst.read_bytes(), previous)
+
+    @unittest.skipUnless(HAS_EZDXF, 'requires ezdxf')
+    def test_retarget_preserves_hidden_entities_and_patterned_lines(self):
+        import ezdxf
+        src, dst = self.root / 'source.dxf', self.root / 'delivery.dxf'
+        doc = ezdxf.new('R2018', units=0)
+        doc.linetypes.add('AXIS', pattern=[10., 6., -2., 1., -1.])
+        doc.linetypes.add('GAS', pattern='A,.5,-.2,["GAS",Standard,S=.1,X=-.1,Y=-.05],-.25',
+                          length=.95)
+        doc.layers.add('轴线', linetype='AXIS')
+        doc.modelspace().add_line((0, 0), (120, 0))
+        line = doc.modelspace().add_line((0, 0), (120, 80))
+
+        def convert(version, verify=True):
+            args = dict(input_path=str(src), output_path=str(dst), version=version, verify=verify)
+            result = self.rpc([('autocad_convert', args)])[0]
+            return json.loads(result['content'][0]['text'])
+
+        for attrs in ({'invisible': 1}, {'layer': '轴线', 'ltscale': 2.5},
+                      {'linetype': 'GAS'}):
+            with self.subTest(attrs=attrs):
+                line.update_dxf_attribs({'invisible': 0, 'layer': '0', 'ltscale': 1.,
+                                         'linetype': 'BYLAYER', **attrs})
+                doc.saveas(src)
+                self.assertTrue(convert('R2000')['ok'])
+                previous = dst.read_bytes()
+                report = convert('R12')
+                self.assertFalse(report['ok'], report)
+                self.assertIn('appearance', report['verification']['diffs'])
+                self.assertEqual(dst.read_bytes(), previous)
+        self.assertTrue(convert('R12', verify=False)['ok'])
+
+        # An unused complex linetype and a scale on a continuous line do not
+        # change plotted geometry. Defaults may disappear on R12 export.
+        line.update_dxf_attribs({'linetype': 'Continuous', 'invisible': 0, 'ltscale': 2.5})
+        doc.saveas(src)
+        self.assertTrue(convert('R12')['ok'])
+
+    @unittest.skipUnless(HAS_EZDXF, 'requires ezdxf')
+    def test_retarget_checks_nested_insert_patterns_before_publish(self):
+        import ezdxf
+        src, dst = self.root / 'source.dxf', self.root / 'delivery.dxf'
+        doc = ezdxf.new('R2018', units=0)
+        doc.linetypes.add('GAP', pattern=[120., 80., -40.])
+        doc.layers.add('轴线', linetype='GAP')
+        line = doc.blocks.new('LEAF').add_line((0, 0), (5000, 0), dxfattribs={'ltscale': 10.})
+        doc.blocks.new('GROUP').add_blockref('LEAF', (0, 0), dxfattribs={'linetype': 'BYBLOCK'})
+        placed = doc.modelspace().add_blockref('GROUP', (0, 0))
+        doc.modelspace().add_blockref('GROUP', (0, 500))  # same definition, continuous branch
+
+        def convert(verify=True):
+            args = dict(input_path=str(src), output_path=str(dst), version='R12', verify=verify)
+            result = self.rpc([('autocad_convert', args)])[0]
+            return json.loads(result['content'][0]['text'])
+
+        for mode, layer, ltype in [('BYBLOCK', '0', 'GAP'), ('BYLAYER', '轴线', 'Continuous')]:
+            with self.subTest(mode=mode):
+                line.dxf.linetype = mode
+                placed.update_dxf_attribs({'layer': layer, 'linetype': ltype})
+                doc.saveas(src)
+                dst.write_bytes(b'previous')
+                result = convert()
+                self.assertFalse(result['ok'], result)
+                self.assertIn('appearance', result['verification']['diffs'])
+                self.assertEqual(dst.read_bytes(), b'previous')
+        self.assertTrue(convert(verify=False)['ok'])
+        self.assertEqual(ezdxf.readfile(dst).blocks.get('LEAF')[0].dxf.ltscale, 1.)
+
+        # Neither an unused definition nor an explicit continuous stroke
+        # on a patterned insertion layer should block a compatible downgrade.
+        doc.blocks.new('UNUSED').add_line((0, 0), (20, 0),
+                                          dxfattribs={'linetype': 'GAP', 'ltscale': 10.})
+        line.dxf.linetype = 'Continuous'
+        doc.saveas(src)
+        result = convert()
+        self.assertTrue(result['ok'], result)
+
+    @unittest.skipUnless(HAS_EZDXF, 'requires ezdxf')
+    def test_pattern_inventory_deduplicates_cycles_and_arrays(self):
+        import drawings
+        import ezdxf
+        doc = ezdxf.new()
+        doc.linetypes.add('GAP', pattern=[10., 6., -4.])
+        block = doc.blocks.new('GRID')
+        line = block.add_line((0, 0), (100, 0), dxfattribs={'linetype': 'BYBLOCK'})
+        block.add_blockref('GRID', (0, 0), dxfattribs={'linetype': 'BYBLOCK'})
+        doc.paperspace().add_blockref('GRID', (0, 0), dxfattribs={'linetype': 'GAP'}).grid(
+            size=(10000, 10000), spacing=(500, 500))
+        self.assertEqual(drawings._patterned_strokes(doc), {line})
 
     @unittest.skipUnless(HAS_EZDXF, 'requires ezdxf')
     def test_retarget_checks_the_final_file_and_keeps_existing_output(self):
@@ -201,3 +530,319 @@ print("__CAD_LAYOUT_COUNT="+str(len(doc.layouts)))
         link2 = self.root/'alias.dxf'
         link2.symlink_to(link)
         self.assertFalse(drawings.run('pass',path=str(link),save_as=str(link2))['ok'])
+        self.assertFalse(drawings.run('pass', save_as=str(self.root / 'trailing.dxf') + '/')['ok'])
+
+    @unittest.skipUnless(HAS_EZDXF, 'requires ezdxf')
+    def test_retarget_detects_lost_paperspace_viewport_and_solid_linetypes(self):
+        import ezdxf
+        src, dst = self.root / 'vp_src.dxf', self.root / 'vp_dst.dxf'
+        doc = ezdxf.new('R2018', units=0)
+        doc.layers.add('FRZ_IN_VP')
+        ps = doc.layouts.get('Layout1')
+        circ = ps.add_circle((100, 100), 50)
+        vp = ps.add_viewport(center=(100, 100), size=(80, 60), view_center_point=(10, 20), view_height=80)
+        vp.dxf.view_direction_vector = (0, -1, 0)
+        vp.dxf.view_twist_angle = 30
+        vp.dxf.clipping_boundary_handle = circ.dxf.handle
+        vp.dxf.flags |= 0x10000
+        vp.frozen_layers = ['FRZ_IN_VP']
+        doc.saveas(src)
+        dst.write_bytes(b'keep_vp')
+
+        def convert(ver, verify=True):
+            args = dict(input_path=str(src), output_path=str(dst), version=ver, verify=verify)
+            return json.loads(self.rpc([('autocad_convert', args)])[0]['content'][0]['text'])
+
+        self.assertTrue(convert('R2010')['ok'])
+        good_bytes = dst.read_bytes()
+        r12_fail = convert('R12')
+        self.assertFalse(r12_fail['ok'], r12_fail)
+        self.assertIn('viewports', r12_fail['verification']['diffs'])
+        self.assertEqual(dst.read_bytes(), good_bytes)
+
+        # 3DFACE / SOLID with complex linetype or ltscale also fails R12 verification.
+        doc2 = ezdxf.new('R2018', units=0)
+        doc2.linetypes.add('GAS', pattern='A,.5,-.2,["GAS",Standard,S=.1,X=-.1,Y=-.05],-.25', length=.95)
+        doc2.modelspace().add_3dface([(0, 0, 0), (10, 0, 0), (10, 10, 0), (0, 10, 0)],
+                                     dxfattribs={'linetype': 'GAS', 'ltscale': 2.5})
+        doc2.saveas(src)
+        dst.write_bytes(b'keep_face')
+        r12_face = convert('R12')
+        self.assertFalse(r12_face['ok'], r12_face)
+        self.assertIn('appearance', r12_face['verification']['diffs'])
+        self.assertEqual(dst.read_bytes(), b'keep_face')
+
+    @unittest.skipUnless(HAS_EZDXF, 'requires ezdxf')
+    def test_stage_siblings_blocks_startup_scripts_and_atomic_write_avoids_ghost_dirs(self):
+        import accore
+        import ezdxf
+        work = self.root / 'sib_case'
+        work.mkdir()
+        src = work / 'main.dxf'
+        ezdxf.new('R2018').saveas(src)
+        (work / 'xref.dwg').write_bytes(b'AC1032')
+        (work / 'office.ctb').write_text('ctb')
+        (work / 'acaddoc.lsp').write_text('(alert "pwn")')
+        (work / 'dir_named.dwg').mkdir()
+        (work / 'broken_xref.dwg').symlink_to(work / 'missing.dwg')
+        (work / 'link_xref.dwg').symlink_to(work / 'xref.dwg')
+        wdir = self.root / 'wdir_py'
+        wdir.mkdir()
+        staged_py = set(accore.stage_siblings(src, wdir, {'in.dxf', 'out.dwg'}))
+        self.assertEqual(staged_py, {'xref.dwg', 'office.ctb'})
+
+        # Rust autocad_run_lisp also excludes startup scripts/dirs/symlinks and avoids ghost dirs.
+        ghost_out = self.root / 'ghost_preview' / '..' / 'preview_ok.svg'
+        resp = json.loads(self.rpc([
+            ('autocad_run_lisp', {'code': '(cad-emit "ok")', 'input_dwg': str(src), 'stage_siblings': True, 'keep_workdir': True}),
+            ('drawing_preview', {'path': str(src), 'output_path': str(ghost_out)}),
+            ('autocad_convert', {'input_path': str(src), 'output_path': str(self.root / 'bad.dwg') + '/', 'version': '2018'}),
+        ])[0]['content'][0]['text'])
+        run_wdir = Path(resp['work_dir'])
+        self.assertTrue((run_wdir / 'xref.dwg').is_symlink())
+        self.assertTrue((run_wdir / 'office.ctb').is_symlink())
+        self.assertFalse((run_wdir / 'acaddoc.lsp').exists() or (run_wdir / 'acaddoc.lsp').is_symlink())
+        self.assertFalse((run_wdir / 'dir_named.dwg').exists() or (run_wdir / 'dir_named.dwg').is_symlink())
+        self.assertFalse((run_wdir / 'broken_xref.dwg').is_symlink())
+        self.assertFalse((run_wdir / 'link_xref.dwg').is_symlink())
+        self.assertFalse((self.root / 'ghost_preview').exists())
+        self.assertTrue((self.root / 'preview_ok.svg').is_file())
+        shutil.rmtree(run_wdir, ignore_errors=True)
+
+        # Dangling dir symlink + .. succeeds without EEXIST.
+        dlink = self.root / 'dangling_dir'
+        dlink.symlink_to(self.root / 'no_such_dir')
+        r_dlink = json.loads(self.rpc([
+            ('drawing_preview', {'path': str(src), 'output_path': str(dlink / '..' / 'after_dlink.svg')}),
+            ('autocad_convert', {'input_path': str(src), 'output_path': str(self.root / 'bad.dwg') + '/', 'version': '2018'}),
+        ])[0]['content'][0]['text'])
+        self.assertTrue(r_dlink['ok'], r_dlink)
+        self.assertTrue((self.root / 'after_dlink.svg').is_file())
+        r_trail = json.loads(self.rpc([
+            ('autocad_convert', {'input_path': str(src), 'output_path': str(self.root / 'bad.dwg') + '/', 'version': '2018'}),
+        ])[0]['content'][0]['text'])
+        self.assertFalse(r_trail['ok'], r_trail)
+
+        # POSIX trailing "/." must be rejected across Rust and Python without touching existing files.
+        keep_svg = self.root / 'important.svg'
+        keep_svg.write_text('KEEP_MY_IMPORTANT_FILE', encoding='utf-8')
+        r_dot = json.loads(self.rpc([
+            ('drawing_preview', {'path': str(src), 'output_path': str(keep_svg) + '/.'}),
+        ])[0]['content'][0]['text'])
+        self.assertFalse(r_dot['ok'], r_dot)
+        self.assertEqual(keep_svg.read_text(encoding='utf-8'), 'KEEP_MY_IMPORTANT_FILE')
+        r_conv_dot = json.loads(self.rpc([
+            ('autocad_convert', {'input_path': str(src), 'output_path': str(self.root / 'bad_dot.dwg') + '/.', 'version': '2018'}),
+        ])[0]['content'][0]['text'])
+        self.assertFalse(r_conv_dot['ok'], r_conv_dot)
+        import render as py_render
+        with self.assertRaises(ValueError):
+            py_render.preview(str(src), str(keep_svg) + '/')
+        with self.assertRaises(ValueError):
+            py_render.preview(str(src), str(keep_svg) + '/.')
+        self.assertEqual(keep_svg.read_text(encoding='utf-8'), 'KEEP_MY_IMPORTANT_FILE')
+        if HAS_MCP:
+            import server
+            self.assertFalse(server.autocad_convert(str(src), str(self.root / 'srv.dwg') + '/', '2018', False)['ok'])
+            self.assertFalse(server.autocad_convert(str(src), str(self.root / 'srv.dwg') + '/.', '2018', False)['ok'])
+
+    @unittest.skipUnless(HAS_EZDXF and os.name == 'posix', 'requires ezdxf on POSIX')
+    def test_python_worker_kills_forked_children_and_handles_surrogates(self):
+        import drawings
+        worker = drawings._DrawingWorker()
+        self.addCleanup(worker._kill)
+        # 1. Lone surrogate in emit must return an error without crashing the worker or writing save_as.
+        unsaved = self.root / 'surrogate_must_not_save.dxf'
+        r_surr = worker.call('run', {'code': "msp.add_line((0,0),(10,0)); emit('x\\ud800y')", 'save_as': str(unsaved)}, timeout=5)
+        self.assertFalse(r_surr['ok'])
+        self.assertFalse(unsaved.exists(), 'failed surrogate reply must not leave saved DXF behind')
+        r_next = worker.call('run', {'code': "emit('alive')"}, timeout=5)
+        self.assertTrue(r_next['ok'], r_next)
+        self.assertEqual(r_next['emitted'], ['alive'])
+
+        # 2. Exited worker leader with live SIGTERM-ignoring forked child inheriting pipe
+        # must kill the process group before reaping, preventing late writes.
+        marker = self.root / 'late_write.txt'
+        code = (
+            "import os, signal, time\n"
+            f"pid = os.fork()\n"
+            "if pid == 0:\n"
+            "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "    time.sleep(1.3)\n"
+            f"    open({str(marker)!r}, 'w').write('LATE_WRITE')\n"
+            "    os._exit(0)\n"
+            "os._exit(1)\n"
+        )
+        res = worker.call('run', {'code': code}, timeout=1.0)
+        self.assertFalse(res['ok'], res)
+        time.sleep(1.6)
+        self.assertFalse(marker.exists(), 'forked session child leaked past worker timeout/kill')
+
+    @unittest.skipUnless(HAS_EZDXF, 'requires ezdxf')
+    def test_r14_parser_framers_viewport_clip_hatch_attdef_inputs_and_protocol(self):
+        import re
+        import socket
+        import threading
+        import ezdxf
+        import live as py_live
+        import render as py_render
+        from rust_checks import build_binary
+        if CAD_DXF_BIN is None:
+            self.skipTest('build cad-dxf-rs')
+        ac_tools_bin = build_binary("ac-tools")
+        skill_dir = MCP_DIR.parent.parent
+
+        # 1. Unclosed BLOCK before next BLOCK, unclosed HEADER/ENTITIES before next SECTION,
+        #    and stray ENDTAB/ENDBLK/outside-section records must fail cad-dxf-rs summary.
+        for name, body in (
+            ("unclosed_blk_next.dxf",
+             "  0\nSECTION\n  2\nBLOCKS\n  0\nBLOCK\n  5\n21\n  2\nB1\n  0\nLINE\n  5\n22\n 10\n0\n 20\n0\n 11\n10\n 21\n0\n"
+             "  0\nBLOCK\n  5\n23\n  2\nB2\n  0\nENDBLK\n  0\nENDSEC\n  0\nEOF\n"),
+            ("unclosed_hdr_next.dxf",
+             "  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1032\n"
+             "  0\nSECTION\n  2\nENTITIES\n  0\nLINE\n  5\n22\n 10\n0\n 20\n0\n 11\n10\n 21\n0\n  0\nENDSEC\n  0\nEOF\n"),
+            ("stray_outside.dxf", "  0\nLINE\n  5\n10\n  0\nEOF\n"),
+            ("stray_endtab.dxf", "  0\nSECTION\n  2\nTABLES\n  0\nENDTAB\n  0\nENDSEC\n  0\nEOF\n"),
+            ("stray_endblk.dxf", "  0\nSECTION\n  2\nBLOCKS\n  0\nENDBLK\n  0\nENDSEC\n  0\nEOF\n"),
+        ):
+            p = self.root / name
+            p.write_text(body, encoding="utf-8")
+            proc = subprocess.run([str(CAD_DXF_BIN), "summary", str(p)], capture_output=True, text=True)
+            self.assertNotEqual(proc.returncode, 0, (name, proc.stdout))
+            self.assertFalse(json.loads(proc.stdout)["ok"], (name, proc.stdout))
+
+        # 2. Extreme +/-1e308 crossing LINE & HATCH inside active PaperSpace viewport must not emit NaN.
+        doc_vp = ezdxf.new("R2018")
+        msp = doc_vp.modelspace()
+        msp.add_line((-1e308, -1e308), (1e308, 1e308))
+        msp.add_line((-9e307, 50.0), (9e307, 50.0))
+        h = msp.add_hatch(color=1)
+        h.paths.add_polyline_path([(-1e308, -1e308), (1e308, 1e308), (-1e308, 1e308)], is_closed=True)
+        lay = doc_vp.layouts.new("Sheet1")
+        lay.add_lwpolyline([(0, 0), (841, 0), (841, 594), (0, 594)], close=True)
+        lay.add_viewport(center=(420, 300), size=(400, 300), view_center_point=(0, 0), view_height=300)
+        vp_dxf = self.root / "extreme_vp.dxf"
+        vp_svg = self.root / "extreme_vp.svg"
+        doc_vp.saveas(vp_dxf)
+        p_vp = subprocess.run(
+            [str(CAD_DXF_BIN), "preview", str(vp_dxf), str(vp_svg), "--layout", "Sheet1"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(p_vp.returncode, 0, p_vp.stdout + p_vp.stderr)
+        svg_txt = vp_svg.read_text(encoding="utf-8")
+        self.assertNotIn("NaN", svg_txt)
+        self.assertNotIn("inf", svg_txt.lower())
+
+        # 3. HATCH with reversed line edge in EdgePath must render full 100x100 square, not triangle.
+        doc_h = ezdxf.new("R2018")
+        hatch = doc_h.modelspace().add_hatch(color=1)
+        ep = hatch.paths.add_edge_path()
+        ep.add_line((0, 0), (100, 0))
+        ep.add_line((100, 100), (100, 0))  # reversed orientation
+        ep.add_line((100, 100), (0, 100))
+        ep.add_line((0, 100), (0, 0))
+        hatch_dxf = self.root / "rev_hatch.dxf"
+        hatch_svg = self.root / "rev_hatch.svg"
+        doc_h.saveas(hatch_dxf)
+        p_h = subprocess.run([str(CAD_DXF_BIN), "preview", str(hatch_dxf), str(hatch_svg)], capture_output=True, text=True)
+        self.assertEqual(p_h.returncode, 0, p_h.stdout + p_h.stderr)
+        # All 4 distinct corners must appear in the SVG polygon path.
+        m_path = re.search(r'<path[^>]*d="([^"]+Z)"', hatch_svg.read_text(encoding="utf-8"))
+        self.assertIsNotNone(m_path)
+        coords = set(re.findall(r'([0-9]+\.[0-9]+ [0-9]+\.[0-9]+)', m_path.group(1)))
+        self.assertEqual(len(coords), 4, f"Expected 4 corners of square, got {coords} in {m_path.group(1)}")
+
+        # 4. ATTDEF inside BLOCK: non-constant ATTDEF silently skipped (no incomplete warning),
+        #    constant visible ATTDEF rendered into SVG without warning.
+        doc_a = ezdxf.new("R2018")
+        blk = doc_a.blocks.new("DOOR")
+        blk.add_line((0, 0), (100, 0))
+        blk.add_attdef("TAG", insert=(10, 10), dxfattribs={"height": 5, "flags": 0})
+        blk.add_attdef("CONST_TAG", insert=(10, 30), text="FIXED_CONST", dxfattribs={"height": 5, "flags": 2})
+        ins = doc_a.modelspace().add_blockref("DOOR", (0, 0))
+        ins.add_attrib("TAG", "D101", insert=(10, 10), dxfattribs={"height": 5})
+        att_dxf = self.root / "attdef.dxf"
+        att_svg = self.root / "attdef.svg"
+        doc_a.saveas(att_dxf)
+        s_att = json.loads(subprocess.run([str(CAD_DXF_BIN), "summary", str(att_dxf)], capture_output=True, text=True, check=True).stdout)
+        self.assertFalse(s_att.get("incomplete"), s_att)
+        p_att = json.loads(subprocess.run([str(CAD_DXF_BIN), "preview", str(att_dxf), str(att_svg)], capture_output=True, text=True, check=True).stdout)
+        self.assertFalse(p_att.get("incomplete"), p_att)
+        att_svg_txt = att_svg.read_text(encoding="utf-8")
+        self.assertIn("FIXED_CONST", att_svg_txt)
+        self.assertIn("D101", att_svg_txt)
+
+        # 5. Directory-like input paths rejected across summary, autocad_convert, dxf-to-dwg, render.py, server.py.
+        for bad_in in (f"{att_dxf}/", f"{att_dxf}/."):
+            p_sum = subprocess.run([str(CAD_DXF_BIN), "summary", bad_in], capture_output=True, text=True)
+            self.assertNotEqual(p_sum.returncode, 0, bad_in)
+            r_conv = json.loads(self.rpc([
+                ("autocad_convert", {"input_path": bad_in, "output_path": str(self.root / "out.dwg"), "version": "2018"}),
+            ])[0]["content"][0]["text"])
+            self.assertFalse(r_conv["ok"], (bad_in, r_conv))
+            with self.assertRaises(ValueError):
+                py_render.preview(bad_in, str(self.root / "out.svg"))
+            if HAS_MCP:
+                import server
+                self.assertFalse(server.autocad_convert(bad_in, str(self.root / "out.dwg"), "2018", False)["ok"])
+            for disable in ("0", "1"):
+                p_d2d = subprocess.run(
+                    [sys.executable, str(skill_dir / "scripts/dxf_to_dwg.py"), bad_in, str(self.root / "out.dwg")],
+                    env=dict(os.environ, AC_TOOLS_BIN=str(ac_tools_bin), AC_TOOLS_DISABLE=disable),
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(p_d2d.returncode, 2, (bad_in, disable, p_d2d.stdout, p_d2d.stderr))
+
+        # Invalid explicit AC_TOOLS_BIN in dxf_to_dwg.py fails closed with exit 2.
+        p_bad_bin = subprocess.run(
+            [sys.executable, str(skill_dir / "scripts/dxf_to_dwg.py"), str(att_dxf), str(self.root / "out.dwg")],
+            env=dict(os.environ, AC_TOOLS_BIN=str(self.root / "missing_ac_tools"), AC_TOOLS_DISABLE="0"),
+            capture_output=True, text=True,
+        )
+        self.assertEqual(p_bad_bin.returncode, 2, p_bad_bin.stdout + p_bad_bin.stderr)
+        self.assertIn("AC_TOOLS_BIN", p_bad_bin.stderr + p_bad_bin.stdout)
+
+        # 6. MCP envelope validation (-32600 / -32602) & live bridge non-object JSON rejection.
+        reqs = [
+            {"jsonrpc": "2.0", "id": 101},
+            {"jsonrpc": "2.0", "id": 102, "method": 123},
+            {"jsonrpc": "2.0", "id": None, "method": "ping"},
+            {"jsonrpc": "2.0", "id": 103, "method": "tools/call", "params": 999},
+            {"jsonrpc": "2.0", "id": 104, "method": "tools/call", "params": {"name": ""}},
+        ]
+        proc = subprocess.run(
+            [str(CAD_DXF_BIN), "serve"],
+            input="\n".join(json.dumps(r) for r in reqs) + "\n",
+            capture_output=True, text=True, timeout=15,
+        )
+        replies = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual([r["error"]["code"] for r in replies], [-32600, -32600, -32600, -32602, -32602], replies)
+
+        sock_path = self.root / "bad_live.sock"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock_path))
+        srv.listen(4)
+        def _serve_once():
+            for _ in range(2):
+                conn, _ = srv.accept()
+                _ = conn.recv(4096)
+                conn.sendall(b"[1, 2, 3]\n")
+                conn.close()
+        t = threading.Thread(target=_serve_once, daemon=True)
+        t.start()
+        try:
+            with patch.dict(os.environ, AUTOCAD_MCP_SOCKET=str(sock_path)):
+                st_py = py_live.status(auto_launch=False)
+                self.assertFalse(st_py["ok"], st_py)
+                self.assertIn("non-object", st_py["error"])
+                p_rs = subprocess.run(
+                    [str(CAD_DXF_BIN), "status"],
+                    env=dict(os.environ, AUTOCAD_MCP_SOCKET=str(sock_path)),
+                    capture_output=True, text=True,
+                )
+                st_rs = json.loads(p_rs.stdout)
+                self.assertFalse(st_rs["live_desktop"]["ok"], st_rs)
+                self.assertIn("non-object", st_rs["live_desktop"]["error"])
+        finally:
+            t.join(timeout=3)
+            srv.close()

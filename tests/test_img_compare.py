@@ -20,14 +20,15 @@ RED = (255, 0, 0, 255)
 WHITE = (255, 255, 255, 255)
 
 
-def png(path, size, pixels):
+def png(path, size, pixels, *, depth=8, color_type=6, transparent_gray=None):
     def chunk(tag, data):
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
 
     w, h = size
     rows = b"".join(b"\0" + b"".join(bytes(pixels(x, y)) for x in range(w)) for y in range(h))
-    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
-                     + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+    alpha = b"" if transparent_gray is None else chunk(b"tRNS", struct.pack(">H", transparent_gray))
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, depth, color_type, 0, 0, 0))
+                     + alpha + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 
 @unittest.skipUnless(CARGO, "requires cargo")
@@ -101,6 +102,60 @@ class ImageCompareTest(unittest.TestCase):
         self.assertEqual(both["raw"]["status"], "empty_both")
         self.assertIsNone(both["raw"]["silhouette_iou"])
         self.assertIsNone(both["raw"]["symmetric_contour_distance_px"]["p95"])
+
+    def test_implicit_alpha_needs_background_but_explicit_selectors_can_fill_canvas(self):
+        for alpha in (128, 254, 127):
+            background = (255, 255, 255, alpha)
+            png(self.a, (20, 16), lambda x, y: RED if x < 5 else background)
+            png(self.b, (20, 16), lambda x, y: RED if x >= 15 else background)
+            report = self.invoke("--overwrite", "--align=bbox", wrapper=True)
+            if alpha == 127:
+                self.assertEqual(report["raw"]["silhouette_iou"], 0)
+                continue
+            self.assertEqual(report["status"], "visual_only")
+            self.assertIsNone(report["raw"]["silhouette_iou"])
+            self.assertIsNone(report["raw"]["symmetric_contour_distance_px"]["p95"])
+            self.assertFalse(report["alignment"]["applied"])
+
+            png(self.root / "full.png", (20, 16), lambda x, y: WHITE)
+            for selector in ({"alpha": True}, {"mask": "full.png"},
+                             {"hsv": {"lower": [0, 0, 0], "upper": [179, 255, 255]}}):
+                explicit = self.invoke("--overwrite", spec={"reference": selector, "candidate": selector})
+                self.assertEqual(explicit["raw"]["silhouette_iou"], 1)
+
+    def test_16bit_grayscale_display_and_hsv_preserve_brightness_but_masks_use_raw_labels(self):
+        gray = lambda x: 8 if x < 10 else 230
+        png(self.a, (20, 16), lambda x, y: (gray(x),), color_type=0)
+        png(self.b, (20, 16), lambda x, y: struct.pack(">H", 257 * gray(x)), depth=16, color_type=0)
+        bright = {"hsv": {"lower": [0, 0, 200], "upper": [0, 0, 255]}}
+        report = self.invoke(spec={"reference": bright, "candidate": bright})
+        self.assertEqual(report["raw"]["silhouette_iou"], 1)
+        self.assertEqual(report["raw"]["candidate"]["area_px"], 160)
+        sheet = (self.out / "side_by_side.png").read_bytes()
+        self.invoke("--overwrite", b=self.a)
+        self.assertEqual(sheet, (self.out / "side_by_side.png").read_bytes())
+        png(self.b, (20, 16), lambda x, y: struct.pack(">H", 127 if x < 10 else 128),
+            depth=16, color_type=0)
+        report = self.invoke("--overwrite", spec={"reference": bright, "candidate": {"mask": self.b.name}})
+        self.assertEqual(report["raw"]["silhouette_iou"], 1)
+
+    def test_gray16_transparency_key_preserves_mask_labels_only(self):
+        png(self.a, (20, 16), lambda x, y: CLEAR if x < 10 else RED)
+        mask = {"candidate": {"mask": self.b.name}}
+        for key in (255, 0):
+            # Pillow reads grayscale + tRNS as I;16, even if the label itself is transparent.
+            png(self.b, (20, 16), lambda x, y: struct.pack(">H", 0 if x < 10 else 255),
+                depth=16, color_type=0, transparent_gray=key)
+            self.assertEqual(self.invoke("--overwrite", spec=mask)["raw"]["silhouette_iou"], 1)
+        # Used as an image, the key still controls alpha and 255/65535 scales to 1/255.
+        dim = {"candidate": {"hsv": {"lower": [0, 0, 0], "upper": [0, 0, 1]}}}
+        self.assertEqual(self.invoke("--overwrite", spec=dim)["raw"]["silhouette_iou"], 1)
+        # True grayscale + alpha is multi-channel. Its luminance is scaled even as a mask.
+        png(self.b, (20, 16), lambda x, y: struct.pack(">HH", 255, 65535) if x < 10 else struct.pack(">HH", 65535, 0),
+            depth=16, color_type=4)
+        self.assertEqual(self.invoke("--overwrite", spec=mask)["raw"]["silhouette_iou"], 1)
+        self.assertEqual(self.invoke("--overwrite", spec=dim)["raw"]["candidate"]["bbox_xyxy"], [0, 0, 10, 16])
+        self.assertEqual(self.invoke("--overwrite")["raw"]["candidate"]["bbox_xyxy"], [0, 0, 10, 16])
 
     def test_hsv_alpha_threshold_external_mask_and_topology(self):
         def ring(x, y):
@@ -265,6 +320,17 @@ class ImageCompareTest(unittest.TestCase):
         self.invoke("--overwrite", spec={"candidate": {"mask": "fifo"}}, expect=2)
         self.invoke("--overwrite")
         self.assertEqual(keep.read_bytes(), b"preserve")
+
+    def test_compare_wrapper_fails_closed_on_invalid_explicit_ac_tools_bin(self):
+        script = Path(__file__).resolve().parents[1] / "skills/agent-creator-mac/blender-workbench/scripts/compare.py"
+        env = dict(os.environ, AC_TOOLS_BIN=str(self.root / "does_not_exist_ac_tools"))
+        proc = subprocess.run(
+            [sys.executable, "-S", str(script), "--reference", str(self.a), "--candidate", str(self.b), "--out", str(self.root / "out_bad_bin")],
+            env=env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("AC_TOOLS_BIN", proc.stderr)
+        self.assertFalse((self.root / "out_bad_bin").exists())
 
 
 if __name__ == "__main__":

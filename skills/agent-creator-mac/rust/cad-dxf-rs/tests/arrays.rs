@@ -144,7 +144,13 @@ fn attached_attributes_follow_cells_without_reapplying_the_block_scale() {
     let top = insert("LABELS", 201, 1)
         + "41\n2\n66\n1\n0\nATTRIB\n2\nLABEL\n1\nX\n10\n10\n20\n20\n40\n10\n0\nSEQEND\n";
     let (stats, result, svg) = check(&block("LABELS", ""), &top);
-    assert_eq!(stats["extents"]["max"], json!([20016.5, 30.0]));
+    // The rendered width depends on the host font. Compare with the same
+    // unscaled label, translated by exactly 200 column spacings.
+    let (single, _, _) = check("", "0\nTEXT\n1\nX\n10\n10\n20\n20\n40\n10\n");
+    let right = single["extents"]["max"][0].as_f64().unwrap();
+    assert!((stats["extents"]["max"][0].as_f64().unwrap() - right - 20000.).abs() < 1e-6);
+    assert_eq!(stats["extents"]["max"][1], 30.);
+    assert_eq!(stats["extents"]["min"], json!([10., 20.]));
     assert!(result.get("incomplete").is_none() && stats.get("incomplete").is_none());
     assert_eq!(svg.matches("<text ").count(), 201);
 }

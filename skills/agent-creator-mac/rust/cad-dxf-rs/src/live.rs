@@ -141,10 +141,17 @@ pub fn rpc(
             if trimmed.is_empty() {
                 return Err(format!("Empty response from live bridge for '{method}'"));
             }
-            serde_json::from_str::<Value>(trimmed).map_err(|e| {
+            let parsed = serde_json::from_str::<Value>(trimmed).map_err(|e| {
                 let sample: String = trimmed.chars().take(300).collect();
                 format!("Malformed JSON from live bridge: {sample} ({e})")
-            })
+            })?;
+            if !parsed.is_object() {
+                let sample: String = trimmed.chars().take(300).collect();
+                return Err(format!(
+                    "Malformed non-object JSON from live bridge: {sample}"
+                ));
+            }
+            Ok(parsed)
         }
         Err(e)
             if matches!(
@@ -767,6 +774,9 @@ pub fn snapshot(
     let out_path = if output_path.trim().is_empty() {
         out_dir.join(format!("live_{:08x}.png", fastrand::u32(..)))
     } else {
+        if crate::accore::is_dir_like_path(output_path) {
+            return json!({"ok":false,"error":format!("Output path is a directory: {output_path}")});
+        }
         let exp = expand_path(output_path);
         if exp.is_absolute() {
             exp

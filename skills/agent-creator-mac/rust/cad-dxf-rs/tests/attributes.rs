@@ -130,6 +130,10 @@ fn incomplete_attribute_records_are_reported_in_preview() {
     for (tags, reason) in [
         ("71\n2\n1\nPLAIN\n", "missing embedded MTEXT"),
         (
+            "100\nAcDbText\n71\n4\n1\nPLAIN\n100\nAcDbAttribute\n71\n2\n72\n0\n",
+            "missing embedded MTEXT",
+        ),
+        (
             "1\nPLAIN\n101\nEmbedded Object\n3\nPART\n",
             "incomplete embedded MTEXT",
         ),
@@ -154,5 +158,53 @@ fn incomplete_attribute_records_are_reported_in_preview() {
                 && warnings.contains(reason),
             "{warnings}"
         );
+    }
+}
+
+#[test]
+fn r12_attribute_mirrors_match_modern_text_subclass() {
+    use cad_dxf_rs::render::{raster::render_scene_png_bytes, svg::render_scene_svg_string};
+
+    for flags in [2, 4, 6] {
+        let render = |version, text, attribute, extra| {
+            // R12 has no subclass markers. R2018 reuses 71 and 72 after the tag name.
+            let raw = format!(
+                "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\n{version}\n0\nENDSEC\n\
+                 0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nROOM\n0\nENDBLK\n0\nENDSEC\n\
+                 0\nSECTION\n2\nENTITIES\n0\nINSERT\n2\nROOM\n66\n1\n0\nATTRIB\n\
+                 8\n0\n{text}10\n0\n20\n0\n40\n10\n1\nTEST\n72\n2\n11\n20\n21\n30\n71\n{flags}\n\
+                 {attribute}2\nNAME\n70\n0\n74\n3\n{extra}0\nSEQEND\n0\nENDSEC\n0\nEOF\n"
+            );
+            let doc = parse_bytes(raw.as_bytes(), version).unwrap();
+            let (b, warnings) = compute_entities_extents_checked(&doc, &doc.modelspace_entities());
+            let scene = build_scene(&doc, "Model", false).unwrap();
+            assert!(
+                warnings.is_empty() && !scene.incomplete,
+                "{version}: {warnings:?}"
+            );
+            let label = &scene.texts[0];
+            assert_eq!((label.pos.x, label.pos.y), (20., 30.));
+            assert_eq!(
+                (label.halign, label.valign),
+                (TextHAlign::Right, TextVAlign::Top)
+            );
+            assert_eq!(label.width_factor < 0., flags == 2 || flags == 4);
+            assert_eq!(label.rotation_rad.cos() < 0., flags & 4 != 0);
+            (
+                [b.min_x, b.min_y, b.max_x, b.max_y],
+                render_scene_svg_string(&scene, 1.4, 800.),
+                render_scene_png_bytes(&scene, 4., 2., 100).unwrap(),
+            )
+        };
+        let legacy = render("AC1009", "", "", "");
+        let modern = render(
+            "AC1032",
+            "100\nAcDbText\n",
+            "100\nAcDbAttribute\n",
+            "71\n1\n72\n0\n",
+        );
+        assert_eq!(legacy.0, modern.0);
+        assert_eq!(legacy.1, modern.1);
+        assert!(legacy.2 == modern.2, "PNG mismatch for flags {flags}");
     }
 }

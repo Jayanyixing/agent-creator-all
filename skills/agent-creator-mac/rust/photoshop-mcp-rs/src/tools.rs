@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -323,7 +324,7 @@ fn audit_error(msg: impl Into<String>, exit_code: Option<i32>) -> Value {
     })
 }
 
-fn validate_regular_file(path: &Path, label: &str) -> Result<(), String> {
+fn validate_regular_file(path: &Path, label: &str) -> Result<fs::Metadata, String> {
     let meta = fs::metadata(path)
         .map_err(|e| format!("{label} not found or unreadable '{}': {e}", path.display()))?;
     if !meta.is_file() {
@@ -332,13 +333,33 @@ fn validate_regular_file(path: &Path, label: &str) -> Result<(), String> {
             path.display()
         ));
     }
-    Ok(())
+    Ok(meta)
 }
 
 /// Run `ac-tools psd-audit <path> --json [--expected-text <file>] [--strict-structure]` completely offline (zero Photoshop/Node).
 pub fn run_audit_psd(args: &Map<String, Value>) -> Value {
-    let path_str = match args.get("path").and_then(|v| v.as_str()).map(str::trim) {
-        Some(s) if !s.is_empty() => s,
+    let unknown: Vec<&str> = args
+        .keys()
+        .map(String::as_str)
+        .filter(|k| {
+            !matches!(
+                *k,
+                "path" | "expected_text" | "expected_text_file" | "strict_structure"
+            )
+        })
+        .collect();
+    if !unknown.is_empty() {
+        return audit_error(
+            format!(
+                "Unknown argument(s) for photoshop_audit_psd: {}",
+                unknown.join(", ")
+            ),
+            None,
+        );
+    }
+    // Whitespace can be part of the filename. Trim only when checking for blank input.
+    let path_str = match args.get("path").and_then(Value::as_str) {
+        Some(s) if !s.trim().is_empty() => s,
         _ => return audit_error("'path' must be a non-empty string", None),
     };
     // A relative filename such as "-h" must not become a CLI option.
@@ -347,9 +368,10 @@ pub fn run_audit_psd(args: &Map<String, Value>) -> Value {
     } else {
         PathBuf::from(path_str)
     };
-    if let Err(e) = validate_regular_file(&psd_path, "PSD/PSB file") {
-        return audit_error(e, None);
-    }
+    let requested = match validate_regular_file(&psd_path, "PSD/PSB file") {
+        Ok(meta) => meta,
+        Err(e) => return audit_error(e, None),
+    };
 
     let strict_structure = match args.get("strict_structure") {
         None => false,
@@ -370,9 +392,8 @@ pub fn run_audit_psd(args: &Map<String, Value>) -> Value {
     let expected_file: Option<PathBuf> = if has_exp_file {
         let Some(s) = args
             .get("expected_text_file")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
         else {
             return audit_error("'expected_text_file' must be a non-empty string", None);
         };
@@ -384,11 +405,10 @@ pub fn run_audit_psd(args: &Map<String, Value>) -> Value {
     } else if has_exp {
         match &args["expected_text"] {
             Value::String(s) => {
-                let t = s.trim();
-                if t.is_empty() {
+                if s.trim().is_empty() {
                     return audit_error("'expected_text' file path cannot be empty", None);
                 }
-                let p = PathBuf::from(t);
+                let p = PathBuf::from(s);
                 if let Err(e) = validate_regular_file(&p, "Expected text file") {
                     return audit_error(e, None);
                 }
@@ -509,11 +529,39 @@ pub fn run_audit_psd(args: &Map<String, Value>) -> Value {
     if code == 0 || code == 1 {
         match serde_json::from_str::<Value>(&stdout_str) {
             Ok(Value::Object(mut report)) => {
-                let passed = code == 0
-                    && report
-                        .get("fail")
-                        .and_then(|v| v.as_array())
-                        .is_none_or(|a| a.is_empty());
+                let Some(failures) = report.get("fail").and_then(Value::as_array) else {
+                    return audit_error("Invalid PSD audit report: missing fail array", Some(code));
+                };
+                if let Some(file) = report.get("file") {
+                    // Relative paths share the child's working directory. Allow real aliases,
+                    // including hard links, but never substitute a same-named board.
+                    let reported = file.as_str().and_then(|p| fs::metadata(p).ok());
+                    if !reported
+                        .is_some_and(|m| m.dev() == requested.dev() && m.ino() == requested.ino())
+                    {
+                        return audit_error(
+                            "PSD audit report does not match requested file",
+                            Some(code),
+                        );
+                    }
+                }
+                let passed = code == 0;
+                // On a structural failure, ok can describe either execution or the verdict.
+                if !failures.iter().all(Value::is_string)
+                    || report.get("error").is_some_and(|e| !e.is_null())
+                    || report
+                        .get("ok")
+                        .is_some_and(|v| !v.is_boolean() || (passed && v != true))
+                    || report
+                        .get("passed")
+                        .is_some_and(|v| v.as_bool() != Some(passed))
+                    || report
+                        .get("exit_code")
+                        .is_some_and(|v| v.as_i64() != Some(i64::from(code)))
+                    || passed != failures.is_empty()
+                {
+                    return audit_error("Invalid or contradictory PSD audit result", Some(code));
+                }
                 report.insert("passed".into(), Value::Bool(passed));
                 report.insert("exit_code".into(), json!(code));
                 report

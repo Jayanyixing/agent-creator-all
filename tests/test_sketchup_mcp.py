@@ -605,6 +605,71 @@ class SketchUpRustMCPTest(unittest.TestCase):
         )
         self.assertEqual(init_resps[0]["result"]["serverInfo"]["version"], expected_ver)
 
+    def test_thumbnail_resolves_a_new_parent_before_checking_the_source(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            source = root / "model.skp"
+            _make_synthetic_skp(source, "26.0.428")
+            before = source.read_bytes()
+            alias = root / "linked.png"
+            os.link(source, alias)
+            for i, target in enumerate((source, alias)):
+                with self.subTest(destination=target):
+                    dest = root / f"new{i}" / ".." / target.name
+                    result = self._tool_calls(dict(os.environ, SKETCHUP_MCP_UPSTREAM=str(root / "missing.mjs")),
+                        ("skp_headless_extract_thumbnail", {"path": str(source), "output_path": str(dest), "overwrite": True}))
+                    self.assertTrue(result[0].get("isError"), result)
+                    self.assertEqual(source.read_bytes(), before)
+                    self.assertTrue(alias.samefile(source))
+
+    def test_thumbnail_output_uses_exact_file_name(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            skp = root / "模型.skp"
+            _make_synthetic_skp(skp, "26.0.428")
+            old = root / "图.png"
+            old.write_bytes(b"existing")
+            dest = root / "图.png "
+            result = self._tool_calls(dict(os.environ, SKETCHUP_MCP_UPSTREAM=str(root / "missing.mjs")),
+                ("skp_headless_extract_thumbnail", {"path": str(skp), "output_path": str(dest), "overwrite": True}))
+            self.assertEqual(old.read_bytes(), b"existing")
+            self.assertFalse(result[0].get("isError"), result)
+            self.assertTrue(dest.read_bytes().startswith(b"\x89PNG"))
+
+    def test_missing_parent_conflicts_never_leak_dirs_and_export_rejects_padded_name(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            skp = root / "model.skp"
+            _make_synthetic_skp(skp, "26.0.428")
+            existing_png = root / "existing.png"
+            existing_png.write_bytes(b"keep-png")
+            dir_png = root / "dir.png"
+            dir_png.mkdir()
+            existing_skp = root / "existing.skp"
+            existing_skp.write_bytes(b"keep-skp")
+            dir_skp = root / "dir.skp"
+            dir_skp.mkdir()
+            t_obj = root / "t.obj"
+            t_obj.write_bytes(b"keep-obj")
+
+            env = dict(os.environ, SKETCHUP_MCP_UPSTREAM=str(root / "missing.mjs"))
+            calls = [
+                ("skp_headless_extract_thumbnail", {"path": str(skp), "output_path": str(root / "m1" / ".." / "existing.png"), "overwrite": False}),
+                ("skp_headless_extract_thumbnail", {"path": str(skp), "output_path": str(root / "m2" / ".." / "dir.png"), "overwrite": True}),
+                ("skp_headless_save_version", {"path": str(skp), "output_path": str(root / "m3" / ".." / "existing.skp"), "version": "2020", "overwrite": False}),
+                ("skp_headless_save_version", {"path": str(skp), "output_path": str(root / "m4" / ".." / "dir.skp"), "version": "2020", "overwrite": True}),
+                ("save_model", {"path": str(root / "m5" / ".." / "existing.skp"), "overwrite": False}),
+                ("skp_headless_export_obj", {"path": str(skp), "folder": str(root), "name": " t ", "overwrite": True}),
+            ]
+            results = self._tool_calls(env, *calls)
+            for idx, res in enumerate(results):
+                self.assertTrue(res.get("isError"), f"case {idx} must error: {res}")
+            for leak in ("m1", "m2", "m3", "m4", "m5"):
+                self.assertFalse((root / leak).exists(), f"leaked directory {leak}")
+            self.assertEqual(existing_png.read_bytes(), b"keep-png")
+            self.assertEqual(existing_skp.read_bytes(), b"keep-skp")
+            self.assertEqual(t_obj.read_bytes(), b"keep-obj")
+
     def test_p1_thumbnail_extraction_safety_and_audit_hardening(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
@@ -782,6 +847,26 @@ class SketchUpRustMCPTest(unittest.TestCase):
             self.assertTrue(invalid.get("isError"))
             self.assertEqual(json.loads(regex["content"][0]["text"])["returned"], 0)
             self.assertEqual((root / "[1]/visibility.obj").read_text().count("\nf "), 4)
+
+    @unittest.skipUnless(SKETCHUP_FW is not None, "requires SketchUpAPI.framework on macOS")
+    def test_headless_texture_directory_cannot_redirect_publication(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            model = root / "room.skp"
+            _build_visibility_fixture(model)
+            target, artist = root / "output", root / "artist"
+            target.mkdir()
+            artist.mkdir()
+            (target / "room_textures").symlink_to(artist, target_is_directory=True)
+            (artist / "Wood_A.png").write_bytes(b"original")
+            (target / "room.obj").write_bytes(b"old model")
+            args = dict(path=str(model), folder=str(target), scene="Show", overwrite=True)
+            reply, = self._tool_calls(dict(os.environ), ("skp_headless_export_obj", args))
+            self.assertTrue(reply.get("isError"), reply)
+            self.assertIn("symlink", reply["content"][0]["text"])
+            self.assertEqual((target / "room.obj").read_bytes(), b"old model")
+            self.assertFalse((target / "room.mtl").exists())
+            self.assertEqual({p.name: p.read_bytes() for p in artist.iterdir()}, {"Wood_A.png": b"original"})
 
     def test_invalid_bounds_and_directory_links_are_rejected_before_io(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1438,11 +1523,21 @@ rl.on('close', () => process.exit(0));
             # A failed optional read is not an explicit request to remove old metadata.
             sun = clean_dir / "villa_sun.json"
             sun.write_bytes(b"PREVIOUS_SUN")
-            reply, = self._tool_calls(dict(base_env, MOCK_MODE="missing_sun"),
-                ("export_for_render", dict(folder=str(clean_dir), name="villa", overwrite=True)))
-            self.assertFalse(reply.get("isError"), reply)
-            self.assertNotIn("sun", json.loads(reply["content"][0]["text"])["files"])
+            # Do not publish a fresh OBJ next to stale lighting metadata.
+            obj = clean_dir / "villa.obj"
+            obj.write_bytes(b"PREVIOUS_OBJ")
+            reply, clean = self._tool_calls(dict(base_env, MOCK_MODE="missing_sun"),
+                ("export_for_render", dict(folder=str(clean_dir), name="villa", overwrite=True)),
+                ("export_for_render", dict(folder=str(clean_dir), name="fresh", overwrite=True)))
+            self.assertTrue(reply.get("isError"), reply)
+            self.assertIn("villa_sun.json", reply["content"][0]["text"])
             self.assertEqual(sun.read_bytes(), b"PREVIOUS_SUN")
+            self.assertEqual(obj.read_bytes(), b"PREVIOUS_OBJ")
+            self.assertFalse(clean.get("isError"), clean)
+            bundle = json.loads(clean["content"][0]["text"])
+            self.assertNotIn("sun", bundle["files"])
+            self.assertTrue(any("Sun metadata not exported" in note for note in bundle["notes"]))
+            self.assertTrue((clean_dir / "fresh.obj").is_file())
 
             # B. P2-3: Passthrough mode (SKETCHUP_MCP_ENHANCED=0) sends initialize exactly ONCE
             state_file.write_text(json.dumps({"inits": 0, "undo_calls": 0, "runs": 0}), encoding="utf-8")
@@ -1787,11 +1882,30 @@ rl.on('close', () => process.exit(0));
             self.assertFalse(r_cap_ov[3]["result"].get("isError", False), r_cap_ov[3])
             self.assertTrue((root / "cap_clean/01_current.png").is_file())
 
+            def shot_size(reply):
+                detail = next(block["text"] for block in reply["content"] if block["type"] == "text")
+                capture = json.loads(detail)["captures"][0]
+                return capture["width"], capture["height"]
+
+            # The request is sized for the viewport. Metadata describes the
+            # decoded file when the actual encoder emitted a different size.
+            self.assertEqual(shot_size(r_cap_ov[3]["result"]), (4, 4))
+
             shots = self._tool_calls(dict(base_env, CAPTURE_MODE="folder"),
                 ("capture_views", {"views": json.dumps([{"label": "East..West", "solo_tags": ["Fixture"]}]),
                                    "output_dir": str(root / "folder")}))
             self.assertFalse(shots[0].get("isError"), shots)
             self.assertTrue((root / "folder/01_East..West.jpg").is_file())
+            self.assertEqual(shot_size(shots[0]), (1, 1))
+            previous = root / "folder/01_current.png"
+            previous.write_bytes(b"keep")
+            exact = root / "folder "
+            distinct = self._tool_calls(dict(base_env, CAPTURE_MODE="ok_png"),
+                ("capture_views", {"views": ["current"], "format": "png",
+                                   "output_dir": str(exact), "overwrite": True}))
+            self.assertFalse(distinct[0].get("isError"), distinct)
+            self.assertEqual(previous.read_bytes(), b"keep")
+            self.assertTrue((exact / "01_current.png").is_file())
             preview = self._tool_calls(base_env, ("screenshot", {"format": "jpeg", "view": ""}))
             self.assertFalse(preview[0].get("isError"), preview)
             self.assertEqual(preview[0]["content"][0]["type"], "image")

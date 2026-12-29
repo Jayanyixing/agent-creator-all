@@ -34,7 +34,7 @@
 | --- | --- |
 | 编辑后自动回看 | 支持的编辑工具默认 `feedback="auto"`。整图为长边最多 1536 px 的 JPEG。大画布上的小图层还会返回原尺寸 PNG。查询、保存和关闭通常不回图。 |
 | 单独看画面 | `photoshop_inspect_canvas` 需要当前活动文档正整数 ID。`feedback` 可选 `overview`、`detail`、`both`。只读脚本没有历史变化时，单独调用取图。 |
-| 离线审计 PSD | `photoshop_audit_psd`（`readOnlyHint: true`）直接调用 `ac-tools psd-audit` 检查磁盘 PSD/PSB 的分组、图层、0 透明度、隐藏/占位文字与 `--expected-text` 清单，**无需打开 Photoshop 或启动 Node**（103–126 MB 展板 3.5–4.3 ms）。 |
+| 离线审计 PSD | `photoshop_audit_psd`（`readOnlyHint: true`）直接调用 `ac-tools psd-audit` 检查磁盘 PSD/PSB 的分组、图层、0 透明度、隐藏/占位文字与 `--expected-text` 清单，**无需打开 Photoshop 或启动 Node**。合成图的 RLE 数据会逐行核对解码长度，具体显示效果仍须重开复核。 |
 | 看指定区域 | `focus_rect=[左,上,宽,高]` 以原稿左上角为原点，宽高各 1 至 1536 px。看边界时让相邻检查区域适当交叠。 |
 | 对比改动 | 先取基准总览，再以 `compare=true` 编辑并获取总览。上次总览只在同一服务进程的内存中保留一张，同文档、同尺寸才返回对照。换板后重新取基准。 |
 | 非视觉操作 | 需要原样执行纯数据脚本时用 `feedback="off"`。不得用它绕开可见改动的回看。 |

@@ -62,6 +62,7 @@ dependencies = [
  "libc",
  "png",
  "regex",
+ "rustix",
  "serde_json",
  "tempfile",
  "tiny-skia",

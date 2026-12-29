@@ -118,9 +118,12 @@ def rpc(method: str, params: dict | None = None, timeout: float = 30.0) -> dict:
         raise LiveBridgeError(f"Empty response from live bridge for '{method}'")
     line = text.splitlines()[0]
     try:
-        return json.loads(line)
+        parsed = json.loads(line)
     except json.JSONDecodeError as e:
         raise LiveBridgeError(f"Malformed JSON from live bridge: {line[:300]}") from e
+    if not isinstance(parsed, dict):
+        raise LiveBridgeError(f"Malformed non-object JSON from live bridge: {line[:300]}")
+    return parsed
 
 
 def _resolve_template(template: str) -> str:
@@ -526,7 +529,10 @@ def snapshot(
     if not output_path:
         out_path = str(out_dir / f"live_{uuid.uuid4().hex[:8]}.png")
     else:
-        out_path = str(Path(output_path).expanduser().absolute())
+        raw = os.fspath(output_path)
+        if raw.endswith(("/", os.sep, "/.", "/..")) or raw in (".", ".."):
+            return {"ok": False, "error": f"Output path is a directory: {output_path}"}
+        out_path = str(Path(raw).expanduser().absolute())
     if mode_norm not in ("window", "dxf_preview"):
         return {"ok": False, "error": f"Unsupported snapshot mode {mode!r}"}
     allowed = (".png",) if mode_norm == "window" else (".png", ".svg")

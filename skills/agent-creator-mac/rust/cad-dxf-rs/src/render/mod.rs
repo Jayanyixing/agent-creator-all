@@ -88,6 +88,11 @@ fn preview_inner(
             .unwrap_or("preview");
         preview_dir.join(format!("{stem}_{}.png", random_hex8()))
     } else {
+        if crate::accore::is_dir_like_path(output_path) {
+            return Err(DxfLoadError::simple(format!(
+                "Output path is a directory: {output_path}"
+            )));
+        }
         PathBuf::from(output_path)
     };
 

@@ -39,7 +39,7 @@ VALID_JPG_B64 = (
 
 
 class _McpSession:
-    def __init__(self, binary: Path, extra_env: dict[str, str] | None = None) -> None:
+    def __init__(self, binary: Path, extra_env: dict[str, str] | None = None, *, cwd: Path | None = None) -> None:
         env = dict(os.environ)
         for key in (
             "PSMCP_VISUAL",
@@ -54,6 +54,7 @@ class _McpSession:
             env.update(extra_env)
         self.proc = subprocess.Popen(
             [str(binary)],
+            cwd=cwd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -663,6 +664,7 @@ esac
             with _McpSession(
                 self.bin,
                 {"PHOTOSHOP_MCP_UPSTREAM": str(trap), "AC_TOOLS_BIN": str(mock_ac)},
+                cwd=root,  # The mock reports relative paths.
             ) as mcp:
                 mcp.initialize()
 
@@ -688,6 +690,43 @@ esac
                 self.assertTrue(r_missing.get("isError"))
 
             self.assertFalse(sentinel.exists(), "photoshop_audit_psd must never launch upstream Node")
+
+    def test_offline_audit_report_matches_requested_file_and_exit_status(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            board = root / "board.psd"
+            board.write_bytes(b"mock")
+            (root / " board.psd").write_bytes(b"mock")
+            (root / "link.psd").symlink_to(board.name)
+            os.link(board, root / "hard.psd")
+            tool = root / "ac-tools"
+            tool.write_text('#!/bin/sh\ncat report.json\nexit "$(cat status)"\n')
+            tool.chmod(0o700)
+            env = {"PHOTOSHOP_MCP_UPSTREAM": str(root / "unused"), "AC_TOOLS_BIN": str(tool)}
+            with _McpSession(self.bin, env, cwd=root) as mcp:
+                mcp.initialize()
+
+                def audit(status, **fields):
+                    (root / "report.json").write_text(json.dumps({"fail": [], **fields}))
+                    (root / "status").write_text(str(status))
+                    return mcp.call_tool("photoshop_audit_psd", {"path": str(board)})
+
+                self.assertTrue(audit(0)["structuredContent"]["passed"])
+                for name in (str(board), board.name, "link.psd", "hard.psd"):
+                    reply = audit(0, file=name, passed=True, exit_code=0, ok=True)
+                    self.assertTrue(reply["structuredContent"]["passed"], reply)
+                for fields in [{"file": " board.psd"}, {"file": "missing.psd"}, {"file": None},
+                               {"passed": False}, {"exit_code": 1}, {"ok": "false"}]:
+                    with self.subTest(fields=fields):
+                        reply = audit(0, **fields)
+                        self.assertTrue(reply.get("isError"), reply)
+                        self.assertFalse(reply["structuredContent"]["passed"])
+                for ok in (True, False):
+                    reply = audit(1, fail=["missing label"], exit_code=1, passed=False, ok=ok)
+                    self.assertFalse(reply.get("isError", False), reply)
+                    self.assertFalse(reply["structuredContent"]["passed"])
+                    self.assertEqual(reply["structuredContent"]["fail"], ["missing label"])
+                self.assertTrue(audit(1, fail=["missing label"], passed=True).get("isError"))
 
     def test_photoshop_audit_psd_real_ac_tools_bounds_and_truncation(self) -> None:
         ac_bin = build_binary("ac-tools")
@@ -749,6 +788,7 @@ esac
             with _McpSession(
                 self.bin,
                 {"PHOTOSHOP_MCP_UPSTREAM": str(trap), "AC_TOOLS_BIN": str(ac_bin)},
+                cwd=root,
             ) as mcp:
                 mcp.initialize()
 
@@ -758,6 +798,23 @@ esac
                 self.assertTrue(r_ok["structuredContent"]["passed"])
                 self.assertEqual(r_ok["structuredContent"]["audit_scope"], "layer_inventory_and_min_container")
                 self.assertTrue(r_ok["structuredContent"]["photoshop_reopen_required"])
+
+                # Trimming either filename would silently audit a different, passing board.
+                (root / "labels.txt").write_text("展板主标题", encoding="utf-8")
+                for board, labels in ((" valid.psd", " labels.txt"), ("valid.psd ", "labels.txt ")):
+                    shutil.copyfile(off_canvas_psd, root / board)
+                    (root / labels).write_text("缺失文字", encoding="utf-8")
+                    for args in ({"path": board, "expected_text": expected},
+                                 {"path": "valid.psd", "expected_text": labels},
+                                 {"path": "valid.psd", "expected_text_file": labels}):
+                        with self.subTest(args=args):
+                            result = mcp.call_tool("photoshop_audit_psd", args)
+                            self.assertFalse(result.get("isError", False))
+                            self.assertEqual(result["structuredContent"]["exit_code"], 1)
+                for key in ("path", "expected_text", "expected_text_file"):
+                    result = mcp.call_tool("photoshop_audit_psd", {"path": "valid.psd", key: " \t "})
+                    self.assertTrue(result.get("isError"))
+                    self.assertIn("empty", result["structuredContent"]["error"])
 
                 # Removing a decorative layer must not force an otherwise complete board to fail.
                 simple = root / "simple.psd"
@@ -853,3 +910,115 @@ esac
                 )
                 self.assertTrue(insp.get("isError"), f"expected IEND CRC rejection, got: {insp}")
                 self.assertIn("CRC mismatch", "\n".join(b.get("text", "") for b in insp["content"]))
+
+    def test_upstream_rejects_null_initialize_and_non_array_tool_content(self):
+        with tempfile.TemporaryDirectory() as td:
+            mock_bad = Path(td) / "mock_bad_schema.mjs"
+            mock_bad.write_text(
+                """#!/usr/bin/env node
+import readline from 'readline';
+const mode = process.env.BAD_MODE || 'null_init';
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id === undefined) return;
+  if (msg.method === 'initialize') {
+    if (mode === 'null_init') {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: null }) + '\\n');
+    } else {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0', id: msg.id,
+        result: { protocolVersion: '2025-03-26', serverInfo: { name: 'ps', version: '1' }, capabilities: { tools: {} } }
+      }) + '\\n');
+    }
+  } else if (msg.method === 'tools/list') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0', id: msg.id,
+      result: { tools: [{ name: 'photoshop_ping', description: 'ping', inputSchema: { type: 'object', properties: {} } }] }
+    }) + '\\n');
+  } else if (msg.method === 'tools/call') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0', id: msg.id,
+      result: { content: 'NOT_AN_ARRAY', structuredContent: { ok: true } }
+    }) + '\\n');
+  }
+});
+""",
+                encoding="utf-8",
+            )
+            with _McpSession(
+                self.bin,
+                {"PHOTOSHOP_MCP_UPSTREAM": str(mock_bad), "BAD_MODE": "null_init", "PSMCP_VISUAL": "0"},
+            ) as mcp:
+                resp = mcp.request(
+                    "initialize",
+                    {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "t", "version": "1"},
+                    },
+                )
+                self.assertIn("error", resp, f"null initialize must error: {resp}")
+                self.assertIn("Missing or invalid response to 'initialize'", resp["error"]["message"])
+            # Missing or non-string method must return -32600 immediately without spawning upstream.
+            spawn_marker = Path(td) / "spawned.txt"
+            mock_marker = Path(td) / "mock_marker.mjs"
+            mock_marker.write_text(
+                f"#!/usr/bin/env node\nimport fs from 'fs'; fs.writeFileSync({str(spawn_marker)!r}, 'spawned');\n",
+                encoding="utf-8",
+            )
+            with _McpSession(
+                self.bin,
+                {"PHOTOSHOP_MCP_UPSTREAM": str(mock_marker), "PSMCP_VISUAL": "1"},
+            ) as mcp:
+                for bad_id, raw_req in (
+                    (100, {"jsonrpc": "2.0", "id": 100}),
+                    (101, {"jsonrpc": "2.0", "id": 101, "method": 12345}),
+                    (102, {"jsonrpc": "2.0", "id": 102, "method": ""}),
+                ):
+                    mcp.proc.stdin.write(json.dumps(raw_req) + "\n")
+                    mcp.proc.stdin.flush()
+                    reply = json.loads(mcp.proc.stdout.readline())
+                    self.assertEqual(reply["id"], bad_id)
+                    self.assertEqual(reply["error"]["code"], -32600, reply)
+            self.assertFalse(spawn_marker.exists(), "malformed method must not spawn upstream")
+            with _McpSession(
+                self.bin,
+                {"PHOTOSHOP_MCP_UPSTREAM": str(mock_bad), "BAD_MODE": "bad_content", "PSMCP_VISUAL": "1"},
+            ) as mcp:
+                mcp.initialize()
+                call = mcp.call_tool("photoshop_ping", {})
+                self.assertTrue(call.get("isError"), f"non-array content must fail: {call}")
+                self.assertIn("Invalid tool result content", "\n".join(b.get("text", "") for b in call["content"]))
+
+            # Unknown arguments on photoshop_audit_psd, missing/non-string tools/call name,
+            # and null id must be rejected without spawning upstream.
+            spawn_marker2 = Path(td) / "spawned2.txt"
+            mock_marker2 = Path(td) / "mock_marker2.mjs"
+            mock_marker2.write_text(
+                f"#!/usr/bin/env node\nimport fs from 'fs'; fs.writeFileSync({str(spawn_marker2)!r}, 'spawned');\n",
+                encoding="utf-8",
+            )
+            fake_psd = Path(td) / "board.psd"
+            fake_psd.write_bytes(b"8BPS" + b"\x00" * 32)
+            with _McpSession(
+                self.bin,
+                {"PHOTOSHOP_MCP_UPSTREAM": str(mock_marker2), "PSMCP_VISUAL": "1"},
+            ) as mcp:
+                mcp.initialize()
+                bad_audit = mcp.call_tool("photoshop_audit_psd", {"path": str(fake_psd), "strict": True})
+                self.assertTrue(bad_audit.get("isError"), bad_audit)
+                self.assertIn("Unknown argument", bad_audit["structuredContent"]["error"])
+
+                for raw_req, expected_code in (
+                    ({"jsonrpc": "2.0", "id": None, "method": "ping"}, -32600),
+                    ({"jsonrpc": "2.0", "id": 201, "method": "tools/call", "params": {}}, -32602),
+                    ({"jsonrpc": "2.0", "id": 202, "method": "tools/call", "params": {"name": 123, "arguments": {}}}, -32602),
+                    ({"jsonrpc": "2.0", "id": 203, "method": "tools/call", "params": "not-obj"}, -32602),
+                ):
+                    mcp.proc.stdin.write(json.dumps(raw_req) + "\n")
+                    mcp.proc.stdin.flush()
+                    reply = json.loads(mcp.proc.stdout.readline())
+                    self.assertEqual(reply["error"]["code"], expected_code, reply)
+            self.assertFalse(spawn_marker2.exists(), "malformed tools/call must not spawn upstream")

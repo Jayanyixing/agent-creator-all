@@ -45,6 +45,10 @@ impl Expansion {
         self.path.pop();
     }
 
+    pub fn in_block(&self) -> bool {
+        !self.path.is_empty()
+    }
+
     fn warn(&mut self, next: Option<&str>, reason: &str) {
         if self.warnings.len() > MAX_WARNINGS {
             return;

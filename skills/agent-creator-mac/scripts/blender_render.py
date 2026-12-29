@@ -7,11 +7,13 @@ import argparse
 import json
 import math
 import os
+import re
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 
 DEFAULT_BLENDER = "/Applications/Blender.app/Contents/MacOS/Blender"
@@ -53,11 +55,18 @@ def parse_vec3(raw: str) -> tuple[float, float, float]:
     return (parts[0], parts[1], parts[2])
 
 
+def _parse_output_path(raw: str | Path) -> Path:
+    s = os.fspath(raw)
+    if not s or s.endswith(("/", os.sep, "/.", "/..")) or s in (".", ".."):
+        raise ValueError(f"Output is not a regular file (directory-like path): {raw}")
+    return Path(s)
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Import 3D export (.obj/.glb/.fbx/.usd/.blend) into macOS Blender and render.")
     ap.add_argument("input", nargs="?", type=Path, help="Input .obj/.glb/.gltf/.fbx/.usd/.usdz/.blend file")
-    ap.add_argument("-o", "--output", type=Path, help="Render output PNG path")
-    ap.add_argument("--save-blend", type=Path, help="Save configured Blender scene to .blend")
+    ap.add_argument("-o", "--output", help="Render output PNG path")
+    ap.add_argument("--save-blend", help="Save configured Blender scene to .blend")
     ap.add_argument("--allow-in-place", action="store_true", help="Allow --save-blend to update the same .blend input or Live project")
     ap.add_argument("--cameras", type=Path, help="Optional SketchUp cameras JSON (auto-detected for .obj)")
     ap.add_argument("--lights", type=Path, help="Optional SketchUp LT lights JSON (auto-detected for .obj)")
@@ -77,7 +86,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--no-sky", action="store_true", help="Skip adding physical sky (keep flat ambient or .blend world)")
     ap.add_argument("--info", action="store_true", help="Print scene summary JSON and exit without rendering")
     ap.add_argument("--self-test", action="store_true", help="Run built-in unit self-checks and exit")
-    return ap.parse_args(argv)
+    ns = ap.parse_args(argv)
+    if ns.output is not None:
+        ns.output = _parse_output_path(ns.output)
+    if ns.save_blend is not None:
+        ns.save_blend = _parse_output_path(ns.save_blend)
+    return ns
 
 
 def _load_sun_angles(sun_path: Path) -> tuple[float, float] | None:
@@ -111,9 +125,8 @@ def _self_test() -> None:
 
 
 def _same_file(a: Path, b: Path) -> bool:
-    if a.resolve() == b.resolve():
-        return True
-    return a.exists() and b.exists() and a.samefile(b)
+    a, b = a.resolve(), b.resolve()
+    return a == b or (a.exists() and b.exists() and a.samefile(b))
 
 
 def _check_metadata_files(args):
@@ -136,9 +149,10 @@ def _check_outputs(args, src, live_project):
     for dest, suffix in [(args.output, ".png"), (args.save_blend, ".blend")]:
         if not dest:
             continue
-        if dest.suffix.lower() != suffix or dest.resolve().suffix.lower() != suffix:
+        resolved = dest.resolve()
+        if dest.suffix.lower() != suffix or resolved.suffix.lower() != suffix:
             raise ValueError(f"Expected a {suffix} output path: {dest}")
-        if dest.exists() and not dest.is_file():
+        if resolved.exists() and not resolved.is_file():
             raise ValueError(f"Output is not a regular file: {dest}")
         for original in (src, live_project, args.cameras, args.lights, args.sun):
             if not original or not _same_file(original, dest):
@@ -151,15 +165,215 @@ def _check_outputs(args, src, live_project):
             raise ValueError(f"Output conflicts with input {original}. Use --allow-in-place only for a .blend update.")
 
 
-def _render_png(bpy, sc, path: Path):
+def _image_candidate_paths(bpy, image) -> list[Path]:
+    """Return all on-disk file paths belonging to a FILE, TILED (UDIM), or SEQUENCE image."""
+    raw = bpy.path.abspath(image.filepath, library=image.library)
+    base = Path(raw)
+    candidates = [base]
+    source = getattr(image, "source", "FILE")
+    re_flags = re.IGNORECASE if sys.platform in ("darwin", "win32") else 0
+    if source == "TILED":
+        tile_numbers = [getattr(t, "number", None) for t in getattr(image, "tiles", ())]
+        tile_numbers = [n for n in tile_numbers if isinstance(n, int)]
+        if "<UDIM>" in raw:
+            for num in tile_numbers:
+                candidates.append(Path(raw.replace("<UDIM>", str(num))))
+            if not tile_numbers:
+                candidates.append(Path(raw.replace("<UDIM>", "1001")))
+            # Also match any existing 4-digit UDIM tiles matching the pattern in parent dir.
+            parent = base.parent
+            if parent.is_dir():
+                pat = re.compile(
+                    "^" + re.escape(base.name).replace(re.escape("<UDIM>"), r"\d{4}") + "$",
+                    re_flags,
+                )
+                try:
+                    for entry in parent.iterdir():
+                        if pat.match(entry.name):
+                            candidates.append(entry)
+                except OSError:
+                    pass
+        else:
+            # Blender may store the concrete first tile (e.g. tile.1001.png) in filepath.
+            m = re.search(r"(\d{4})(?=\.[^.]+$)", base.name)
+            if m:
+                prefix = base.name[: m.start(1)]
+                suffix = base.name[m.end(1) :]
+                for num in tile_numbers:
+                    candidates.append(base.with_name(f"{prefix}{num}{suffix}"))
+                if base.parent.is_dir():
+                    pat = re.compile(
+                        "^" + re.escape(prefix) + r"\d{4}" + re.escape(suffix) + "$",
+                        re_flags,
+                    )
+                    try:
+                        for entry in base.parent.iterdir():
+                            if pat.match(entry.name):
+                                candidates.append(entry)
+                    except OSError:
+                        pass
+    elif source == "SEQUENCE":
+        # Match numbered frames in the same directory sharing prefix + digit run + suffix.
+        m = re.search(r"(\d+)(?=\.[^.]+$)", base.name)
+        if m and base.parent.is_dir():
+            prefix = base.name[: m.start(1)]
+            suffix = base.name[m.end(1) :]
+            pat = re.compile("^" + re.escape(prefix) + r"\d+" + re.escape(suffix) + "$", re_flags)
+            try:
+                for entry in base.parent.iterdir():
+                    if pat.match(entry.name):
+                        candidates.append(entry)
+            except OSError:
+                pass
+    return candidates
+
+
+def _movieclip_candidate_paths(bpy, clip) -> list[Path]:
+    """Return all on-disk file paths belonging to a MovieClip (movie or PNG/image sequence)."""
+    raw = bpy.path.abspath(clip.filepath, library=clip.library)
+    base = Path(raw)
+    candidates = [base]
+    re_flags = re.IGNORECASE if sys.platform in ("darwin", "win32") else 0
+    if getattr(clip, "source", "") == "SEQUENCE" or base.suffix.lower() in {
+        ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".tga", ".bmp", ".exr", ".webp", ".dpx", ".cin", ".hdr"
+    }:
+        m = re.search(r"(\d+)(?=\.[^.]+$)", base.name)
+        if m and base.parent.is_dir():
+            prefix = base.name[: m.start(1)]
+            suffix = base.name[m.end(1) :]
+            pat = re.compile("^" + re.escape(prefix) + r"\d+" + re.escape(suffix) + "$", re_flags)
+            try:
+                for entry in base.parent.iterdir():
+                    if pat.match(entry.name):
+                        candidates.append(entry)
+            except OSError:
+                pass
+    return candidates
+
+
+def _image_has_unpacked_conflict(bpy, image, output: Path) -> bool:
+    if not image.filepath or image.source not in {"FILE", "SEQUENCE", "TILED"}:
+        return False
+    if image.source != "TILED":
+        if image.packed_file:
+            return False
+        return any(_same_file(output, cand) for cand in _image_candidate_paths(bpy, image))
+    # For UDIM (TILED) images, individual tiles may be packed while sibling tiles remain unpacked.
+    packed_paths = []
+    for pf in getattr(image, "packed_files", ()):
+        pf_path = getattr(pf, "filepath", "")
+        if pf_path:
+            packed_paths.append(Path(bpy.path.abspath(pf_path, library=image.library)))
+    for cand in _image_candidate_paths(bpy, image):
+        if _same_file(output, cand):
+            if not any(_same_file(cand, pp) for pp in packed_paths):
+                return True
+    return False
+
+
+def _check_external_images(bpy, scene, output):
+    if not output:
+        return
+    # Use exactly the path _render_png will replace, including a parent
+    # step after a nonexistent directory.
+    output = output.resolve()
+    if not output.is_file():
+        return
+    # Walk sequencer strips (including nested SceneStrips) and collect all scenes in use.
+    active_scenes = set()
+    scene_queue = [scene]
+    while scene_queue:
+        cur = scene_queue.pop()
+        if cur is None or cur in active_scenes:
+            continue
+        active_scenes.add(cur)
+        cur_lib = getattr(cur, "library", None)
+        seq_ed = getattr(cur, "sequence_editor", None)
+        if seq_ed is None:
+            continue
+        strips = getattr(seq_ed, "strips_all", None)
+        if strips is None:
+            strips = getattr(seq_ed, "sequences_all", ())
+        for strip in strips:
+            stype = getattr(strip, "type", "")
+            if stype == "IMAGE":
+                base_dir = Path(bpy.path.abspath(getattr(strip, "directory", ""), library=cur_lib))
+                for elem in getattr(strip, "elements", ()):
+                    fname = getattr(elem, "filename", "")
+                    if fname and _same_file(output, base_dir / fname):
+                        raise ValueError(f"Render output conflicts with an external image used by this scene: {output}")
+            elif stype == "MOVIE":
+                fpath = getattr(strip, "filepath", "")
+                if fpath and _same_file(output, Path(bpy.path.abspath(fpath, library=cur_lib))):
+                    raise ValueError(f"Render output conflicts with an external media file used by this scene: {output}")
+            elif stype == "CLIP":
+                clip = getattr(strip, "clip", None)
+                if clip is not None and getattr(clip, "filepath", ""):
+                    if any(_same_file(output, cand) for cand in _movieclip_candidate_paths(bpy, clip)):
+                        raise ValueError(f"Render output conflicts with an external movieclip used by this scene: {output}")
+            elif stype == "SCENE":
+                sub_scene = getattr(strip, "scene", None)
+                if sub_scene is not None and sub_scene not in active_scenes:
+                    scene_queue.append(sub_scene)
+    # Imported material paths are known only after loading the model. Trace
+    # users through node groups and instances, ignoring unrelated previews.
+    pending = {
+        image for image in bpy.data.images
+        if _image_has_unpacked_conflict(bpy, image, output)
+    }
+    pending.update(
+        clip for clip in getattr(bpy.data, "movieclips", ())
+        if getattr(clip, "filepath", "")
+        and any(_same_file(output, cand) for cand in _movieclip_candidate_paths(bpy, clip))
+    )
+    if not pending:
+        return
+    users = bpy.data.user_map()
+    seen = set()
+    while pending:
+        block = pending.pop()
+        if block in active_scenes:
+            raise ValueError(f"Render output conflicts with an external image used by this scene: {output}")
+        seen.add(block)
+        pending.update(users.get(block, set()) - seen)
+
+
+def _render_png(bpy, sc, path: Path, *, camera_view=False):
     path = path.resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
-    sc.render.image_settings.file_format = "PNG"
-    expected = (sc.render.resolution_x, sc.render.resolution_y)
-    with tempfile.TemporaryDirectory(dir=path.parent) as temp:
+    render = sc.render
+    image = render.image_settings
+    expected = (render.resolution_x, render.resolution_y)
+    # Blender 5 separates movies and multi-layer EXR from still formats.
+    # Changing media or format can also coerce color and stereo settings.
+    before = {key: getattr(image, key)
+              for key in ("media_type", "file_format", "color_mode", "color_depth", "views_format")
+              if hasattr(image, key)}
+    original_path, multiview = render.filepath, render.use_multiview
+    with tempfile.TemporaryDirectory(dir=path.parent) as temp, ExitStack() as restore:
         staged = Path(temp) / "render.png"
-        sc.render.filepath = str(staged)
+        if camera_view:
+            # A video strip replaces the still entirely, and a timeline marker
+            # can switch cameras when Blender evaluates the current frame.
+            if render.use_sequencer and sc.sequence_editor:
+                restore.callback(setattr, render, "use_sequencer", True)
+                render.use_sequencer = False
+            markers = [m for m in sc.timeline_markers if m.camera]
+            if markers:
+                camera = sc.camera
+                restore.callback(setattr, sc, "camera", camera)
+                for marker in markers:
+                    restore.callback(setattr, marker, "camera", marker.camera)
+                    marker.camera = None
+                sc.camera = camera
         try:
+            render.use_multiview = False
+            if "media_type" in before:
+                image.media_type = "IMAGE"
+            image.file_format = "PNG"
+            if render.film_transparent:
+                image.color_mode = "RGBA"
+            render.filepath = str(staged)
             _require_finished(bpy.ops.render.render(write_still=True), f"render {path}")
             with staged.open("rb") as stream:
                 header = stream.read(24)
@@ -171,7 +385,10 @@ def _render_png(bpy, sc, path: Path):
             staged.replace(path)
             return list(actual)
         finally:
-            sc.render.filepath = str(path)
+            render.filepath = original_path
+            render.use_multiview = multiview
+            for key, value in before.items():
+                setattr(image, key, value)
 
 
 def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False, replace_scene=False) -> dict:
@@ -223,9 +440,10 @@ def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False
         _require_finished(status, f"import {src}")
 
     sc = bpy.context.scene
-    bounds = _scene_bounds(sc, Vector)
     if args.info:
+        bounds = _scene_bounds(bpy, sc, Vector, include_hidden=True)
         return _scene_summary(bpy, sc, src, args, bounds)
+    _check_external_images(bpy, sc, args.output)
     if ext == ".obj":
         _tune_obj_materials(set(bpy.data.materials) - existing_materials)
 
@@ -249,20 +467,27 @@ def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False
     # A plain append keeps the artist's settings. Explicit sun options also
     # work here without switching cameras or changing render preferences.
     if live and not replace_scene and flags <= {"--save-blend", "--allow-in-place", "--cameras", "--lights", "--no-sky"} | sky_flags:
+        bounds = _scene_bounds(bpy, sc, Vector, include_hidden=False)
         if not args.no_sky and flags & sky_flags:
             _setup_sky_world(bpy, sc, elevation, rotation, args.sky_strength)
         if args.save_blend:
             _save_scene(bpy, args.save_blend)
         return _scene_summary(bpy, sc, src, args, bounds)
 
-    bounds_min, bounds_max = bounds
     if args.eye and args.target:
         aspect = _set_custom_camera(bpy, sc, parse_vec3(args.eye), parse_vec3(args.target), args.fov, Matrix, Vector)
     else:
         aspect = _select_camera(sc, args.camera, imported)
     need_bird = not args.eye and (args.camera.strip().lower() == "birdseye" or sc.camera is None)
-    preserve_world = is_blend or (live and not replace_scene and sc.world is not None)
-    if not args.no_sky and (not preserve_world or angles or flags & sky_flags):
+    bounds = _scene_bounds(bpy, sc, Vector, include_hidden=False, framing=True, birdseye=need_bird)
+    # Keep wire-only models usable for editing without promising a visible PNG.
+    if need_bird and bounds[0] is None and not args.output:
+        bounds = _scene_bounds(bpy, sc, Vector, include_hidden=False, framing=True)
+    bounds_min, bounds_max = bounds
+    # Auto-detected OBJ sunlight belongs to a fresh import. Picking a camera
+    # or rendering an append must not replace the artist's existing world.
+    preserve_world = is_blend or (live and not replace_scene)
+    if not args.no_sky and (not preserve_world or flags & sky_flags):
         _setup_sky_world(bpy, sc, elevation, rotation, args.sky_strength)
     elif not preserve_world and sc.world is None:
         w = bpy.data.worlds.new("World")
@@ -281,7 +506,10 @@ def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False
     if args.save_blend:
         _save_scene(bpy, args.save_blend)
 
-    rendered_size = _render_png(bpy, sc, args.output) if args.output else None
+    # Default .blend renders retain the original edit. An explicit camera or
+    # freshly synthesized Auto_Birdseye requests that 3D view for the still only.
+    camera_view = bool(args.eye or args.camera.strip().lower() != "auto" or imported or need_bird)
+    rendered_size = _render_png(bpy, sc, args.output, camera_view=camera_view) if args.output else None
     return _scene_summary(bpy, sc, src, args, bounds, device_used, rendered_size)
 
 
@@ -319,7 +547,9 @@ def _scene_summary(bpy, sc, src, args, bounds, device=None, rendered_size=None):
         },
         "engine": sc.render.engine,
         "device": device or (sc.cycles.device if cycles else None),
-        "samples": sc.cycles.samples if cycles else None,
+        "samples": sc.cycles.samples if cycles else (
+            sc.eevee.taa_render_samples if sc.render.engine == "BLENDER_EEVEE" else None
+        ),
         "resolution": rendered_size or [n * sc.render.resolution_percentage // 100
                                        for n in (sc.render.resolution_x, sc.render.resolution_y)],
         "blend": str(args.save_blend.resolve()) if args.save_blend else None,
@@ -399,9 +629,9 @@ def _load_lights(bpy, sc, lights_path: Path) -> None:
     lights = json.loads(lights_path.read_text(encoding="utf-8"))
     if not lights:
         return
-    coll = bpy.data.collections.get("LT lights") or bpy.data.collections.new("LT lights")
-    if coll.name not in sc.collection.children:
-        sc.collection.children.link(coll)
+    # Collection names are file-wide. Reusing one could edit a different scene.
+    coll = bpy.data.collections.new("LT lights")
+    sc.collection.children.link(coll)
     for i, lt in enumerate(lights):
         d = bpy.data.lights.new(f"{lt['tag']} {i + 1}", "AREA")
         d.shape = "RECTANGLE"
@@ -417,19 +647,146 @@ def _load_lights(bpy, sc, lights_path: Path) -> None:
         coll.objects.link(ob)
 
 
-def _scene_bounds(sc, Vector):
-    xs, ys, zs = [], [], []
-    for o in sc.objects:
-        if o.type != "MESH":
+def _render_objects(roots, visible=None):
+    # A link through any enabled collection path is enough. Viewport hiding
+    # alone does not exclude a mesh or a collection instance from a render.
+    pending = list(roots)
+    objects = set()
+    while pending:
+        node = pending.pop()
+        # View layers expose LayerCollection, instancers expose Collection.
+        collection = getattr(node, "collection", node)
+        if getattr(node, "exclude", False) or collection.hide_render:
             continue
-        for c in o.bound_box:
-            p = o.matrix_world @ Vector(c)
-            xs.append(p.x)
-            ys.append(p.y)
-            zs.append(p.z)
-    if not xs:
-        return None, None
-    return Vector((min(xs), min(ys), min(zs))), Vector((max(xs), max(ys), max(zs)))
+        if visible is not None:
+            visible.add(collection)
+            visible.add(node)
+        objects.update(obj for obj in collection.objects if not obj.hide_render)
+        pending.extend(node.children)
+    return objects
+
+
+def _match_render_visibility(collections, objects, restore):
+    # Python exposes a viewport graph. Match the render switches only while
+    # measuring, including render-only collections and instanced children.
+    def change(target, key, value):
+        old = getattr(target, key)
+        if value != old:
+            setattr(target, key, value)
+            restore.callback(setattr, target, key, old)
+
+    for node in collections:
+        change(node, "hide_viewport", False)
+    for obj in objects:
+        change(obj, "hide_viewport", False)
+        for mod in obj.modifiers:
+            change(mod, "show_viewport", mod.show_render)
+
+
+def _scene_bounds(bpy, sc, Vector, *, include_hidden, framing=False, birdseye=False):
+    from mathutils import Matrix
+
+    geometry = {"MESH", "CURVE", "SURFACE", "FONT", "META", "VOLUME", "CURVES", "POINTCLOUD"}
+    low, high = [math.inf] * 3, [-math.inf] * 3
+
+    def include(obj, transform):
+        if obj.type not in geometry or (obj.hide_render and not include_hidden):
+            return
+        if birdseye:
+            if not obj.visible_camera or (obj.type == "MESH" and not obj.data.polygons):
+                return
+            # Measure the evaluated surface. A bare camera rail has bounds,
+            # but no faces. Filled 2D outlines and beveled curves have both.
+            if obj.type == "CURVE":
+                if obj not in curve_surfaces:
+                    mesh = obj.to_mesh()
+                    try:
+                        curve_surfaces[obj] = mesh is None or bool(mesh.polygons)
+                    finally:
+                        obj.to_mesh_clear()
+                if not curve_surfaces[obj]:
+                    return
+        for corner in obj.bound_box:
+            for axis, value in enumerate(transform @ Vector(corner)):
+                low[axis] = min(low[axis], value)
+                high[axis] = max(high[axis], value)
+
+    def world_matrix(obj):
+        # A viewport-disabled object's cached world matrix can be identity
+        # after reopening the file. Read its saved transform without unhiding it.
+        if obj.is_evaluated or obj.parent_type != "OBJECT":
+            return obj.matrix_world
+        if obj.parent is None:
+            return obj.matrix_basis
+        parent = obj.parent.evaluated_get(graph)
+        return world_matrix(parent) @ obj.matrix_parent_inverse @ obj.matrix_basis
+
+    # A viewport graph can omit a renderable instancer or include a disabled
+    # child collection. Walk collection placements using their saved offsets.
+    members = {}
+    visible = set() if framing else None
+
+    def collection_members(source):
+        if source not in members:
+            # Only skip actual collection members in the graph below. Geometry
+            # Nodes can generate extra instances inside the same placement.
+            listed = set(source.all_objects)
+            for child in tuple(listed):
+                if child.instance_type == "COLLECTION" and child.instance_collection:
+                    listed.update(collection_members(child.instance_collection)[1])
+            members[source] = (_render_objects([source], visible), listed)
+        return members[source]
+
+    def include_object(original, placement=None):
+        obj = original.evaluated_get(graph)
+        transform = world_matrix(obj)
+        if placement is not None:
+            transform = placement @ transform
+        include(obj, transform)
+        source = original.instance_collection
+        if not include_hidden and original.instance_type == "COLLECTION" and source:
+            if birdseye and not obj.visible_camera:
+                return
+            origin = transform @ Matrix.Translation(-source.instance_offset)
+            for child in collection_members(source)[0]:
+                include_object(child, origin)
+
+    layers = ([bpy.context.view_layer] if include_hidden or sc.render.use_single_layer
+              else [v for v in sc.view_layers if v.use])
+    by_layer = [(layer, sc.objects if include_hidden else _render_objects([layer.layer_collection], visible))
+                for layer in layers]
+    with ExitStack() as restore:
+        if framing:
+            all_objects = set()
+            for layer, objects in by_layer:
+                restore.callback(layer.update)
+                all_objects.update(objects)
+            for obj in all_objects:
+                if obj.instance_type == "COLLECTION" and obj.instance_collection:
+                    collection_members(obj.instance_collection)
+            for children, _ in members.values():
+                all_objects.update(children)
+            _match_render_visibility(visible, all_objects, restore)
+        for layer, objects in by_layer:
+            # An object excluded in the active layer can belong to another
+            # enabled layer. Use the graph of the layer being measured.
+            layer.update()
+            graph = layer.depsgraph
+            curve_surfaces = {}
+            for original in objects:
+                include_object(original)
+            for item in graph.object_instances:
+                if not item.is_instance:
+                    continue
+                if not include_hidden and item.parent:
+                    parent = item.parent.original
+                    if parent not in objects or (birdseye and not item.parent.visible_camera):
+                        continue
+                    if (parent.instance_type == "COLLECTION" and parent.instance_collection
+                            and item.object.original in collection_members(parent.instance_collection)[1]):
+                        continue
+                include(item.object, item.matrix_world)
+    return (Vector(low), Vector(high)) if low[0] != math.inf else (None, None)
 
 
 def _bounds_corners(bmin, bmax, Vector):
@@ -439,7 +796,7 @@ def _bounds_corners(bmin, bmax, Vector):
 
 def _ensure_birdseye_camera(bpy, sc, bmin, bmax, Matrix, Vector) -> None:
     if bmin is None:
-        raise ValueError("Bird's-eye framing requires mesh bounds")
+        raise ValueError("Bird's-eye framing requires geometry bounds")
     center = (bmin + bmax) * 0.5
     data = bpy.data.cameras.new("Auto_Birdseye")
     data.sensor_fit = "VERTICAL"
@@ -507,14 +864,21 @@ def _apply_camera_clipping(sc, bmin, bmax, Vector) -> None:
     if not cam or not cam.data:
         return
     diag = (bmax - bmin).length if bmin is not None else 100.0
+    near = min(cam.data.clip_start, max(0.05, min(0.5, diag * 0.0005)))
     far = max(cam.data.clip_end, 1000.0, diag * 10.0)
     if bmin is not None:
         # Orthographic and perspective cameras both look down local -Z.
         eye = cam.matrix_world.translation
         forward = -cam.matrix_world.to_3x3().col[2].normalized()
-        depth = max((corner - eye).dot(forward) for corner in _bounds_corners(bmin, bmax, Vector))
-        far = max(far, depth * 1.01)
-    cam.data.clip_start = max(0.05, min(0.5, diag * 0.0005))
+        depths = [(corner - eye).dot(forward) for corner in _bounds_corners(bmin, bmax, Vector)]
+        # Leave room for close-ups and retain an artist's nearer clipping plane.
+        first = min(depths)
+        if first > 0:
+            near = min(near, first * 0.5)
+        else:
+            near = min(near, max(0.001, diag * 0.0005))
+        far = max(far, max(depths) * 1.01)
+    cam.data.clip_start = near
     cam.data.clip_end = far
 
 
@@ -582,8 +946,10 @@ def _configure_render(bpy, sc, engine: str, samples: int, width: int, height: in
                 device_used = f"METAL:{metal_devs[0].name}"
         except Exception:
             sc.cycles.device = "CPU"
-    elif engine == "BLENDER_EEVEE" and hasattr(sc.eevee, "use_raytracing"):
-        sc.eevee.use_raytracing = True
+    elif engine == "BLENDER_EEVEE":
+        sc.eevee.taa_render_samples = samples
+        if hasattr(sc.eevee, "use_raytracing"):
+            sc.eevee.use_raytracing = True
     for vt in ("AgX", "Filmic"):
         try:
             sc.view_settings.view_transform = vt
@@ -605,7 +971,10 @@ def run(input_path: str | Path | None = None, *, replace_scene=False, **kwargs) 
     """In-Blender entry point (for live blender-mcp execute_blender_code calls)."""
     ns = parse_args([])
     ns.input = Path(input_path) if input_path else None
-    for path_key in ("output", "save_blend", "cameras", "lights", "sun"):
+    for path_key in ("output", "save_blend"):
+        if kwargs.get(path_key) is not None:
+            kwargs[path_key] = _parse_output_path(kwargs[path_key])
+    for path_key in ("cameras", "lights", "sun"):
         if kwargs.get(path_key) is not None:
             kwargs[path_key] = Path(kwargs[path_key])
     raw_argv = []

@@ -38,16 +38,38 @@ def bundle():
     return dist.version, source
 
 
-def sync(path, source, apply, backups):
+def destination(path):
+    """Resolve links in the selected profile and find other profiles using this file."""
+    resolved = path.resolve()
+    profiles = []
+    redirected = path.parent.is_symlink()
+    if path.parent.parts[-2:] == ("scripts", "addons"):
+        profile = path.parents[2]
+        redirected = redirected or profile.is_symlink() or (profile / "scripts").is_symlink()
+        for sibling in profile.parent.iterdir():
+            if re.fullmatch(r"\d+\.\d+", sibling.name):
+                candidate = sibling / "scripts/addons" / path.name
+                if candidate.resolve() == resolved:
+                    profiles.append(sibling.name)
+    return {"resolved_file": str(resolved), "affected_profiles": sorted(profiles),
+            "requires_shared_target": redirected or len(profiles) > 1}
+
+
+def sync(path, source, apply, backups, *, shared_target=None):
     if path.is_symlink():
         raise ValueError("Refusing to replace a symlink")
-    old = path.read_text() if path.exists() else None
+    target_info = destination(path)
+    resolved = Path(target_info["resolved_file"])
+    old = resolved.read_text() if resolved.exists() else None
     before = None if old is None else version(old)
     target = version(source)
-    result = {"file": str(path), "installed_protocol": before, "target_protocol": target,
+    result = {"file": str(path), **target_info, "installed_protocol": before, "target_protocol": target,
               "target_default_port": PORT, "changed": False, "matches": old == source}
     if not apply or result["matches"]:
         return result
+    if (target_info["requires_shared_target"] or shared_target is not None) and shared_target != resolved:
+        raise ValueError(f"Shared or redirected add-on. Check the affected profiles and specify "
+                         f"--shared-target '{resolved}' to update this file.")
     if before is not None:
         if before > target:
             raise ValueError("Refusing to downgrade a newer add-on")
@@ -55,16 +77,18 @@ def sync(path, source, apply, backups):
             raise ValueError("Unexpected add-on. Check the installation manually.")
         backups.mkdir(parents=True, exist_ok=True)
         backup = Path(tempfile.mkdtemp(dir=backups, prefix="blender-")) / path.name
-        shutil.copy2(path, backup)
+        shutil.copy2(resolved, backup)
         result["backup"] = str(backup)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=resolved.parent) as folder:
         tmp = Path(folder) / path.name
         tmp.write_text(source)
-        if (path.read_text() if path.exists() else None) != old or path.is_symlink():
+        if (path.is_symlink() or destination(path) != target_info
+                or (resolved.read_text() if resolved.exists() else None) != old):
             raise RuntimeError("The target changed during installation")
-        os.replace(tmp, path)
-    result.update(installed_protocol=version(path.read_text()), matches=path.read_text() == source, changed=True)
+        os.replace(tmp, resolved)
+    installed = resolved.read_text()
+    result.update(installed_protocol=version(installed), matches=installed == source, changed=True)
     return result
 
 
@@ -72,6 +96,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", required=True, help="Blender profile, e.g. 5.3")
     parser.add_argument("--apply", action="store_true", help="Back up and replace this profile's add-on")
+    parser.add_argument("--shared-target", type=Path, help="For a shared directory, confirm the exact resolved_file from the preview")
     args = parser.parse_args()
     if not re.fullmatch(r"\d+\.\d+", args.version):
         parser.error("expected major.minor Blender version")
@@ -80,8 +105,11 @@ def main():
         parser.error("Blender profile not found")
     package, source = bundle()
     state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    report = sync(base / "scripts/addons/blender_mcp.py", source, args.apply,
-                  state / "agent-creator-mac/backups")
+    try:
+        report = sync(base / "scripts/addons/blender_mcp.py", source, args.apply,
+                      state / "agent-creator-mac/backups", shared_target=args.shared_target)
+    except ValueError as exc:
+        parser.error(str(exc))
     print(json.dumps({"server": package, **report}))
     return 0 if report["matches"] else 3
 

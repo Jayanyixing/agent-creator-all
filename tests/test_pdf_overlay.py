@@ -1,6 +1,7 @@
 """Native PDF regression cases, using only the Python standard library."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -150,6 +151,27 @@ class OverlayTest(unittest.TestCase):
             self.assertNotEqual(self.invoke(self.root / "不支持").returncode, 0)
             self.assertFalse((self.root / "不支持").exists())
 
+    def test_ascii85_wrapped_page_and_form_preserve_old_report_on_truncation(self):
+        def encoded(data):
+            return base64.a85encode(zlib.compress(data), wrapcol=8) + b"~>\n"
+
+        attrs = "/Filter [/ASCII85Decode /FlateDecode] /DecodeParms [null << /Predictor 1 >>]"
+        drawing = b"20 30 m 120 30 l S"
+        for i, (data, filters) in enumerate(((base64.a85encode(drawing) + b"~>", "/Filter /ASCII85Decode"),
+                                              (encoded(drawing), attrs))):
+            plot(self.gen, "", contents="6 0 R", extras=[stream(data, filters)])
+            self.check(f"纸面{i}", 0, "--crop", 0, 0, 1, 1)
+        plot(self.gen, "/F Do", page="/Resources << /XObject << /F 6 0 R >> >>",
+             extras=[stream(encoded(drawing), attrs + " /Subtype /Form /BBox [0 0 200 200]")])
+        self.check("图块", 0, "--crop", 0, 0, 1, 1)
+        out = self.root / "图块"
+        before = {f.name: f.read_bytes() for f in out.iterdir()}
+        for broken in (encoded(drawing)[:-3], base64.a85encode(zlib.compress(drawing)[:-2]) + b"~>"):
+            plot(self.gen, "", contents="6 0 R", extras=[stream(broken, attrs)])
+            result = self.invoke(out, "--overwrite")
+            self.assertFalse(json.loads(result.stdout)["ok"])
+            self.assertEqual({f.name: f.read_bytes() for f in out.iterdir()}, before)
+
     def test_clip_inside_fill_and_partial_stroke_are_not_lost(self):
         shared = "1 w 20 170 m 130 170 l S "
         plot(self.ref, shared)
@@ -175,6 +197,30 @@ class OverlayTest(unittest.TestCase):
         plot(self.gen, "q 40 40 100 80 re W n 10 w 10 40 m 180 40 l S Q")
         self.assertIn("stroke width", str(self.check("半线宽", 2, *crop)["warnings"]))
 
+    def test_large_form_translation_and_page_origin_keep_decimal_precision(self):
+        plot(self.ref, "1 w 20 30 m 20 160 l S")
+        line = "1 w 10000020 30 m 10000020 160 l S"
+        page = "/Resources << /XObject << /F 6 0 R >> >>"
+        attrs = "/Type /XObject /Subtype /Form /BBox [10000000 0 10000200 200] /Matrix "
+        crop = ("--crop", 15, 25, 25, 35)
+        for name, matrix, extras, code in [
+            ("容差内", "[1 0 0 1 -10000000.04 0]", [], 0),
+            ("直接矩阵", "[1 0 0 1 -10000000.4 0]", [], 2),
+            ("间接矩阵", "7 0 R", [b"[1 0 0 1 -10000000.4 0]"], 2),
+            ("间接数值", "7 0 R", [b"[1 0 0 1 8 0 R 0]", b"-10000000.4"], 2),
+        ]:
+            with self.subTest(case=name):
+                plot(self.gen, "q /F Do Q", page=page, extras=[stream(line, attrs + matrix), *extras])
+                geometry = self.check(name, code, *crop)["geometry"]
+                if code:
+                    self.assertEqual((len(geometry["missing"]), len(geometry["extra"])), (1, 1))
+                    self.assertAlmostEqual(geometry["extra"][0]["start"][0], 19.6)
+                else:
+                    self.assertEqual(geometry["matched"], 1)
+        plot(self.gen, line, page="/MediaBox [10000000.4 0 10000200.4 200]")
+        report = self.check("大坐标图纸原点", 2, *crop)
+        self.assertAlmostEqual(report["geometry"]["extra"][0]["start"][0], 19.6)
+
     def test_decimal_precision_and_local_one_to_one_matching(self):
         crop = ("--crop", 0, 0, 1, 1)
         plot(self.gen, "1.1 w 20.1 30 m 120.1 30 l S")
@@ -191,6 +237,17 @@ class OverlayTest(unittest.TestCase):
         plot(self.ref, "1 w 10 20 m 140 20 l S 2 w 10 20.07 m 140 20.07 l S")
         plot(self.gen, "2 w 10 20 m 140 20 l S 1 w 10 20.07 m 140 20.07 l S")
         self.assertEqual(self.check("相邻线宽", 0, *crop)["width"]["compared"], 2)
+
+    def test_large_translated_content_keeps_subpoint_geometry(self):
+        for label, delta, code in (("边界", "1", 0), ("超限", "4", 2)):
+            plot(self.gen, f"q 1 0 0 1 -10000000 0 cm 10000020.{delta} 30 m 10000120.{delta} 30 l S Q")
+            report = self.check(label, code, "--crop", 0, 0, 1, 1)
+            geometry = report["geometry"]
+            if code:
+                self.assertEqual((len(geometry["missing"]), len(geometry["extra"])), (1, 1))
+                self.assertAlmostEqual(geometry["extra"][0]["start"][0], 20.4)
+            else:
+                self.assertEqual(geometry["matched"], 1)
 
     def test_visible_page_rotation_user_units_and_clip(self):
         plot(self.gen, "0.5 w 85 20 m 85 70 l S",
@@ -392,6 +449,22 @@ class OverlayTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(json.loads(result.stdout)["ok"])
         self.assertTrue((self.root / names[-1] / "differences.json").is_file())
+
+    def test_f32_midpoint_decimals_are_accepted_without_double_rounding_rejection(self):
+        # Decimals near f32 midpoints (where decimal->f32 != decimal->f64->f32)
+        # must pass single-rounding validation in both MediaBox and unrelated objects.
+        self.controls(tolerance_pt=0.5)
+        for label, box, extra in [
+            ("mediabox", "[1.0000000596046448 0 201.0000000596046448 200]", []),
+            ("unused_scalar", "[0 0 200 200]", [b"16777217.000000001"]),
+            ("survey_coord", "[0 0 200 200]", [b"10000000.5000000001"]),
+            ("dup_dict_key", "[0 0 200 200]", [b"<< /MediaBox [0 0 1 1] /MediaBox [0.5 0 200 200] >>"]),
+        ]:
+            with self.subTest(label=label):
+                page_extra = f"/MediaBox {box}" if label == "mediabox" else ""
+                plot(self.ref, "1 w 20 20 m 120 20 l S", page=page_extra)
+                plot(self.gen, "1 w 20 20 m 120 20 l S", page=page_extra, extras=extra)
+                self.check(f"out_{label}", 0)
 
     def test_wrapper_missing_or_explicit_invalid_binary_reports_json(self):
         # An isolated script location also prevents the actual dist binary

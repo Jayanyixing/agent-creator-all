@@ -193,6 +193,13 @@ impl Transform2D {
         self.at_height(z, p.z).apply(p.xy())
     }
 
+    /// Anonymous dimension graphics are in the DIMENSION's OCS, at the
+    /// elevation of its text midpoint. A clone can also have a group 12 offset.
+    pub(crate) fn dimension_block(self, z: Point2, midpoint: Point3, insert: Point3) -> Self {
+        self.at_height(z, midpoint.z + insert.z)
+            .compose(Self::translate(insert.x, insert.y))
+    }
+
     pub fn from_ocs_extrusion(ext: Point3) -> Self {
         Self::IDENTITY.project_ocs(Point2::new(0.0, 0.0), ext).0
     }

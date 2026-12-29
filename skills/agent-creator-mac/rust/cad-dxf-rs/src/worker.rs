@@ -4,27 +4,80 @@
 //! `drawing_preview`, `autocad_*`, and `autocad_live_*` run with ZERO Python overhead).
 //! Runs in its own POSIX session (`setsid`) so runaway user snippets are cleanly
 //! terminated via `killpg` on timeout and the worker respawns cleanly on the next call.
+//! Helpers that detach from the worker's process group are outside this guarantee.
 
+#[path = "../../pipe_io.rs"]
+mod pipe_io;
+
+use rustix::event::{poll, PollFd, PollFlags};
 use std::env;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use crate::dxf::summary::invalidate_cache;
+
+// Stderr is an arbitrary byte stream. Drain it even without newlines and
+// decode only the bounded diagnostic tail if the child exits unexpectedly.
+#[derive(Default)]
+struct LogTail {
+    bytes: Vec<u8>,
+    skip: usize,
+}
+
+struct WorkerLog {
+    pipe: ChildStderr,
+    tail: Mutex<LogTail>,
+}
+
+impl WorkerLog {
+    fn reset(&self) {
+        // The previous result can arrive before the reader has drained its
+        // last log bytes. Count those under the same lock as the read.
+        let mut tail = self.tail.lock().unwrap();
+        tail.bytes.clear();
+        tail.skip = rustix::io::ioctl_fionread(&self.pipe).unwrap_or(0) as usize;
+    }
+
+    fn drain(&self) {
+        let mut chunk = [0u8; 8192];
+        let mut fds = [PollFd::new(&self.pipe, PollFlags::IN)];
+        loop {
+            match poll(&mut fds, None) {
+                Ok(_) => {}
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => break,
+            }
+            let mut tail = self.tail.lock().unwrap();
+            let n = match rustix::io::read(&self.pipe, &mut chunk[..]) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => break,
+            };
+            let start = tail.skip.min(n);
+            tail.skip -= start;
+            tail.bytes.extend_from_slice(&chunk[start..n]);
+            let cut = tail.bytes.len().saturating_sub(2000);
+            tail.bytes.drain(..cut);
+        }
+    }
+}
 
 struct WorkerProcess {
     child: Child,
     pid: i32,
     stdin: ChildStdin,
     rx: Receiver<Result<String, String>>,
-    stderr_rx: Receiver<String>,
+    stderr_rx: Receiver<()>,
+    log: Arc<WorkerLog>,
 }
 
 impl WorkerProcess {
@@ -42,7 +95,9 @@ impl WorkerProcess {
         // Put worker in its own process group/session so killpg reaps all subprocesses cleanly
         unsafe {
             cmd.pre_exec(|| {
-                libc::setsid();
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
                 Ok(())
             });
         }
@@ -93,22 +148,14 @@ impl WorkerProcess {
         });
 
         let (err_tx, stderr_rx) = mpsc::channel();
+        let log = Arc::new(WorkerLog {
+            pipe: stderr,
+            tail: Mutex::default(),
+        });
+        let reader = Arc::clone(&log);
         thread::spawn(move || {
-            let mut reader = BufReader::new(stderr);
-            let mut buf = String::new();
-            let mut line = String::new();
-            while let Ok(n) = reader.read_line(&mut line) {
-                if n == 0 {
-                    break;
-                }
-                buf.push_str(&line);
-                if buf.len() > 4000 {
-                    let cut = buf.len() - 2000;
-                    buf = buf.split_off(cut);
-                }
-                line.clear();
-            }
-            let _ = err_tx.send(buf);
+            reader.drain();
+            let _ = err_tx.send(());
         });
 
         Ok(Self {
@@ -117,33 +164,26 @@ impl WorkerProcess {
             stdin,
             rx,
             stderr_rx,
+            log,
         })
     }
 
     fn kill_group(&mut self) {
-        if self.pid > 0 {
-            unsafe {
-                libc::killpg(self.pid, libc::SIGTERM);
-            }
-            // Brief grace then SIGKILL
-            for _ in 0..10 {
-                if matches!(self.child.try_wait(), Ok(Some(_))) {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            unsafe {
-                libc::killpg(self.pid, libc::SIGKILL);
-            }
+        // The unreaped session leader pins its PID. Kill the entire group
+        // before waiting, even if a helper ignores TERM or outlives the leader.
+        let pid = std::mem::take(&mut self.pid);
+        if pid <= 1 {
+            return;
         }
-        let _ = self.child.kill();
+        if pid == unsafe { libc::getpgrp() } || unsafe { libc::killpg(pid, libc::SIGKILL) } != 0 {
+            let _ = self.child.kill();
+        }
         let _ = self.child.wait();
     }
 
     fn collect_stderr_tail(&self) -> String {
-        self.stderr_rx
-            .recv_timeout(Duration::from_millis(150))
-            .unwrap_or_default()
+        let _ = self.stderr_rx.recv_timeout(Duration::from_millis(150));
+        String::from_utf8_lossy(&self.log.tail.lock().unwrap().bytes)
             .trim()
             .to_string()
     }
@@ -257,7 +297,7 @@ pub fn resolve_drawings_py() -> Result<PathBuf, String> {
     }
     if let Ok(home) = env::var("HOME") {
         let h = PathBuf::from(home);
-        for root in [".gemini/config", ".gemini", ".codex", ".hermes"] {
+        for root in [".gemini/config", ".gemini", ".codex", ".claude", ".hermes"] {
             candidates.push(h.join(root).join(WORKER));
         }
         candidates.push(h.join(".local/share/autocad-mcp/drawings.py"));
@@ -315,7 +355,13 @@ fn call_worker(payload: Value, save_as: &str, timeout_secs: u64) -> Value {
     // Ensure worker is alive
     let need_spawn = match guard.as_mut() {
         None => true,
-        Some(w) => matches!(w.child.try_wait(), Ok(Some(_))),
+        Some(w) => {
+            let exited = matches!(w.child.try_wait(), Ok(Some(_)));
+            if exited {
+                w.pid = 0; // Already reaped: never signal a recycled group ID.
+            }
+            exited
+        }
     };
     if need_spawn {
         *guard = None;
@@ -325,26 +371,21 @@ fn call_worker(payload: Value, save_as: &str, timeout_secs: u64) -> Value {
         }
     }
 
-    let line = format!("{payload}\n");
-
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     let w = guard.as_mut().unwrap();
-    if let Err(e) = w
-        .stdin
-        .write_all(line.as_bytes())
-        .and_then(|()| w.stdin.flush())
-    {
+    if !need_spawn {
+        w.log.reset();
+    }
+    if let Err(e) = pipe_io::write_line(&mut w.stdin, &payload, deadline, None) {
         *guard = None;
         return json!({"ok":false,"error":format!("Drawing worker write failed ({e}); verify output before retrying")});
     }
-    let dur = Duration::from_secs(timeout_secs.max(1));
-    let recv_res = {
-        let w = guard.as_ref().unwrap();
-        w.rx.recv_timeout(dur)
-    };
+    let recv_res =
+        w.rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
 
     match recv_res {
         Ok(Ok(resp_line)) => match serde_json::from_str::<Value>(resp_line.trim()) {
-            Ok(val) => {
+            Ok(val) if val.is_object() => {
                 if let Some(saved_path) = val.get("saved").and_then(|v| v.as_str()) {
                     invalidate_cache(Path::new(saved_path));
                 }
@@ -352,6 +393,10 @@ fn call_worker(payload: Value, save_as: &str, timeout_secs: u64) -> Value {
                     invalidate_cache(Path::new(save_as));
                 }
                 val
+            }
+            Ok(_) => {
+                *guard = None;
+                json!({ "ok": false, "error": "Malformed worker reply: expected JSON object" })
             }
             Err(e) => {
                 *guard = None;
@@ -371,10 +416,10 @@ fn call_worker(payload: Value, save_as: &str, timeout_secs: u64) -> Value {
             })
         }
         Err(RecvTimeoutError::Timeout) => {
-            *guard = None; // Drop invokes kill_group() (SIGTERM -> SIGKILL via killpg)
+            *guard = None;
             json!({
                 "ok": false,
-                "error": format!("drawing_run timed out after {timeout_secs}s (worker terminated safely)")
+                "error": format!("drawing_run timed out after {timeout_secs}s. Check output before retrying. Detached processes may continue.")
             })
         }
         Err(RecvTimeoutError::Disconnected) => {

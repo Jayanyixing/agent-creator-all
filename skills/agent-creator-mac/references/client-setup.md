@@ -65,6 +65,8 @@ claude mcp add --scope user --env BLENDER_PORT=9877 --transport stdio blender --
 
 **Gemini CLI 与 Antigravity**：把下列条目合并到 Gemini CLI 的 `~/.gemini/settings.json` 或 Antigravity 的 `~/.gemini/config/mcp_config.json` 中已有的 `mcpServers`，并替换为实际绝对路径。
 
+下方 JSON 示例采用 Antigravity 的 `~/.gemini/config/skills/`。Gemini CLI 单独安装时，需把 CAD 和 Photoshop 的技能路径前缀改成 `~/.gemini/skills/`，并在配置文件中填写展开后的绝对路径。两端的共享可执行文件路径不变。
+
 ```json
 "cad-dxf": {"command": "/Users/<user>/.local/bin/cad-dxf-rs", "args": [],
             "env": {"CAD_DRAWING_PYTHON": "/Users/<user>/.gemini/config/skills/agent-creator-mac/mcp/autocad/.venv/bin/python",

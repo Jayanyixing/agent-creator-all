@@ -87,11 +87,15 @@ class PsdAuditTest(unittest.TestCase):
     def test_zero_fill_effect_precedence_and_disabled_styles(self):
         from psd_tools import PSDImage
         from psd_tools.constants import EffectOSType, Tag
-        from psd_tools.psd.descriptor import Bool, Descriptor, DescriptorBlock, List, String
+        from psd_tools.psd.descriptor import Bool, Descriptor, DescriptorBlock, Double, Integer, List, String, UnitFloat
         from psd_tools.psd.effects_layer import CommonStateInfo, ShadowInfo
+        from psd_tools.terminology import Unit
 
-        def style(enabled, kind=b"FrFX"):
-            return Descriptor(items={b"enab": Bool(enabled), b"present": Bool(True)}, classID=kind)
+        def style(enabled, kind=b"FrFX", opacity=None):
+            items = {b"enab": Bool(enabled), b"present": Bool(True)}
+            if opacity is not None:
+                items[b"Opct"] = opacity
+            return Descriptor(items=items, classID=kind)
 
         def effects(enabled):
             return {b"masterFXSwitch": Bool(True), b"FrFX": style(enabled)}
@@ -101,7 +105,22 @@ class PsdAuditTest(unittest.TestCase):
         low = Tag.OBJECT_BASED_EFFECTS_LAYER_INFO_V1
         legacy = {EffectOSType.COMMON_STATE: CommonStateInfo(visible=0),
                   EffectOSType.DROP_SHADOW: ShadowInfo(version=2, enabled=0, opacity=255)}
+        transparent = style(True, opacity=UnitFloat(0, Unit.Percent))
+        faint = style(True, opacity=UnitFloat(0.5, Unit.Percent))
+        gradient = style(True, b"GrFl")
+        gradient[b"Grad"] = Descriptor(items={b"Trns": List([
+            Descriptor(items={b"Opct": UnitFloat(value, Unit.Percent)}, classID=b"TrnS")
+            for value in (0, 100)
+        ])}, classID=b"Grdn")
         cases = [
+            ([(high, {**effects(True), b"FrFX": transparent})], 1),
+            ([(high, {**effects(True), b"FrFX": faint})], 0),
+            ([(high, {**effects(True), b"FrFX": style(True, opacity=Double(0))})], 1),
+            ([(high, {**effects(True), b"FrFX": style(True, opacity=Integer(0))})], 1),
+            ([(middle, {**effects(True), b"frameFXMulti": List([transparent, style(False)])})], 1),
+            ([(middle, {**effects(True), b"frameFXMulti": List([transparent, faint])})], 0),
+            ([(high, {**effects(True), b"FrFX": transparent, b"DrSh": style(True, b"DrSh", Double(10))})], 0),
+            ([(high, {**effects(False), b"GrFl": gradient})], 0),
             ([(high, effects(False)), (middle, effects(True))], 1),
             ([(middle, effects(False)), (high, effects(True))], 0),
             ([(middle, effects(True)), (low, effects(False))], 0),
@@ -131,6 +150,97 @@ class PsdAuditTest(unittest.TestCase):
                         capture_output=True, text=True, env=dict(os.environ, AC_TOOLS_DISABLE=disabled))
                     self.assertEqual(result.returncode, code, result)
                     self.assertEqual(any("主入口" in m for m in json.loads(result.stdout)["fail"]), code == 1)
+
+    def test_parent_group_zero_fill_clipping_mask_bases_and_invalid_ac_tools_bin(self):
+        from psd_tools import PSDImage
+        from psd_tools.constants import Tag
+        from psd_tools.psd.descriptor import Bool, Descriptor, DescriptorBlock, String
+
+        # 1. Parent group with Fill Opacity = 0% (iOpa=0) and NO group effects hides child text;
+        #    with an enabled group effect it passes with a styled_text warning.
+        for with_fx, expected_code in ((False, 1), (True, 0)):
+            with self.subTest(parent_zero_fill_fx=with_fx):
+                p = self.build(f"parent_zf_{with_fx}.psd", {"标题区": ["底色", "主标题"]})
+                psd = PSDImage.open(p)
+                text = DescriptorBlock(items={b"Txt ": String("主标题内容")}, classID=b"TxLr")
+                psd[0][1].tagged_blocks.set_data(Tag.TYPE_TOOL_OBJECT_SETTING, text_version=50, text_data=text, right=20, bottom=20)
+                psd[0].tagged_blocks.set_data(Tag.BLEND_FILL_OPACITY, 0)
+                if with_fx:
+                    fx = Descriptor(items={b"enab": Bool(True), b"present": Bool(True)}, classID=b"FrFX")
+                    psd[0].tagged_blocks.set_data(
+                        Tag.OBJECT_BASED_EFFECTS_LAYER_INFO,
+                        items={b"masterFXSwitch": Bool(True), b"FrFX": fx},
+                    )
+                with p.open("wb") as fh:
+                    psd._record.write(fh)
+                checklist = self.checklist("主标题内容")
+                for disabled in AC_MODES:
+                    proc = subprocess.run(
+                        [sys.executable, str(CLI), str(p), "--expected-text", str(checklist), "--json"],
+                        capture_output=True, text=True, env=dict(os.environ, AC_TOOLS_DISABLE=disabled),
+                    )
+                    self.assertEqual(proc.returncode, expected_code, (with_fx, disabled, proc.stdout, proc.stderr))
+                    rep = json.loads(proc.stdout)
+                    self.assertTrue(any("填充为零" in w for w in rep["warn"]), rep["warn"])
+
+        # 2. Text layer with clipping=1 clipped to hidden/zero-opacity/empty base fails;
+        #    clipped to visible non-empty base passes.
+        for base_mode, expected_code in (("hidden", 1), ("zero_opacity", 1), ("visible", 0)):
+            with self.subTest(clipping_base=base_mode):
+                p = self.build(f"clip_{base_mode}.psd", {"标题区": ["底图", "裁切文字", "辅助图"]})
+                psd = PSDImage.open(p)
+                base_layer, text_layer, _extra = list(psd[0])
+                text = DescriptorBlock(items={b"Txt ": String("裁切标题")}, classID=b"TxLr")
+                text_layer.tagged_blocks.set_data(Tag.TYPE_TOOL_OBJECT_SETTING, text_version=50, text_data=text, right=20, bottom=20)
+                text_layer._record.clipping = 1
+                if base_mode == "hidden":
+                    base_layer._record.flags.visible = False
+                elif base_mode == "zero_opacity":
+                    base_layer._record.opacity = 0
+                with p.open("wb") as fh:
+                    psd._record.write(fh)
+                checklist = self.checklist("裁切标题")
+                for disabled in AC_MODES:
+                    proc = subprocess.run(
+                        [sys.executable, str(CLI), str(p), "--expected-text", str(checklist), "--json"],
+                        capture_output=True, text=True, env=dict(os.environ, AC_TOOLS_DISABLE=disabled),
+                    )
+                    self.assertEqual(proc.returncode, expected_code, (base_mode, disabled, proc.stdout, proc.stderr))
+                    rep = json.loads(proc.stdout)
+                    if expected_code == 1:
+                        self.assertTrue(any("裁切" in w for w in rep["warn"]), rep["warn"])
+
+        # 3. Explicit invalid AC_TOOLS_BIN fails closed with exit 2.
+        valid = self.build("valid_env_check.psd", {"标题区": ["底图", "标题"]})
+        bad_env = dict(os.environ, AC_TOOLS_BIN=str(self.root / "missing_ac_tools"), AC_TOOLS_DISABLE="0")
+        proc = subprocess.run(
+            [sys.executable, str(CLI), str(valid), "--json"],
+            capture_output=True, text=True, env=bad_env,
+        )
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("AC_TOOLS_BIN", proc.stderr)
+
+    def test_rle_payload_requires_complete_packbits_rows(self):
+        from psd_tools import PSDImage
+        path = self.build("合成图.psd", {"内容": ["图纸", "标题"]})
+        record = PSDImage.open(path)._record
+        prefix = path.read_bytes()[:-len(record.image_data.data)-2]
+        row = _encode_packbits_zeros(200)
+        # Valid non-text boards return 1. Container errors must return 2
+        # even when the declared table size fits the file exactly.
+        for first, code in [(row, 1), (b"\x80"+row, 1), (b"", 2),
+                            (_encode_packbits_zeros(199), 2),
+                            (_encode_packbits_zeros(201), 2), (b"\x7f"+row[1:], 2)]:
+            table = struct.pack(">H", len(first)) + struct.pack(">H", len(row)) * 899
+            path.write_bytes(prefix + b"\0\1" + table + first + row * 899)
+            for disabled in AC_MODES:
+                with self.subTest(first=first, disabled=disabled):
+                    proc = subprocess.run([sys.executable, str(CLI), str(path), "--json"],
+                                          text=True, capture_output=True,
+                                          env=dict(os.environ, AC_TOOLS_DISABLE=disabled))
+                    self.assertEqual(proc.returncode, code, proc)
+                    if code == 2:
+                        self.assertIn("RLE", proc.stderr)
 
     def test_fallback_checks_composite_truncation_and_zip_stream_end(self):
         from psd_tools import PSDImage
@@ -551,6 +661,17 @@ class NativePsdAuditTest(unittest.TestCase):
         code, report, _ = self.audit(path)
         self.assertEqual(code, 1)
         self.assertTrue(any("拼合" in m for m in report["fail"]))
+
+    def test_damaged_rle_payload_cannot_pass_a_valid_layer_checklist(self):
+        for version in (1, 2):
+            with self.subTest(version=version):
+                path = self.root / ("board.psd" if version == 1 else "board.psb")
+                body = bytearray(_build_rle_image_data(version, 3, 200, 300))
+                body[2 + 900 * (4 if version == 2 else 2)] = 127
+                path.write_bytes(_build_binary_psd(version, 200, 300, self.board_layers(), image_data=body))
+                code, _, message = self.audit(path, self.checklist("入口大厅"))
+                self.assertEqual(code, 2)
+                self.assertIn("RLE", message)
 
     def test_simplified_structure_and_project_names(self):
         layers = [

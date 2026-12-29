@@ -36,7 +36,7 @@ description: 在 macOS 上制作、修改或复核 DWG/DXF、SketchUp 模型、B
 ## 按成果验收
 
 - **CAD 工程图**。项目或原图标准优先，缺省时参考[国标制图与分级验收](references/gb-drafting-standards.md)。改图检查相关平立剖和说明。用[DXF 规则](references/dxf-qa.md)或独立实测核对关键几何、轴线端点、尺寸与修改范围。正式出图重开终稿，核对首屏、布局、图幅、比例、线宽、字形和裁切。需要对版时可用 [PDF 叠图](references/pdf-overlay.md)。
-- **可编辑 SKP**。按[模型验收](references/sketchup-mcp.md#7-建模与-l1l4-分级验收)运行 `check_model`，核对交付版本、关键尺寸和多视角画面。用 `skp_headless_info` 或 `sketchup-mcp-rs audit --verify-sdk` 从最终路径验证可读性。
+- **可编辑 SKP**。按[模型验收](references/sketchup-mcp.md#7-建模与-l1l4-分级验收)核对交付版本、关键尺寸和多视角画面。确认桌面当前模型就是交付对象后，可运行 `check_model`。用 `skp_headless_info` 或 `sketchup-mcp-rs audit --verify-sdk` 从最终路径验证可读性。
 - **Blender**。按用途做[网格和材质检查](blender-skills/blender-asset-qa/SKILL.md)，交换格式从交付路径[独立回读](blender-skills/blender-interchange-qa/SKILL.md)。
 - **正式展板**。交付真实分组、独立图层和可编辑文字的 PSD，禁止拼合和栅格化文字。逐板用独立文字清单运行 [psd_audit.py](scripts/psd_audit.py) 并传入 `--expected-text`，清零 FAIL，重开每份终稿试改，复核实际导出和整套版面。
 - **版本与汇报**。正式交付按适用范围记录[文件版本和核验项](references/delivery-review.md)。文件变化后复核受影响内容。报告最终路径、实际检查及影响使用的未验证项。仅核查时直接报告结论和依据。

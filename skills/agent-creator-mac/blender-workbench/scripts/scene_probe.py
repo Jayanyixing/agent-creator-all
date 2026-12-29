@@ -39,12 +39,21 @@ def protect_source(*paths):
 
 
 def atomic_report(path, report):
+    if path.exists() and path.is_dir():
+        raise IsADirectoryError(f"Report path is a directory: {path}")
     text = checked_json(report) + "\n"
     pending = path.with_name(f".{path.name}-{uuid.uuid4().hex}.tmp")
     protect_source(path, pending)
-    with pending.open("x", encoding="utf-8") as stream:
-        stream.write(text)
-    pending.replace(path)
+    try:
+        with pending.open("x", encoding="utf-8") as stream:
+            stream.write(text)
+        pending.replace(path)
+    except BaseException:
+        try:
+            pending.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def capture_path(out, camera, index):
@@ -67,9 +76,23 @@ def count_components(vertex_count, edges):
     return len({root(v) for v in range(vertex_count)})
 
 
+def object_world_matrix(obj, depsgraph):
+    """Resolve an object's world matrix even when hide_viewport omits it from the viewport depsgraph."""
+    evaluated = obj.evaluated_get(depsgraph)
+    if evaluated.is_evaluated or evaluated.parent_type != "OBJECT":
+        return evaluated.matrix_world.copy()
+    if evaluated.parent is None:
+        return evaluated.matrix_basis.copy()
+    return (
+        object_world_matrix(evaluated.parent, depsgraph)
+        @ evaluated.matrix_parent_inverse
+        @ evaluated.matrix_basis
+    )
+
+
 def audit_object(obj, depsgraph):
     evaluated = obj.evaluated_get(depsgraph)
-    matrix = evaluated.matrix_world.copy()
+    matrix = object_world_matrix(obj, depsgraph)
     modifiers = []
     for modifier in obj.modifiers:
         item = {"name": modifier.name, "type": modifier.type,
@@ -97,6 +120,11 @@ def audit_object(obj, depsgraph):
     }
     if obj.type not in MESH_TYPES:
         result["geometry"] = {"status": "not_audited", "reason": "Object type is not supported for mesh conversion."}
+        return result
+    # A viewport-disabled object can be absent from the graph. Blender then
+    # returns the original mesh, silently dropping modifiers such as Array.
+    if not evaluated.is_evaluated:
+        result["geometry"] = {"status": "not_audited", "reason": "Object is not evaluated in the active viewport dependency graph."}
         return result
     mesh = None
     try:
@@ -178,7 +206,7 @@ def validate_spec(spec, scene):
                             any(not isinstance(name, str) for name in spec[key])):
             raise ValueError(f"{key} must be a nonempty list of names when provided.")
     names = spec.get("objects")
-    objects = [scene.objects.get(name) for name in names] if names else list(scene.objects)
+    objects = [scene.objects.get(name) for name in names] if names else list(bpy.context.view_layer.objects)
     if any(obj is None for obj in objects):
         raise ValueError("Unknown object names: " + ", ".join(name for name in names if scene.objects.get(name) is None))
     unavailable = [obj.name for obj in objects if obj.name not in bpy.context.view_layer.objects]
@@ -226,6 +254,12 @@ def render_settings(scene):
     if hasattr(scene, "cycles"):
         settings["cycles_samples"] = scene.cycles.samples
         settings["cycles_adaptive_sampling"] = scene.cycles.use_adaptive_sampling
+    if hasattr(render.image_settings, "media_type"):
+        settings["media_type"] = render.image_settings.media_type
+    if render.engine == "BLENDER_WORKBENCH":
+        settings["workbench_render_aa"] = scene.display.render_aa
+    if render.engine in {"BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"} and hasattr(scene.eevee, "taa_render_samples"):
+        settings["eevee_render_samples"] = scene.eevee.taa_render_samples
     return settings
 
 
@@ -237,8 +271,7 @@ def capture(scene, camera, depsgraph, out, index, landmarks):
     path = capture_path(out, camera, index)
     projections = []
     for landmark in landmarks:
-        obj = scene.objects[landmark["object"]].evaluated_get(depsgraph)
-        world = obj.matrix_world @ Vector(landmark["point"])
+        world = object_world_matrix(scene.objects[landmark["object"]], depsgraph) @ Vector(landmark["point"])
         ndc = world_to_camera_view(scene, evaluated_camera, world)
         projections.append({
             **landmark, "world": list(world), "ndc": list(ndc),
@@ -247,18 +280,27 @@ def capture(scene, camera, depsgraph, out, index, landmarks):
             "inside_frame": 0 <= ndc.x <= 1 and 0 <= ndc.y <= 1,
             "occlusion": "unknown",
         })
+    if path.exists() and path.is_dir():
+        raise IsADirectoryError(f"Capture path is a directory: {path}")
     # A cancelled render can leave an old image in an overwrite directory.
     # Require both operator completion and a newly named file before publishing.
     pending_path = out / f".{path.stem}-{uuid.uuid4().hex}.png"
     protect_source(path, pending_path)
     scene.render.filepath = str(pending_path)
-    status = bpy.ops.render.render(write_still=True)
-    if "FINISHED" not in status:
-        raise RuntimeError(f"Blender render did not finish: {sorted(status)}")
-    if not pending_path.is_file():
-        raise RuntimeError(f"Blender did not produce a fresh image: {pending_path}")
-    protect_source(path)
-    pending_path.replace(path)
+    try:
+        status = bpy.ops.render.render(write_still=True)
+        if "FINISHED" not in status:
+            raise RuntimeError(f"Blender render did not finish: {sorted(status)}")
+        if not pending_path.is_file():
+            raise RuntimeError(f"Blender did not produce a fresh image: {pending_path}")
+        protect_source(path)
+        pending_path.replace(path)
+    except BaseException:
+        try:
+            pending_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     # Fetch again after render, which may invalidate evaluated object references.
     evaluated_camera = camera.evaluated_get(bpy.context.evaluated_depsgraph_get())
     return {
@@ -327,18 +369,35 @@ def run(spec):
                                    ("use_compositing", False), ("use_sequencer", False),
                                    ("use_multiview", False), ("use_file_extension", True)):
                     change(render, key, value)
-                # File-format changes can implicitly coerce depth/mode. Snapshot all
-                # three before touching any, and restore the format before its values.
-                image_settings_before = {key: getattr(render.image_settings, key)
-                                         for key in ("file_format", "color_mode", "color_depth")}
+                # Blender 5 separates video and multilayer EXR from still images.
+                # Restore the media type first, then the settings it can coerce.
+                image = render.image_settings
+                image_settings_before = {key: getattr(image, key)
+                                         for key in ("media_type", "file_format", "color_mode", "color_depth", "views_format")
+                                         if hasattr(image, key)}
+                if "media_type" in image_settings_before:
+                    image.media_type = "IMAGE"
                 for key, value in (("file_format", "PNG"), ("color_mode", "RGBA"), ("color_depth", "8")):
-                    setattr(render.image_settings, key, value)
+                    setattr(image, key, value)
                 change(scene, "camera", scene.camera)
+                # Frame evaluation can switch to a timeline camera after the
+                # landmarks have already been projected for the requested view.
+                for marker in scene.timeline_markers:
+                    if marker.camera:
+                        change(marker, "camera", None)
                 if "samples" in spec:
                     if render.engine == "CYCLES":
                         change(scene.cycles, "samples", spec["samples"])
-                    elif hasattr(scene, "eevee") and hasattr(scene.eevee, "taa_render_samples"):
+                    elif render.engine in {"BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"} and hasattr(scene.eevee, "taa_render_samples"):
                         change(scene.eevee, "taa_render_samples", spec["samples"])
+                    elif render.engine == "BLENDER_WORKBENCH":
+                        requested = str(spec["samples"])
+                        options = scene.display.bl_rna.properties["render_aa"].enum_items
+                        if requested in options:
+                            change(scene.display, "render_aa", requested)
+                        else:
+                            report["limitations"].append(
+                                f"Workbench does not support {requested} samples. Kept render_aa={scene.display.render_aa}.")
                     else:
                         report["limitations"].append("Requested sample override is unsupported by this render engine/version and was not applied.")
                 if "objects" in spec:

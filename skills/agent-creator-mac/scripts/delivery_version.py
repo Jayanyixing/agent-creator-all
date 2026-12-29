@@ -18,10 +18,12 @@ def _find_ac_tools() -> Path | None:
     if os.environ.get("AC_TOOLS_DISABLE") == "1":
         return None
     env_bin = os.environ.get("AC_TOOLS_BIN")
-    if env_bin:
-        p = Path(env_bin)
-        if p.is_file() and os.access(str(p), os.X_OK):
-            return p
+    if env_bin is not None:
+        raw = env_bin.strip()
+        p = Path(env_bin).expanduser()
+        if not raw or raw.endswith(("/", os.sep, "/.", "/..")) or raw in (".", "..") or not (p.is_file() and os.access(str(p), os.X_OK)):
+            raise RuntimeError(f"AC_TOOLS_BIN is not an executable file: {env_bin!r}")
+        return p
     # All clients share one installation. Prefer it over stale per-client builds.
     for candidate in (Path.home() / ".local/bin/ac-tools",
                       Path(__file__).resolve().parents[1] / "rust/ac-tools/dist/ac-tools"):
@@ -31,7 +33,12 @@ def _find_ac_tools() -> Path | None:
 
 
 def _dispatch_ac_tools(argv: list[str]) -> int | None:
-    bin_path = _find_ac_tools()
+    try:
+        bin_path = _find_ac_tools()
+    except RuntimeError as exc:
+        print(json.dumps({"status": "pending", "reason": str(exc)}, ensure_ascii=False, indent=2))
+        sys.stderr.write(f"{exc}\n")
+        return 2
     if bin_path is None:
         return None
     if sys.stdout is sys.__stdout__ and sys.stderr is sys.__stderr__:
@@ -56,13 +63,32 @@ def open_regular(path):
     return stream
 
 
+def _is_under_root(resolved: Path, root: Path) -> bool:
+    """Case-insensitive-safe containment check (matches Rust fs::canonicalize on macOS APFS)."""
+    if resolved.is_relative_to(root):
+        return True
+    try:
+        root_meta = root.stat()
+    except OSError:
+        return False
+    root_id = (root_meta.st_dev, root_meta.st_ino)
+    for cand in (resolved, *resolved.parents):
+        try:
+            meta = cand.stat()
+        except OSError:
+            continue
+        if (meta.st_dev, meta.st_ino) == root_id:
+            return True
+    return False
+
+
 def file_version(path, root=None):
     digest = hashlib.sha256()
     with open_regular(path) as stream:
         start = os.fstat(stream.fileno())
         if root is not None:
             resolved = path.resolve(strict=True)
-            if not resolved.is_relative_to(root) or not os.path.samestat(start, resolved.stat()):
+            if not _is_under_root(resolved, root) or not os.path.samestat(start, resolved.stat()):
                 raise ValueError(f"Artifact outside root or changed: {path}")
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
@@ -74,21 +100,58 @@ def file_version(path, root=None):
 
 
 def review_name(filename, receipt, parent):
-    # Keep project links such as final/plan.pdf live across version changes.
-    # Resolve the receipt directory and system aliases only, as in ac-tools.
-    path = Path.cwd() / filename
-    directory = Path.cwd() / receipt.parent
-    if path.is_relative_to(directory):
-        path = parent / path.relative_to(directory)
-    elif len(path.parts) > 2:
-        prefix = Path(*path.parts[:2])
-        if not parent.is_relative_to(prefix):
-            physical = prefix.resolve(strict=True)
-            if parent.is_relative_to(physical):
-                path = physical / path.relative_to(prefix)
-    # os.path.relpath would collapse ".." after a directory link.
-    common = Path(os.path.commonpath([parent, path]))
-    return str(Path(*([".."] * len(parent.relative_to(common).parts))) / path.relative_to(common))
+    source = Path(filename)
+    cwd = Path.cwd()
+    path = cwd / source
+
+    def identity(directory):
+        meta = directory.stat()
+        return meta.st_dev, meta.st_ino
+
+    live_link = None
+    # Resolve through the last "..", following links before stepping up.
+    if ".." in source.parts:
+        prefix = next(part for part in (path, *path.parents) if part.name == "..")
+        path = prefix.resolve(strict=True) / path.relative_to(prefix)
+    elif not source.is_absolute() and not receipt.is_absolute() and ".." not in receipt.parts:
+        # A shared named project preserves its internal delivery links.
+        # Match leading directory entries by lstat identity so case-insensitive
+        # volumes (APFS) recognize both `Proj/` vs `proj/` and identical symlink
+        # entries `Entry/` vs `entry/` without equating distinct symlinks.
+        r_cur = cwd
+        s_cur = cwd
+        boundary = None
+        for r_part, s_part in zip(receipt.parent.parts, source.parent.parts):
+            r_cur = r_cur / r_part
+            s_cur = s_cur / s_part
+            if r_part == s_part:
+                same_step = True
+            else:
+                try:
+                    same_step = os.path.samestat(r_cur.lstat(), s_cur.lstat())
+                except OSError:
+                    same_step = False
+            if not same_step:
+                break
+            boundary = s_cur
+        if boundary is not None:
+            for directory in path.parents:
+                if directory == boundary:
+                    break
+                # Walk up to the outermost link so all nested links stay live.
+                if directory.is_symlink():
+                    live_link = directory
+
+    if path.is_relative_to(parent):
+        return str(path.relative_to(parent))
+
+    # Keep the shortest spelling if a link points back to the same directory.
+    aliases = {identity(directory): directory for directory in (live_link or path).parents}
+    for depth, directory in enumerate((parent, *parent.parents)):
+        shared = aliases.get(identity(directory))
+        if shared is not None:
+            return str(Path(*([".."] * depth)) / path.relative_to(shared))
+    raise ValueError(f"Cannot locate a shared directory for {filename}")
 
 
 def record(receipt, reviews):
@@ -155,7 +218,7 @@ def verify(receipt, root=None):
                 or not isinstance(entry.get("sha256"), str) or not re.fullmatch("[0-9a-f]{64}", entry["sha256"])):
             raise ValueError(f"Invalid version entry: {name}")
         path = parent / name
-        if root is not None and not path.resolve().is_relative_to(root):
+        if root is not None and not _is_under_root(path.resolve(), root):
             raise ValueError(f"Artifact outside root: {name}")
         try:
             meta = path.stat()

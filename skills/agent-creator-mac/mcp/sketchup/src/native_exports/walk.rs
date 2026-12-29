@@ -234,6 +234,7 @@ pub(super) fn export(a: &Value, bridge: &mut Bridge) -> Result<Value, String> {
             "overwrite",
         ],
     );
+    request["folder"] = json!(dir.to_string_lossy());
     if do_bake {
         request["lightmap"] = json!(true);
         request["lightmap_size"] = json!(a["lightmap_size"].as_u64().unwrap_or(4096));

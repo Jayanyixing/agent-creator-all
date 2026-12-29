@@ -182,8 +182,8 @@ fn build_catalog() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "code": { "type": "string" },
-                    "undo_group": { "type": "boolean", "default": true },
-                    "fast": { "type": "boolean", "default": false },
+                    "undo_group": { "type": "boolean", "default": true, "description": "Wrap commands in an undo group in normal mode. For cadmac:run, set undo_group=false and fast=false because it owns its undo group." },
+                    "fast": { "type": "boolean", "default": false, "description": "Direct evaluation without an undo group. Use normal mode for (command ...) or grouped changes." },
                     "timeout": { "type": "integer", "default": 60 }
                 },
                 "required": ["code"]
@@ -477,7 +477,30 @@ pub fn dispatch_tool(name: &str, raw_args: Option<&Value>) -> Value {
 /// Handle a single JSON-RPC 2.0 request object and return an optional JSON-RPC response.
 pub fn handle_jsonrpc_message(msg: &Value) -> Option<Value> {
     let id = msg.get("id")?.clone();
-    let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    if id.is_null() {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": {
+                "code": -32600,
+                "message": "Invalid Request: request id must not be null"
+            }
+        }));
+    }
+    let Some(method) = msg
+        .get("method")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    else {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32600,
+                "message": "Invalid Request: missing or non-string method"
+            }
+        }));
+    };
     let params = msg.get("params");
 
     let response = match method {
@@ -514,11 +537,31 @@ pub fn handle_jsonrpc_message(msg: &Value) -> Option<Value> {
             }
         }),
         "tools/call" => {
-            let name = params
-                .and_then(|p| p.get("name"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let arguments = params.and_then(|p| p.get("arguments"));
+            let Some(params_obj) = params.and_then(Value::as_object) else {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32602,
+                        "message": "Invalid params: tools/call requires an object params"
+                    }
+                }));
+            };
+            let Some(name) = params_obj
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32602,
+                        "message": "Invalid params: tools/call requires a non-empty string 'name'"
+                    }
+                }));
+            };
+            let arguments = params_obj.get("arguments");
             json!({
                 "jsonrpc": "2.0",
                 "id": id,

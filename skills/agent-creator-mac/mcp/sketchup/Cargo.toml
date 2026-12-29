@@ -10,6 +10,7 @@ name = "sketchup-mcp-rs"
 path = "src/main.rs"
 
 [dependencies]
+rustix = { version = "1", features = ["event"] }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 hex = "0.4"

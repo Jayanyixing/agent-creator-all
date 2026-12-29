@@ -153,6 +153,9 @@ def render_svg(dxf_path, out_path, stroke_px=1.4, display_px=800, mono=False,
                layout_name="Model"):
     from ezdxf.addons.drawing import Frontend, layout, svg
 
+    out_raw = os.fspath(out_path)
+    if not out_raw or out_raw.endswith(("/", os.sep, "/.", "/..")) or out_raw in (".", ".."):
+        raise ValueError(f"Output path is a directory: {out_path}")
     doc, target_layout, resolved_name, ctx, cfg = _load(
         dxf_path, mono=mono, layout_name=layout_name)
     backend = svg.SVGBackend()
@@ -169,6 +172,9 @@ def render_svg(dxf_path, out_path, stroke_px=1.4, display_px=800, mono=False,
 
 def render_png(dxf_path, out_path, width_in=16, height_in=12, dpi=150,
                mono=False, layout_name="Model"):
+    out_raw = os.fspath(out_path)
+    if not out_raw or out_raw.endswith(("/", os.sep, "/.", "/..")) or out_raw in (".", ".."):
+        raise ValueError(f"Output path is a directory: {out_path}")
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -197,7 +203,10 @@ def render_png(dxf_path, out_path, width_in=16, height_in=12, dpi=150,
 def preview(dxf_path, out_path="", *, layout="Model", mono=False,
             dpi=150, width_in=16, height_in=12, stroke_px=1.4, display_px=800) -> dict:
     """Render `dxf_path` (ModelSpace or named PaperSpace layout) to .png or .svg."""
-    src = Path(dxf_path).expanduser()
+    raw_in = os.fspath(dxf_path)
+    if not raw_in or raw_in.endswith(("/", os.sep, "/.", "/..")) or raw_in in (".", ".."):
+        raise ValueError(f"Input path is a directory: {dxf_path}")
+    src = Path(raw_in).expanduser()
     if not src.is_file():
         raise FileNotFoundError(f"DXF file not found: {dxf_path}")
     if src.suffix.lower() == ".dwg":
@@ -208,7 +217,10 @@ def preview(dxf_path, out_path="", *, layout="Model", mono=False,
         preview_dir.mkdir(parents=True, exist_ok=True)
         out = preview_dir / f"{src.stem}_{uuid.uuid4().hex[:8]}.png"
     else:
-        out = Path(out_path)
+        raw = os.fspath(out_path)
+        if raw.endswith(("/", os.sep, "/.", "/..")) or raw in (".", ".."):
+            raise ValueError(f"Output path is a directory: {out_path}")
+        out = Path(raw)
 
     suffix = out.suffix.lower()
     if suffix == ".svg":

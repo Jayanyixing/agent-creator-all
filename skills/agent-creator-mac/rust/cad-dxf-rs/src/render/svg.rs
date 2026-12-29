@@ -12,9 +12,19 @@ use crate::render::scene::{
     PointPrim, PolygonPrim, PolylinePrim, Scene, TextHAlign, TextPrim, TextVAlign,
 };
 
+fn is_valid_xml_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\t' | '\n' | '\r' | '\u{0020}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}'
+    )
+}
+
 fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
+        if !is_valid_xml_char(ch) {
+            continue;
+        }
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -27,12 +37,14 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
-/// Exact port of `render.py`'s `_display_stroke(svg, stroke_px, display_px)`.
+/// Exact port of `render.py`'s `_display_stroke(svg, stroke_px, display_px)`,
+/// restricted strictly to `style="..."` attributes so `<text>` content is never mutated.
 pub fn apply_display_stroke(svg: &str, stroke_px: f64, display_px: f64) -> String {
     if stroke_px <= 0.0 || display_px <= 0.0 {
         return svg.to_string();
     }
     let vb_re = Regex::new(r#"viewBox="0 0 ([\d.]+)"#).unwrap();
+    let style_re = Regex::new(r#"style="([^"]*)""#).unwrap();
     let sw_re = Regex::new(r"stroke-width:\s*([\d.]+)").unwrap();
 
     let Some(vb_cap) = vb_re.captures(svg) else {
@@ -41,12 +53,17 @@ pub fn apply_display_stroke(svg: &str, stroke_px: f64, display_px: f64) -> Strin
     let Ok(vb_w) = vb_cap[1].parse::<f64>() else {
         return svg.to_string();
     };
+    if !vb_w.is_finite() || vb_w <= 0.0 {
+        return svg.to_string();
+    }
 
     let mut min_w = f64::INFINITY;
-    for cap in sw_re.captures_iter(svg) {
-        if let Ok(w) = cap[1].parse::<f64>() {
-            if w > 0.0 && w < min_w {
-                min_w = w;
+    for style_cap in style_re.captures_iter(svg) {
+        for cap in sw_re.captures_iter(&style_cap[1]) {
+            if let Ok(w) = cap[1].parse::<f64>() {
+                if w > 0.0 && w < min_w {
+                    min_w = w;
+                }
             }
         }
     }
@@ -55,10 +72,16 @@ pub fn apply_display_stroke(svg: &str, stroke_px: f64, display_px: f64) -> Strin
     }
 
     let factor = (stroke_px * vb_w / display_px) / min_w;
-    sw_re
-        .replace_all(svg, |caps: &regex::Captures<'_>| {
-            let w = caps[1].parse::<f64>().unwrap_or(min_w);
-            format!("stroke-width: {:.8}", (w * factor).max(1e-8))
+    if !factor.is_finite() || factor <= 0.0 {
+        return svg.to_string();
+    }
+    style_re
+        .replace_all(svg, |scaps: &regex::Captures<'_>| {
+            let replaced = sw_re.replace_all(&scaps[1], |caps: &regex::Captures<'_>| {
+                let w = caps[1].parse::<f64>().unwrap_or(min_w);
+                format!("stroke-width: {:.8}", (w * factor).max(1e-8))
+            });
+            format!(r#"style="{replaced}""#)
         })
         .into_owned()
 }
@@ -165,10 +188,23 @@ fn write_svg_primitives<F>(
             TextVAlign::Top | TextVAlign::Baseline => 0.0,
         } * txt.lines.len().saturating_sub(1) as f64
             * line_step;
-        let tf_attr = if (txt.width_factor - 1.0).abs() > 1e-6 {
+        // Browser fonts can have different advances from the PNG backend.
+        // Force two-point labels to the exact projected length in SVG.
+        let (width_factor, length_attr) = if let Some(w) = txt.fitted_width {
+            (
+                w.signum(),
+                format!(
+                    r#" textLength="{:.6}" lengthAdjust="spacingAndGlyphs""#,
+                    w.abs()
+                ),
+            )
+        } else {
+            (txt.width_factor, String::new())
+        };
+        let tf_attr = if (width_factor - 1.0).abs() > 1e-6 {
             format!(
                 r#" transform="translate({x:.3} {y:.3}) rotate({rot_deg:.4}) scale({:.6} 1) translate({:.3} {:.3})""#,
-                txt.width_factor, -x, -y
+                width_factor, -x, -y
             )
         } else if rot_deg.abs() > 1e-3 {
             format!(r#" transform="rotate({rot_deg:.2} {x:.3} {y:.3})""#)
@@ -184,29 +220,42 @@ fn write_svg_primitives<F>(
             let escaped = xml_escape(line);
             let _ = writeln!(
                 svg,
-                r#"{indent}<text x="{x:.3}" y="{ly:.3}" fill="{hex}" font-size="{:.3}" font-family="Arial Unicode MS, PingFang SC, Helvetica, sans-serif" text-anchor="{anchor}" dominant-baseline="{baseline}"{tf_attr}>{escaped}</text>"#,
+                r#"{indent}<text x="{x:.3}" y="{ly:.3}" fill="{hex}" font-size="{:.3}" font-family="Arial Unicode MS, PingFang SC, Helvetica, sans-serif" text-anchor="{anchor}" dominant-baseline="{baseline}"{length_attr}{tf_attr}>{escaped}</text>"#,
                 txt.height
             );
         }
     }
 }
 
+fn svg_viewbox_params(scene: &Scene) -> Result<(f64, f64, f64, f64, f64), String> {
+    let bounds = super::font::preview_bounds(scene);
+    if !bounds.has_data {
+        return Ok((297.0, 210.0, 0.0, 210.0, 10.0));
+    }
+    let sx = (bounds.max_x - bounds.min_x).max(1.0);
+    let sy = (bounds.max_y - bounds.min_y).max(1.0);
+    let pad = sx.max(sy) * 0.015 + 1.0;
+    let vb_w = sx + 2.0 * pad;
+    let vb_h = sy + 2.0 * pad;
+    if !(bounds.min_x.is_finite()
+        && bounds.max_x.is_finite()
+        && bounds.min_y.is_finite()
+        && bounds.max_y.is_finite()
+        && sx.is_finite()
+        && sy.is_finite()
+        && pad.is_finite()
+        && vb_w.is_finite()
+        && vb_h.is_finite())
+    {
+        return Err("Drawing coordinates exceed finite SVG viewBox bounds".into());
+    }
+    Ok((vb_w, vb_h, bounds.min_x, bounds.max_y, pad))
+}
+
 /// Render a `Scene` into a clean standalone SVG document string.
 pub fn render_scene_svg_string(scene: &Scene, stroke_px: f64, display_px: f64) -> String {
-    let (vb_w, vb_h, min_x, max_y, pad) = if scene.bbox.has_data {
-        let sx = (scene.bbox.max_x - scene.bbox.min_x).max(1.0);
-        let sy = (scene.bbox.max_y - scene.bbox.min_y).max(1.0);
-        let pad = sx.max(sy) * 0.015 + 1.0;
-        (
-            sx + 2.0 * pad,
-            sy + 2.0 * pad,
-            scene.bbox.min_x,
-            scene.bbox.max_y,
-            pad,
-        )
-    } else {
-        (297.0, 210.0, 0.0, 210.0, 10.0)
-    };
+    let (vb_w, vb_h, min_x, max_y, pad) =
+        svg_viewbox_params(scene).unwrap_or((297.0, 210.0, 0.0, 210.0, 10.0));
 
     let map_pt = |p: Point2| -> (f64, f64) { (pad + (p.x - min_x), pad + (max_y - p.y)) };
     let pr = (vb_w.max(vb_h) * 0.002).max(0.5);
@@ -293,6 +342,7 @@ pub fn render_scene_svg_file(
     stroke_px: f64,
     display_px: f64,
 ) -> Result<String, String> {
+    svg_viewbox_params(scene)?;
     let svg = render_scene_svg_string(scene, stroke_px, display_px);
     crate::accore::atomic_write_bytes_raw(out_path, svg.as_bytes())
 }

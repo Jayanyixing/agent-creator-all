@@ -88,8 +88,14 @@ class DeliveryTest(unittest.TestCase):
 
 # Stands in for AcCoreConsole: SAVEAS writes the path named in the script, every run prints READBACK.
 FAKE_CONSOLE = """#!{python}
-import os, re, sys
+import json, os, re, sys
 from pathlib import Path
+if "FAKE_DWG_TRACE" in os.environ:
+    work = Path(sys.argv[sys.argv.index("/i") + 1]).parent
+    names = sorted(p.name for p in work.iterdir())
+    refs = [(work / name).read_text() for name in ("底图.DWG", "ref.dxf", "图纸.ctb", "style.STB")]
+    with open(os.environ["FAKE_DWG_TRACE"], "a") as log:
+        print(json.dumps(["/readonly" in sys.argv, names, refs]), file=log)
 script = Path(sys.argv[sys.argv.index("/s") + 1]).read_text(encoding="utf-8")
 target = re.search(r'"_.SAVEAS" "[^"]+" "([^"]+)"', script)
 if target:
@@ -130,6 +136,38 @@ class CommandLineTest(unittest.TestCase):
             self.assertFalse(link.is_symlink())
             self.assertEqual(link.read_bytes(), b"AC1032fake dwg")
             self.assertEqual(self.dst.read_bytes(), b"previous delivery")
+
+    def test_sibling_drawings_and_plot_styles_visible_only_as_inputs(self):
+        refs = ["底图.DWG", "ref.dxf", "图纸.ctb", "style.STB"]
+        for name in refs + ["IN.DXF", "OUT.DWG", "save.scr", "verify.scr", "acad.lsp", ".hidden.dwg"]:
+            (self.folder / name).write_text(name)
+        (self.folder / "folder.dwg").mkdir()
+        (self.folder / "linked.dwg").symlink_to(self.folder / refs[0])
+        os.mkfifo(self.folder / "pipe.stb")
+        os.link(self.src, self.folder / "alias.dxf")
+        os.link(self.dst, self.folder / "old.dwg")
+        trace = self.folder / "trace"
+        for fallback in AC_MODES:
+            for verify in (True, False):
+                with self.subTest(fallback=fallback, verify=verify):
+                    trace.write_text("")
+                    args = [] if verify else ["--no-verify"]
+                    code, report = self.cli(self.src, self.dst, *args, AC_TOOLS_DISABLE=fallback,
+                                            FAKE_DWG_TRACE=str(trace), FAKE_DWG_TOTAL="0")
+                    self.assertEqual(code, 1 if verify else 0, report)
+                    calls = [json.loads(line) for line in trace.read_text().splitlines()]
+                    self.assertEqual([ro for ro, *_ in calls], [False, True] if verify else [False])
+                    for ro, names, content in calls:
+                        expected = refs + ["in.dxf", "save.scr"] + (["out.dwg", "verify.scr"] if ro else [])
+                        self.assertEqual(names, sorted(expected))
+                        self.assertEqual(content, refs)
+                    self.assertEqual(self.src.read_bytes(), b"DXF source")
+                    self.assertEqual(self.dst.read_bytes(), b"previous delivery" if verify else b"AC1032fake dwg")
+                    if not verify:
+                        self.dst.unlink()
+                        os.link(self.folder / "old.dwg", self.dst)
+        for name in refs + ["IN.DXF", "OUT.DWG", "save.scr", "verify.scr"]:
+            self.assertEqual((self.folder / name).read_text(), name)
 
     def test_fallback_rejects_wrong_version_before_publish(self):
         code, report = self.cli(self.src, self.dst, "--version", "2000", AC_TOOLS_DISABLE="1")
@@ -236,6 +274,31 @@ class CommandLineTest(unittest.TestCase):
         )
         self.assertEqual((code, report["status"], report["version_magic"]), (0, "ok", "AC1015"))
         self.assertEqual(self.dst.read_bytes(), b"AC1015fake 2000 dwg")
+
+    def test_tilde_expansion_and_trailing_slash_rejection(self):
+        home = self.folder / "fake_home"
+        home.mkdir()
+        (home / "in.dxf").write_bytes(self.src.read_bytes())
+        for disable in ("0", "1"):
+            with self.subTest(disable=disable):
+                out_name = f"out_{disable}.dwg"
+                code, report = self.cli(
+                    "~/in.dxf",
+                    f"~/{out_name}",
+                    HOME=str(home),
+                    AC_TOOLS_DISABLE=disable,
+                    FAKE_DWG_PAYLOAD="AC1032tilde ok",
+                )
+                self.assertEqual((code, report["status"]), (0, "ok"), report)
+                self.assertEqual((home / out_name).read_bytes(), b"AC1032tilde ok")
+
+                bad_code, bad_rep = self.cli(
+                    self.src,
+                    str(self.folder / f"dir_{disable}.dwg") + "/",
+                    AC_TOOLS_DISABLE=disable,
+                )
+                self.assertEqual(bad_code, 2, bad_rep)
+                self.assertFalse((self.folder / f"dir_{disable}.dwg").exists())
 
 
 if __name__ == "__main__":

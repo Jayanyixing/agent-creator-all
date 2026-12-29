@@ -1,6 +1,9 @@
 //! Lazy upstream stdio JSON-RPC 2.0 client with bounded timeouts and clean dead-child teardown.
 
-use std::io::{BufRead, BufReader, Write};
+#[path = "../../pipe_io.rs"]
+mod pipe_io;
+
+use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -163,11 +166,13 @@ impl UpstreamClient {
         } else {
             json!({ "jsonrpc": "2.0", "method": method })
         };
-        writeln!(self.stdin, "{msg}")
-            .map_err(|e| UpstreamErr::Transport(format!("Upstream write failed: {e}")))?;
-        self.stdin
-            .flush()
-            .map_err(|e| UpstreamErr::Transport(format!("Upstream flush failed: {e}")))
+        pipe_io::write_line(
+            &mut self.stdin,
+            &msg,
+            Instant::now() + Duration::from_secs(5),
+            None,
+        )
+        .map_err(|e| UpstreamErr::Transport(format!("Upstream write failed: {e}")))
     }
 
     pub fn request_with_timeout(
@@ -190,13 +195,12 @@ impl UpstreamClient {
                 message: "Cancelled before dispatch".into(),
             });
         }
-        writeln!(self.stdin, "{msg}")
-            .map_err(|e| UpstreamErr::Transport(format!("Upstream write failed: {e}")))?;
-        self.stdin
-            .flush()
-            .map_err(|e| UpstreamErr::Transport(format!("Upstream flush failed: {e}")))?;
-
         let mut deadline = Instant::now() + timeout;
+        pipe_io::write_line(&mut self.stdin, &msg, deadline, Some(cancelled)).map_err(|e| {
+            UpstreamErr::Transport(format!(
+                "Upstream write failed: {e}. Check state before retrying."
+            ))
+        })?;
         let mut notified = false;
         loop {
             if !notified && cancelled.load(Ordering::Acquire) && method != "initialize" {
@@ -241,7 +245,31 @@ impl UpstreamClient {
                         .to_string();
                     return Err(UpstreamErr::Rpc { code, message });
                 }
-                return Ok(resp.get("result").cloned().unwrap_or(Value::Null));
+                let result = resp
+                    .get("result")
+                    .filter(|v| {
+                        (method != "initialize" || v.is_object())
+                            && (method != "tools/list" || v["tools"].is_array())
+                            && (method != "tools/call" || v.is_object())
+                    })
+                    .ok_or_else(|| {
+                        UpstreamErr::Transport(format!(
+                            "Missing or invalid response to '{method}'. Check state before retrying."
+                        ))
+                    })?;
+                if method == "tools/call" {
+                    if result.get("content").is_some_and(|c| !c.is_array()) {
+                        return Err(UpstreamErr::Transport(
+                            "Invalid tool result content (expected array). Check state before retrying.".into(),
+                        ));
+                    }
+                    if !result["content"].is_array() && !result["structuredContent"].is_object() {
+                        return Err(UpstreamErr::Transport(
+                            "Missing tool result content. Check state before retrying.".into(),
+                        ));
+                    }
+                }
+                return Ok(result.clone());
             }
         }
     }

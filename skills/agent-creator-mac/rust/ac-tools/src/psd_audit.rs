@@ -106,6 +106,7 @@ struct RawLayerRecord {
     bottom: i32,
     right: i32,
     opacity: u8,
+    clipping: u8,
     zero_fill: bool,
     has_effects: bool,
     visible: bool,
@@ -132,6 +133,7 @@ struct LayerNode {
     width: i64,
     height: i64,
     opacity: u8,
+    clipping: u8,
     zero_fill: bool,
     has_effects: bool,
     visible: bool,
@@ -313,8 +315,8 @@ fn descriptor_header<'a>(cur: &mut Cursor<&'a [u8]>) -> Result<(&'a [u8], u32), 
     Ok((class_id, count))
 }
 
-/// Only an enabled effect itself counts. Nested flags in e.g. gradient
-/// definitions are unrelated, even when they use the same descriptor key.
+/// Only the effect's own enable flag and opacity apply. An individual
+/// gradient stop at 0% does not make the whole effect transparent.
 fn effect_enabled(cur: &mut Cursor<&[u8]>, kind: &[u8; 4]) -> Result<bool, String> {
     if !matches!(kind, b"Objc" | b"GlbO") {
         skip_or_scan_descriptor_value(cur, kind, 2)?;
@@ -322,16 +324,26 @@ fn effect_enabled(cur: &mut Cursor<&[u8]>, kind: &[u8; 4]) -> Result<bool, Strin
     }
     let (class, count) = descriptor_header(cur)?;
     let mut enabled = false;
+    let mut transparent = false;
     for _ in 0..count {
         let key = read_desc_key(cur)?;
         let kind = read_exact_arr::<_, 4>(cur)?;
-        if key == b"enab" && &kind == b"bool" {
-            enabled = read_exact_arr::<_, 1>(cur)?[0] != 0;
-        } else {
-            skip_or_scan_descriptor_value(cur, &kind, 3)?;
+        match (key, &kind) {
+            (b"enab", b"bool") => enabled = read_exact_arr::<_, 1>(cur)?[0] != 0,
+            (b"Opct", b"UntF") => {
+                let unit = read_exact_arr::<_, 4>(cur)?;
+                let value = f64::from_be_bytes(read_exact_arr(cur)?);
+                transparent = &unit == b"#Prc" && value == 0.;
+            }
+            (b"Opct", b"doub") => transparent = f64::from_be_bytes(read_exact_arr(cur)?) == 0.,
+            (b"Opct", b"long") => transparent = read_i32_be(cur)? == 0,
+            _ => {
+                skip_or_scan_descriptor_value(cur, &kind, 3)?;
+            }
         }
     }
     Ok(enabled
+        && !transparent
         && matches!(
             class,
             b"DrSh"
@@ -590,7 +602,7 @@ fn parse_layer_record<R: Read + Seek>(
     }
     let _blend_mode = read_exact_arr::<R, 4>(r)?;
     let opacity = read_exact_arr::<R, 1>(r)?[0];
-    let _clipping = read_exact_arr::<R, 1>(r)?[0];
+    let clipping = read_exact_arr::<R, 1>(r)?[0];
     let flags = read_exact_arr::<R, 1>(r)?[0];
     let _filler = read_exact_arr::<R, 1>(r)?[0];
 
@@ -771,9 +783,9 @@ fn parse_layer_record<R: Read + Seek>(
             bottom,
             right,
             opacity,
+            clipping,
             zero_fill,
             has_effects: zero_fill
-                && is_type
                 && effects
                     .into_iter()
                     .flatten()
@@ -887,6 +899,46 @@ fn validate_zip<R: Read>(r: &mut R, expected: u64) -> Result<(), String> {
     }
 }
 
+// Check each PackBits row independently. Length totals cannot detect a
+// corrupted run, and literal bytes may straddle our fixed input buffer.
+fn validate_rle_row(
+    r: &mut impl Read,
+    mut encoded: usize,
+    expected: u64,
+    buf: &mut [u8],
+) -> Result<(), String> {
+    let mut decoded = 0u64;
+    let mut skip = 0usize;
+    while encoded > 0 {
+        let n = encoded.min(buf.len());
+        r.read_exact(&mut buf[..n])
+            .map_err(|e| format!("Truncated RLE Image Data: {e}"))?;
+        encoded -= n;
+        let mut i = skip.min(n);
+        skip -= i;
+        while i < n {
+            let header = buf[i];
+            i += 1;
+            let (literal, run) = match header {
+                0..=127 => (usize::from(header) + 1, u64::from(header) + 1),
+                128 => continue,
+                129..=255 => (1, 257 - u64::from(header)),
+            };
+            decoded += run;
+            if decoded > expected {
+                return Err("Invalid RLE Image Data: scanline exceeds expected width".into());
+            }
+            let available = literal.min(n - i);
+            i += available;
+            skip = literal - available;
+        }
+    }
+    if skip != 0 || decoded != expected {
+        return Err(format!("Invalid RLE Image Data: incomplete scanline ({decoded} decoded bytes, expected {expected})"));
+    }
+    Ok(())
+}
+
 fn validate_image_data_section<R: Read + Seek>(
     r: &mut R,
     meta: &PsdHeaderMeta,
@@ -950,44 +1002,33 @@ fn validate_image_data_section<R: Read + Seek>(
                 ));
             }
 
-            let mut declared_sum: u64 = 0;
-            let mut remaining_lines = num_scanlines;
-            let chunk_lines: usize = 4096;
-            let mut buf = vec![0u8; chunk_lines * (entry_bytes as usize)];
-            while remaining_lines > 0 {
-                let take = (remaining_lines as usize).min(chunk_lines);
-                let byte_len = take * (entry_bytes as usize);
-                r.read_exact(&mut buf[..byte_len])
-                    .map_err(|e| format!("Failed to read RLE scanline table: {e}"))?;
-                if version == 2 {
-                    for &chunk in buf[..byte_len].as_chunks::<4>().0 {
-                        let len = u64::from(u32::from_be_bytes(chunk));
-                        declared_sum = declared_sum
-                            .checked_add(len)
-                            .ok_or_else(|| "RLE compressed payload length overflow".to_string())?;
+            // Read the table in batches. Never allocate from a file-supplied row length.
+            let mut table = [0u8; 16384];
+            let mut bytes = [0u8; 32768];
+            let mut table_pos = image_data_start + 2;
+            let mut pixel_pos = table_pos + table_bytes;
+            let mut left = table_bytes;
+            while left > 0 {
+                let n = left.min(table.len() as u64) as usize;
+                r.seek(SeekFrom::Start(table_pos))
+                    .map_err(|e| e.to_string())?;
+                r.read_exact(&mut table[..n])
+                    .map_err(|e| format!("Truncated RLE scanline table: {e}"))?;
+                table_pos += n as u64;
+                left -= n as u64;
+                r.seek(SeekFrom::Start(pixel_pos))
+                    .map_err(|e| e.to_string())?;
+                for item in table[..n].chunks_exact(entry_bytes as usize) {
+                    let len = item.iter().fold(0usize, |a, &b| (a << 8) | usize::from(b));
+                    if len as u64 > file_len - pixel_pos {
+                        return Err(
+                            "Truncated RLE Image Data: scanline exceeds remaining file length"
+                                .into(),
+                        );
                     }
-                } else {
-                    for &chunk in buf[..byte_len].as_chunks::<2>().0 {
-                        let len = u64::from(u16::from_be_bytes(chunk));
-                        declared_sum = declared_sum
-                            .checked_add(len)
-                            .ok_or_else(|| "RLE compressed payload length overflow".to_string())?;
-                    }
+                    validate_rle_row(r, len, row_bytes, &mut bytes)?;
+                    pixel_pos += len as u64;
                 }
-                remaining_lines -= take as u64;
-            }
-
-            let compressed_avail = payload_len - table_bytes;
-            if num_scanlines > 0 && declared_sum == 0 {
-                return Err(
-                    "Invalid RLE Image Data section: scanline table declares 0 compressed bytes"
-                        .to_string(),
-                );
-            }
-            if declared_sum > compressed_avail {
-                return Err(format!(
-                    "Truncated RLE Image Data section: scanline table declares {declared_sum} compressed bytes, only {compressed_avail} bytes remain"
-                ));
             }
         }
         // 2 = ZIP without prediction, 3 = ZIP with prediction
@@ -1047,6 +1088,7 @@ fn build_layer_tree(records: Vec<RawLayerRecord>) -> Vec<LayerNode> {
                         width: i64::from(rec.right) - i64::from(rec.left),
                         height: i64::from(rec.bottom) - i64::from(rec.top),
                         opacity: rec.opacity,
+                        clipping: rec.clipping,
                         zero_fill: rec.zero_fill,
                         has_effects: rec.has_effects,
                         visible: rec.visible,
@@ -1086,6 +1128,7 @@ fn build_layer_tree(records: Vec<RawLayerRecord>) -> Vec<LayerNode> {
                     width: i64::from(rec.right) - i64::from(rec.left),
                     height: i64::from(rec.bottom) - i64::from(rec.top),
                     opacity: rec.opacity,
+                    clipping: rec.clipping,
                     zero_fill: rec.zero_fill,
                     has_effects: rec.has_effects,
                     visible: rec.visible,
@@ -1360,6 +1403,7 @@ struct WalkState {
     placeholders: Vec<String>,
     hidden_text: Vec<String>,
     zero_fill_text: Vec<String>,
+    clipped_text: Vec<String>,
     styled_text: Vec<String>,
     zero_bounds_text: Vec<String>,
     off_canvas_text: Vec<String>,
@@ -1368,16 +1412,62 @@ struct WalkState {
     available_text: HashMap<String, usize>,
 }
 
-fn walk_layers(
-    nodes: &[LayerNode],
-    path_prefix: &str,
-    parent_visible: bool,
-    parent_zero_opacity: bool,
-    st: &mut WalkState,
-) {
+fn group_has_visible_content(group: &LayerNode) -> bool {
+    let mut active_base: Option<&LayerNode> = None;
+    for child in &group.children {
+        if child.clipping == 0 {
+            active_base = Some(child);
+        }
+        if !child.visible || child.opacity == 0 || (child.zero_fill && !child.has_effects) {
+            continue;
+        }
+        if child.clipping != 0 && clipping_base_unusable(active_base) {
+            continue;
+        }
+        let has_content = match child.kind {
+            LayerKind::Group => group_has_visible_content(child),
+            LayerKind::Pixel | LayerKind::Type | LayerKind::SmartObject => {
+                child.right > child.left && child.bottom > child.top
+            }
+            LayerKind::Shape | LayerKind::Adjustment => true,
+        };
+        if has_content {
+            return true;
+        }
+    }
+    false
+}
+
+fn clipping_base_unusable(base: Option<&LayerNode>) -> bool {
+    let Some(b) = base else {
+        return true;
+    };
+    if !b.visible || b.opacity == 0 || (b.zero_fill && !b.has_effects) {
+        return true;
+    }
+    match b.kind {
+        LayerKind::Pixel | LayerKind::Type | LayerKind::SmartObject => {
+            b.right <= b.left || b.bottom <= b.top
+        }
+        LayerKind::Group => !group_has_visible_content(b),
+        LayerKind::Shape | LayerKind::Adjustment => false,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AncestorState {
+    visible: bool,
+    zero_opacity: bool,
+    zero_fill_hidden: bool,
+    zero_fill_styled: bool,
+    clipped_hidden: bool,
+}
+
+fn walk_layers(nodes: &[LayerNode], path_prefix: &str, anc: AncestorState, st: &mut WalkState) {
     let def_re = default_name_re();
     let gen_re = generative_re();
     let ph_re = placeholder_re();
+    let mut active_base: Option<&LayerNode> = None;
 
     for node in nodes {
         let p = if path_prefix.is_empty() {
@@ -1385,8 +1475,17 @@ fn walk_layers(
         } else {
             format!("{path_prefix}/{}", node.name)
         };
-        let eff_visible = parent_visible && node.visible;
-        let eff_zero_opacity = parent_zero_opacity || node.opacity == 0;
+        if node.clipping == 0 {
+            active_base = Some(node);
+        }
+        let child_anc = AncestorState {
+            visible: anc.visible && node.visible,
+            zero_opacity: anc.zero_opacity || node.opacity == 0,
+            zero_fill_hidden: anc.zero_fill_hidden || (node.zero_fill && !node.has_effects),
+            zero_fill_styled: anc.zero_fill_styled || (node.zero_fill && node.has_effects),
+            clipped_hidden: anc.clipped_hidden
+                || (node.clipping != 0 && clipping_base_unusable(active_base)),
+        };
 
         if node.kind == LayerKind::Group {
             st.counts.groups += 1;
@@ -1406,10 +1505,12 @@ fn walk_layers(
                         }
                         if lines.is_empty() {
                             st.empty_text.push(p.clone());
-                        } else if !eff_visible || eff_zero_opacity {
+                        } else if !child_anc.visible || child_anc.zero_opacity {
                             st.hidden_text.push(p.clone());
-                        } else if node.zero_fill && !node.has_effects {
+                        } else if child_anc.zero_fill_hidden {
                             st.zero_fill_text.push(p.clone());
+                        } else if child_anc.clipped_hidden {
+                            st.clipped_text.push(p.clone());
                         } else if node.right <= node.left || node.bottom <= node.top {
                             st.zero_bounds_text.push(p.clone());
                         } else if i64::from(node.right) <= 0
@@ -1419,7 +1520,7 @@ fn walk_layers(
                         {
                             st.off_canvas_text.push(p.clone());
                         } else {
-                            if node.zero_fill {
+                            if child_anc.zero_fill_styled {
                                 st.styled_text.push(p.clone());
                             }
                             for line in lines {
@@ -1455,7 +1556,7 @@ fn walk_layers(
 
         if node.kind == LayerKind::Group {
             let before = st.independent_layers;
-            walk_layers(&node.children, &p, eff_visible, eff_zero_opacity, st);
+            walk_layers(&node.children, &p, child_anc, st);
             if st.independent_layers == before {
                 st.empty_groups.push(p);
             }
@@ -1503,6 +1604,7 @@ pub fn audit_psd(
         placeholders: Vec::new(),
         hidden_text: Vec::new(),
         zero_fill_text: Vec::new(),
+        clipped_text: Vec::new(),
         styled_text: Vec::new(),
         zero_bounds_text: Vec::new(),
         off_canvas_text: Vec::new(),
@@ -1511,7 +1613,18 @@ pub fn audit_psd(
         available_text: HashMap::new(),
     };
 
-    walk_layers(&psd.layers, "", true, false, &mut st);
+    walk_layers(
+        &psd.layers,
+        "",
+        AncestorState {
+            visible: true,
+            zero_opacity: false,
+            zero_fill_hidden: false,
+            zero_fill_styled: false,
+            clipped_hidden: false,
+        },
+        &mut st,
+    );
 
     let mut fail = Vec::new();
     let mut warn = Vec::new();
@@ -1597,9 +1710,16 @@ pub fn audit_psd(
     }
     if !st.zero_fill_text.is_empty() {
         warn.push(format!(
-            "文字填充为零且无效果 {} 处，未计入覆盖核对：{}",
+            "文字填充为零且无可见效果 {} 处，未计入覆盖核对：{}",
             st.zero_fill_text.len(),
             py_list_repr(&st.zero_fill_text[..st.zero_fill_text.len().min(10)])
+        ));
+    }
+    if !st.clipped_text.is_empty() {
+        warn.push(format!(
+            "文字图层被裁切到隐藏、零透明度或空底图 {} 处，未计入覆盖核对：{}",
+            st.clipped_text.len(),
+            py_list_repr(&st.clipped_text[..st.clipped_text.len().min(10)])
         ));
     }
     if !st.styled_text.is_empty() {
@@ -2516,6 +2636,23 @@ mod tests {
         let path = write_tmp(&dir, "partial.psd", &build_psd_bytes(1, 200, 300, &partial));
         let r = audit_psd(&path, Some(&expected), false).unwrap();
         assert!(r.fail.is_empty(), "{:?}", r.fail);
+    }
+
+    #[test]
+    fn packbits_tokens_can_cross_buffers_but_not_scanlines() {
+        let mut scratch = [0; 2];
+        let encoded = [0x80, 2, 1, 2, 3, 0xfe, 7, 0x80];
+        validate_rle_row(&mut &encoded[..], encoded.len(), 6, &mut scratch).unwrap();
+        for broken in [
+            &[2, 1, 2][..],
+            &[0xfe],
+            &[0x80],
+            &[0xff, 7],
+            &[0xfd, 7],
+            &[],
+        ] {
+            assert!(validate_rle_row(&mut &broken[..], broken.len(), 3, &mut scratch).is_err());
+        }
     }
 
     #[test]

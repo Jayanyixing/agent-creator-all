@@ -11,7 +11,7 @@ SketchUp 桥用 9876，桌面 Blender 桥用 9877，可选 Blender Lab 独立会
 ## 2. 从 SKP 导出中间文件
 
 - **按源件选择导出方式**。已保存的定稿用 `skp_headless_export_obj`，桌面未保存的修改用 `export_for_render`，先核对当前模型路径。使用 `blender_render.py` 时，桌面导出可设 `blender_script: false` 和 `export_sun: true`。核对米制 Y-up OBJ、MTL、贴图、相机、灯光和日光文件。需要双面时可传 `doublesided_faces: true`，交付模型的反面仍需修正。
-- **未注册 `sketchup` MCP 但运行 SU MCP Bridge 时**：向 `127.0.0.1:9876` 发 `export_for_render` JSON 行请求；也可在 SketchUp 桌面端 **文件 → 导出 → 三维模型** 导出 `.obj` / `.glb` / 二进制 `.fbx`。
+- **未注册 SketchUp MCP**。可通过本机 `sketchup-mcp-rs` 的标准输入输出调用 `export_for_render`，或在 SketchUp 里手动导出。若直接请求 Ruby 桥，使用新的空目录，按返回值另外保存相机和灯光 JSON，并核对材质、贴图与日光数据。Ruby 桥本身不提供 Rust 入口的整包预检与回滚。
 - **避坑要点**：
   - **不要导出 `.dae`（Collada）**：Blender 5.0 起已永久移除原生 Collada 导入器；SketchUp ASCII FBX 亦无法在 Blender 读取。
   - 数百 MB 级大模型（如 300 MB+ 建筑组团）导出 OBJ 耗时 3–5 分钟，须将 `SKETCHUP_MCP_TIMEOUT` 设至 `300–600` 秒。
@@ -54,13 +54,17 @@ python3 "$skill_dir/scripts/blender_render.py" "/path/to/scene.blend" \
   --sun-elevation 24 --sun-rotation 55 -o "/path/to/courtyard.png" --samples 64 --width 1600
 ```
 
-- OBJ 同名的配套文件可以省略。显式传入 `--cameras`、`--lights` 或 `--sun` 时，路径必须指向已有的普通文件。远距正交和透视机位会按场景八个包围盒角点的最大深度扩展远裁切，保留更大的原值。
+- OBJ 同名的配套文件可以省略。显式传入 `--cameras`、`--lights` 或 `--sun` 时，路径必须指向已有的普通文件。远距正交和透视机位会按场景八个包围盒角点的最大深度扩展远裁切，保留更大的原值。特写会根据模型距相机的深度调近裁切面，保留已有的更小近裁切值。
 - 常用参数：`--info`、`--camera <名称|auto|birdseye>`、`--sun <sun.json>`、`--engine CYCLES|BLENDER_EEVEE`、`--samples`、`--width` / `--height`、`--exposure`、`--sky-strength`、`--no-sky`。显式传入 `--sun-elevation` / `--sun-rotation` 时覆盖 `_sun.json`。
 - 若需桌面人工继续调整，运行 `open -a Blender /path/to/scene.blend`；启动后用 `get_addon_status` 核对协议与端口，再用 `get_scene_info` 确认场景。
 
-另存的场景用 `.blend`，渲染图用 `.png`，两者与原件分开。用户要求原位更新已有 Blender 工程时，明确指定同一 `--save-blend` 目标并加 `--allow-in-place`，Live 对应 `allow_in_place=True`。不要用此参数覆盖导入的模型文件。`--info` 仅用于查询。
+另存的场景用 `.blend`，渲染图用 `.png`，两者与原件分开。渲染目标与当前场景使用的外部图片重名时，请另取输出文件名，避免替换贴图。序列帧与 UDIM 贴图另核具体文件。用户要求原位更新已有 Blender 工程时，明确指定同一 `--save-blend` 目标并加 `--allow-in-place`，Live 对应 `allow_in_place=True`。不要用此参数覆盖导入的模型文件。`--info` 仅用于查询。
 
 `--width` 和 `--height` 指最终像素。新导入的相机按导出清单排序，遇到同名相机时优先使用本次导入的机位。Live 追加默认保留当前场景设置，显式指定 `sun` 或日光角度时才调整天空，原 World 保留以便恢复。
+
+自动取景和远裁切会按参与渲染的视图层、集合、实例及修饰器开关估计范围，测量后恢复原视口设置。鸟瞰取景会忽略相机不可见的辅助体、裸线框和无面的路径。若几何节点用 `Is Viewport` 单独生成渲染几何，建议检查一次实际出图的边缘，必要时手动指定机位。
+
+输出 PNG 时，指定相机名、`birdseye` 或 `--eye` 和 `--target` 会临时跳过视频轨和时间线切机标记，出图后恢复。已有剪辑的工程按默认 `auto` 渲染时会保留原剪辑。
 
 ## 5. 验收核对与全套子技能路由
 

@@ -66,28 +66,67 @@ def major_to_year(major: int) -> int | None:
     return None
 
 
+def _is_dir_like_path(raw: str) -> bool:
+    return not raw or raw.endswith(("/", os.sep, "/.", "/..")) or raw in (".", "..")
+
+
 def _normalize_path_best_effort(path: Path) -> Path:
+    """Resolve symlinks before `..` and canonicalize existing ancestors (matches rust/paths.rs)."""
     try:
         return path.resolve(strict=True)
     except OSError:
         pass
-    abs_p = path if path.is_absolute() else (Path.cwd() / path)
-    tail: list[str] = []
-    cur = abs_p
-    while not cur.exists():
-        if cur.name:
-            tail.append(cur.name)
-        parent = cur.parent
-        if parent == cur:
-            break
-        cur = parent
+
+    def _walk(base: Path, target: Path, links: list[int]) -> Path:
+        parts = target.parts
+        for idx, part in enumerate(parts):
+            if idx == 0 and part in ("/", os.sep):
+                base = Path(part)
+                continue
+            if part in ("", "."):
+                continue
+            if part == "..":
+                base = base.parent
+                continue
+            base = base / part
+            if links[0] > 0:
+                try:
+                    link_target = Path(os.readlink(base))
+                except OSError:
+                    pass
+                else:
+                    links[0] -= 1
+                    base = _walk(base.parent, link_target, links)
+                    continue
+            try:
+                base = base.resolve(strict=True)
+            except OSError:
+                pass
+        return base
+
     try:
-        base = cur.resolve(strict=True)
+        cwd = Path.cwd().resolve(strict=True)
     except OSError:
-        base = cur
-    for seg in reversed(tail):
-        base = base / seg
-    return base
+        cwd = Path.cwd()
+    resolved = _walk(cwd, path.expanduser(), [40])
+    try:
+        return resolved.resolve(strict=True)
+    except OSError:
+        return resolved
+
+
+def _resolve_output_path(raw_dst: Path | str) -> Path:
+    raw = os.fspath(raw_dst)
+    if _is_dir_like_path(raw):
+        raise ValueError(f"Output path is a directory or invalid: '{raw}'")
+    expanded = Path(raw).expanduser()
+    leaf = expanded.name
+    if not leaf or leaf in (".", ".."):
+        raise ValueError(f"Output path is a directory or invalid: '{raw}'")
+    parent = expanded.parent if str(expanded.parent) else Path(".")
+    # Normalize parent ancestors (collapsing missing/.. and symlinks) while keeping
+    # the final leaf undereferenced so overwrite checks see symlinks cleanly.
+    return _normalize_path_best_effort(parent) / leaf
 
 
 def paths_refer_to_same_file(a: Path, b: Path) -> bool:
@@ -221,23 +260,25 @@ def validate_png_bytes(data: bytes) -> tuple[int, int]:
     return (width, height)
 
 
-def _validate_extract_target(src_skp: Path, dst: Path, overwrite: bool) -> None:
-    if paths_refer_to_same_file(src_skp, dst):
+def _validate_extract_target(src_skp: Path, dst: Path | str, overwrite: bool) -> Path:
+    dst_norm = _resolve_output_path(dst)
+    if paths_refer_to_same_file(src_skp, dst_norm):
         raise ValueError(
-            f"Refusing to overwrite input .skp '{src_skp}' with extracted thumbnail '{dst}'"
+            f"Refusing to overwrite input .skp '{src_skp}' with extracted thumbnail '{dst_norm}'"
         )
     try:
-        lmeta = os.lstat(dst)
+        lmeta = os.lstat(dst_norm)
     except FileNotFoundError:
-        return
-    if stat.S_ISDIR(lmeta.st_mode) or (stat.S_ISLNK(lmeta.st_mode) and dst.is_dir()):
-        raise IsADirectoryError(f"Thumbnail target '{dst}' is an existing directory")
+        return dst_norm
+    if stat.S_ISDIR(lmeta.st_mode) or (stat.S_ISLNK(lmeta.st_mode) and dst_norm.is_dir()):
+        raise IsADirectoryError(f"Thumbnail target '{dst_norm}' is an existing directory")
     if not overwrite:
-        raise FileExistsError(f"{dst} already exists (pass --overwrite / overwrite=True to replace it).")
+        raise FileExistsError(f"{dst_norm} already exists (pass --overwrite / overwrite=True to replace it).")
+    return dst_norm
 
 
-def _write_bytes_safe(src_skp: Path, dst: Path, data: bytes, overwrite: bool) -> Path:
-    _validate_extract_target(src_skp, dst, overwrite)
+def _write_bytes_safe(src_skp: Path, dst: Path | str, data: bytes, overwrite: bool) -> Path:
+    dst = _validate_extract_target(src_skp, dst, overwrite)
     dst.parent.mkdir(parents=True, exist_ok=True)
     if not overwrite:
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
@@ -348,11 +389,13 @@ def _expected_matches(expected: str, header: dict, format_family: str) -> tuple[
 def find_rust_binary() -> Path | None:
     if os.environ.get("SKP_AUDIT_FORCE_PYTHON") == "1":
         return None
-    env_bin = os.environ.get("SKETCHUP_MCP_RS_BIN", "").strip()
-    if env_bin:
-        p = Path(env_bin)
-        if p.is_file() and os.access(p, os.X_OK):
-            return p
+    env_bin = os.environ.get("SKETCHUP_MCP_RS_BIN")
+    if env_bin is not None:
+        raw = env_bin.strip()
+        p = Path(env_bin).expanduser()
+        if not raw or _is_dir_like_path(raw) or not (p.is_file() and os.access(p, os.X_OK)):
+            raise RuntimeError(f"SKETCHUP_MCP_RS_BIN is not an executable file: {env_bin!r}")
+        return p
     candidates = [
         Path.home() / ".local/bin/sketchup-mcp-rs",
         Path(__file__).resolve().parents[1] / "mcp/sketchup/dist/sketchup-mcp-rs",
@@ -390,19 +433,20 @@ def _run_rust_audit(
 
 
 def audit_skp(
-    path: Path,
+    path: Path | str,
     *,
     expected_version: str | None = None,
     min_bytes: int = 1024,
     require_thumbnail: bool = False,
-    extract_thumbnail: Path | None = None,
+    extract_thumbnail: Path | str | None = None,
     overwrite: bool = False,
     verify_sdk: bool = False,
 ) -> dict:
-    path = Path(path)
+    if isinstance(path, str) and _is_dir_like_path(path):
+        raise ValueError(f"Input path is a directory or invalid: '{path}'")
+    path = Path(path).expanduser()
     if extract_thumbnail is not None:
-        extract_thumbnail = Path(extract_thumbnail)
-        _validate_extract_target(path, extract_thumbnail, overwrite)
+        extract_thumbnail = _validate_extract_target(path, extract_thumbnail, overwrite)
 
     if verify_sdk:
         rust_bin = find_rust_binary()
@@ -614,11 +658,11 @@ def audit_skp(
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Audit a SketchUp .skp file header, version, and container integrity.")
-    ap.add_argument("skp", type=Path, help="Path to .skp file")
+    ap.add_argument("skp", help="Path to .skp file")
     ap.add_argument("--expected-version", help="Required SketchUp version (e.g. 2026, 2021+, latest, current, 2020, 2018, 8)")
     ap.add_argument("--min-bytes", type=int, default=1024, help="Minimum valid file size in bytes (default: 1024)")
     ap.add_argument("--require-thumbnail", action="store_true", help="Fail if no embedded PNG thumbnail is present")
-    ap.add_argument("--extract-thumbnail", type=Path, help="Write embedded PNG thumbnail to this path (refuses overwrite by default)")
+    ap.add_argument("--extract-thumbnail", help="Write embedded PNG thumbnail to this path (refuses overwrite by default)")
     ap.add_argument("--overwrite", action="store_true", help="Allow --extract-thumbnail to replace an existing file (never source .skp)")
     ap.add_argument("--verify-sdk", action="store_true", help="Also verify full model readability via SketchUpAPI.framework")
     return ap.parse_args(argv)
@@ -626,19 +670,31 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
-    if not args.skp.is_file():
+    if _is_dir_like_path(args.skp):
+        print(json.dumps({"ok": False, "error": f"Input path is a directory or invalid: {args.skp}"}, ensure_ascii=False))
+        return 2
+    skp_path = Path(args.skp).expanduser()
+    if not skp_path.is_file():
         print(json.dumps({"ok": False, "error": f"File not found: {args.skp}"}, ensure_ascii=False))
         return 2
+    if args.extract_thumbnail is not None and _is_dir_like_path(args.extract_thumbnail):
+        print(json.dumps({"ok": False, "error": f"Output path is a directory or invalid: {args.extract_thumbnail}"}, ensure_ascii=False))
+        return 2
 
-    rust_bin = find_rust_binary()
+    try:
+        rust_bin = find_rust_binary()
+    except RuntimeError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        sys.stderr.write(f"{exc}\n")
+        return 2
     if rust_bin is not None:
         rc, out, err = _run_rust_audit(
             rust_bin,
-            args.skp,
+            skp_path,
             expected_version=args.expected_version,
             min_bytes=args.min_bytes,
             require_thumbnail=args.require_thumbnail,
-            extract_thumbnail=args.extract_thumbnail,
+            extract_thumbnail=Path(args.extract_thumbnail) if args.extract_thumbnail is not None else None,
             overwrite=args.overwrite,
             verify_sdk=args.verify_sdk,
         )

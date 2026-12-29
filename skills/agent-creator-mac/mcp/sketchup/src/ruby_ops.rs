@@ -61,8 +61,105 @@ nil"#
     )
 }
 
+// An entity ID can denote a child of several placed instances. Walk up
+// only its parent definitions. The camera, inspection and subtree queries
+// must agree with the world bounds returned by a root hierarchy search.
+fn wrap_spatial_ruby(params: &Value, body: &str) -> String {
+    let helpers = r#"
+__editing = __m.respond_to?(:active_path) && __m.active_path
+__active = __editing && __editing.last
+# Children of the open definition already use model coordinates. Rebase
+# that frame onto each path through the definition, including other copies.
+# Use only the transforms actually accumulated by the walk: a path already
+# compensated by SketchUp must not lose its edit transform a second time.
+__active_frame = __active && __editing.map(&:transformation).reduce(:*)
+__to_local = nil
+__contents = lambda do |tr|
+  __to_local ||= __active_frame.inverse
+  tr * __to_local
+end
+__contexts = {}
+# Equal linear transforms differ only by a world translation. Two extreme
+# offsets exactly preserve the union AABB for every descendant, even under
+# rotation or reflection. Keep the true instance count separately.
+__compact = lambda do |paths, &conservative|
+  next paths if paths.size <= 32
+  by_axis = paths.group_by { |tr| a = tr.to_a; a[0,12] << a[15] }
+  if by_axis.size > 1024
+    # Many unrelated orientations: bound each affine matrix coefficient.
+    # For a given point each coordinate extremum chooses a minimum or
+    # maximum for each of the four columns based on the input signs.
+    # All 16 choices still enclose that point after any child transform.
+    conservative.call
+    columns = paths.map { |tr| a = tr.to_a; a.map { |v| v / a[15].to_f } }.transpose.map(&:minmax)
+    next 16.times.map { |n| Geom::Transformation.new(columns.each_with_index.map { |range, i| range[n[i / 4]] }) }
+  end
+  by_axis.values.flat_map do |group|
+    next group if group.size < 3
+    origins = Geom::BoundingBox.new
+    group.each { |tr| origins.add(tr.origin) }
+    first = group.first
+    [origins.min, origins.max].map { |p| Geom::Transformation.translation(p - first.origin) * first }
+  end
+end
+__placements = lambda do |e|
+  # A direct query for the edited instance selects its current path.
+  next [[__active_frame], 1] if __active && e == __active
+  parent = e.respond_to?(:parent) && e.parent
+  bases, total, conservative = if !parent.respond_to?(:instances) || (__active && parent == __active.definition)
+    [[nil], 1]
+  else
+    __contexts[parent] ||= begin
+      paths = []
+      count = 0
+      approximate = false
+      parent.instances.each do |inst|
+        trs, n, approx = __placements.call(inst)
+        approximate ||= approx
+        count += n
+        paths.concat(trs)
+        paths = __compact.call(paths) { approximate = true } if paths.size >= 4096
+      end
+      [__compact.call(paths) { approximate = true }, count, approximate]
+    end
+  end
+  next [bases, total, conservative] unless e.respond_to?(:definition)
+  local = e.transformation
+  [bases.map { |base| base ? base * local : local }, total, conservative]
+end
+__world_box = lambda do |e, placements|
+  raise ArgumentError, "Entity #{e.entityID} has no placed instance" if placements.empty?
+  box = e.respond_to?(:definition) ? e.definition.bounds : e.bounds
+  next box if box.empty? || placements == [nil]
+  world = Geom::BoundingBox.new
+  placements.each { |tr| 8.times { |i| world.add(box.corner(i).transform(tr)) } }
+  world
+end
+__frame = lambda do |ids|
+  box = Geom::BoundingBox.new
+  shared = {}
+  found = 0
+  conservative = false
+  ids.each do |id|
+    e = __m.find_entity_by_id(id.to_i)
+    raise ArgumentError, "Entity id #{id} not found" unless e
+    placements, total, approx = __placements.call(e)
+    conservative ||= approx
+    eb = __world_box.call(e, placements)
+    next if eb.empty?
+    8.times { |i| box.add(eb.corner(i)) }
+    shared[id] = total if total > 1
+    found += 1
+  end
+  raise ArgumentError, 'Target entities have empty bounds' if box.empty?
+  [box, found, shared, conservative]
+end
+"#;
+    wrap_ruby(params, &format!("{helpers}\n{body}"))
+}
+
 pub fn build_get_hierarchy(params: &Value) -> String {
-    wrap_ruby(
+    wrap_spatial_ruby(
         params,
         r#"
 max_depth = [[(__p['max_depth'] || 2).to_i, 1].max, 8].min
@@ -71,8 +168,8 @@ inc_hidden = __p['include_hidden'] != false
 inc_bounds = __p['include_bounds'] != false
 parent_id = __p['parent_id']
 
+pe = parent_id && __m.find_entity_by_id(parent_id.to_i)
 root_ents = if parent_id
-  pe = __m.find_entity_by_id(parent_id.to_i)
   raise ArgumentError, "Entity id #{parent_id} not found" unless pe
   raise ArgumentError, "Entity id #{parent_id} (#{pe.typename}) has no children" unless pe.respond_to?(:definition)
   pe.definition.entities
@@ -90,16 +187,10 @@ get_kids = lambda do |ents, defn|
     ents.grep(Sketchup::Group) + ents.grep(Sketchup::ComponentInstance)
   end
 end
-world_bb = lambda do |ent, tr|
-  return nil unless inc_bounds
-  bb = Geom::BoundingBox.new
-  db = ent.definition.bounds
-  return nil if db.empty?
-  8.times { |i| bb.add(db.corner(i).transform(tr)) }
-  __bb_mm.call(bb)
-end
-
-walk = lambda do |ents, defn, tr, depth|
+walk = lambda do |ents, defn, parents, depth|
+  if inc_bounds && __active && defn == __active.definition
+    parents = parents.map { |tr| __contents.call(tr) }
+  end
   out = []
   get_kids.call(ents, defn).each do |e|
     next if !inc_hidden && (e.hidden? || !e.layer.visible?)
@@ -108,7 +199,7 @@ walk = lambda do |ents, defn, tr, depth|
       break
     end
     count += 1
-    wt = tr * e.transformation
+    wt = parents.map { |tr| tr * e.transformation } if inc_bounds
     kids = get_kids.call(e.definition.entities, e.definition)
     node = {
       'id' => e.entityID,
@@ -120,7 +211,7 @@ walk = lambda do |ents, defn, tr, depth|
       'children_count' => kids.size
     }
     node['definition'] = __utf8.call(e.definition.name) if e.is_a?(Sketchup::ComponentInstance)
-    bb = world_bb.call(e, wt)
+    bb = inc_bounds && __bb_mm.call(__world_box.call(e, wt))
     node['bounds_mm'] = bb if bb
     unless kids.empty?
       child_nodes = walk.call(e.definition.entities, e.definition, wt, depth + 1)
@@ -131,8 +222,8 @@ walk = lambda do |ents, defn, tr, depth|
   out
 end
 
-root_def = parent_id ? __m.find_entity_by_id(parent_id.to_i).definition : nil
-nodes = walk.call(root_ents, root_def, Geom::Transformation.new, 1)
+parents, total, conservative = (pe && inc_bounds) ? __placements.call(pe) : [[Geom::Transformation.new], 1]
+nodes = walk.call(root_ents, pe && pe.definition, parents, 1)
 __res = {
   'model' => __utf8.call(__m.title),
   'parent_id' => parent_id,
@@ -141,12 +232,14 @@ __res = {
   'truncated' => truncated,
   'nodes' => nodes
 }
+__res['shared_placements'] = {parent_id => total} if total > 1
+__res['conservative_bounds'] = true if conservative
 "#,
     )
 }
 
 pub fn build_find_entities(params: &Value) -> String {
-    wrap_ruby(
+    wrap_spatial_ruby(
         params,
         r#"
 name_pat = __p['name'] && !__p['name'].to_s.empty? ? Regexp.new(__nfc.call(__p['name']), Regexp::IGNORECASE) : nil
@@ -213,6 +306,7 @@ in_box = lambda do |bb|
 end
 
 walk = lambda do |ents, defn, tr, path, depth|
+  tr = __contents.call(tr) if __active && defn == __active.definition
   targets = get_targets.call(ents, defn)
   targets.each do |e|
     scanned += 1
@@ -282,7 +376,7 @@ __res = {
 }
 
 pub fn build_inspect_entity(params: &Value) -> String {
-    wrap_ruby(
+    wrap_spatial_ruby(
         params,
         r#"
 id = __p['entity_id'].to_i
@@ -303,21 +397,27 @@ info['name'] = __utf8.call(e.name) if e.respond_to?(:name)
 if e.respond_to?(:material)
   info['material'] = e.material ? __utf8.call(e.material.display_name) : nil
 end
+placements, total, conservative = __placements.call(e)
+info['conservative_bounds'] = true if conservative
+info['shared_placements'] = {id => total} if total > 1
+info['bounds_mm'] = __bb_mm.call(__world_box.call(e, placements)) if e.respond_to?(:bounds)
 if e.is_a?(Sketchup::Group) || e.is_a?(Sketchup::ComponentInstance)
   d = e.definition
   info['definition'] = __utf8.call(d.name)
   info['instance_count'] = d.count_used_instances
   info['local_bounds_mm'] = __bb_mm.call(d.bounds)
-  info['bounds_mm'] = __bb_mm.call(e.bounds)
-  tr = e.transformation
-  a = tr.to_a
-  w = a[15].to_f.abs < 1e-12 ? 1.0 : a[15].to_f
-  info['origin_mm'] = __pt_mm.call(tr.origin)
-  info['axis_scales'] = [
-    (Math.sqrt(a[0]**2 + a[1]**2 + a[2]**2) / w.abs).round(4),
-    (Math.sqrt(a[4]**2 + a[5]**2 + a[6]**2) / w.abs).round(4),
-    (Math.sqrt(a[8]**2 + a[9]**2 + a[10]**2) / w.abs).round(4)
-  ]
+  transform_info = lambda do |tr, prefix|
+    a = tr.to_a
+    w = a[15].to_f.abs < 1e-12 ? 1.0 : a[15].to_f
+    info[prefix + 'origin_mm'] = __pt_mm.call(tr.origin)
+    info[prefix + 'axis_scales'] = [0, 4, 8].map do |i|
+      (Math.sqrt(a[i]**2 + a[i+1]**2 + a[i+2]**2) / w.abs).round(4)
+    end
+  end
+  local = e.transformation
+  local = __m.edit_transform.inverse * local if __active && e.parent == __active.definition
+  transform_info.call(local, 'local_')
+  transform_info.call(e == __active ? __m.edit_transform : placements.first, '') if total == 1
   info['manifold'] = e.respond_to?(:manifold?) ? (e.manifold? ? true : false) : nil
   v = e.volume
   info['volume_m3'] = (v * 1.6387064e-05).round(6) if v && v > 0
@@ -475,7 +575,7 @@ end
 }
 
 pub fn build_set_camera(params: &Value) -> String {
-    wrap_ruby(
+    wrap_spatial_ruby(
         params,
         r#"
 view = __m.active_view
@@ -494,17 +594,7 @@ dir_map = {
 }
 
 if __p['zoom_to_ids'].is_a?(Array) && !__p['zoom_to_ids'].empty?
-  bb = Geom::BoundingBox.new
-  found = 0
-  __p['zoom_to_ids'].each do |id|
-    e = __m.find_entity_by_id(id.to_i)
-    raise ArgumentError, "Entity id #{id} not found" unless e
-    eb = e.bounds
-    next if eb.empty?
-    8.times { |i| bb.add(eb.corner(i)) }
-    found += 1
-  end
-  raise ArgumentError, 'Target entities have empty bounds' if bb.empty?
+  bb, found, shared, conservative = __frame.call(__p['zoom_to_ids'])
   dspec = __p['direction'] || 'iso'
   dv = dspec.is_a?(Array) ? dspec.map(&:to_f) : (dir_map[dspec.to_s] || dir_map['iso'])
   vec = Geom::Vector3d.new(dv[0], dv[1], dv[2])
@@ -529,8 +619,10 @@ if __p['zoom_to_ids'].is_a?(Array) && !__p['zoom_to_ids'].empty?
     eye = ctr.offset(vec, [bb.diagonal * 2.0, 1000.mm].max)
     cam = Sketchup::Camera.new(eye, ctr, up)
     cam.perspective = false
-    u = up.normalize
-    r = vec.reverse.cross(u).normalize
+    # SketchUp projects the up hint onto the camera plane for oblique views.
+    forward = vec.reverse
+    r = forward.cross(up).normalize
+    u = r.cross(forward).normalize
     ext_u = 0.0; ext_r = 0.0
     8.times do |i|
       v = bb.corner(i) - ctr
@@ -542,6 +634,8 @@ if __p['zoom_to_ids'].is_a?(Array) && !__p['zoom_to_ids'].empty?
   view.camera = cam
   view.invalidate
   __res = __cam_info.call(view.camera, view).merge('framed_entities' => found, 'target_bounds_mm' => __bb_mm.call(bb))
+  __res['shared_placements'] = shared unless shared.empty?
+  __res['conservative_bounds'] = true if conservative
 else
   raise ArgumentError, 'Provide either eye + target ([x,y,z] mm) or zoom_to_ids' unless __p['eye'].is_a?(Array) && __p['target'].is_a?(Array)
   eye = Geom::Point3d.new(__p['eye'][0].to_f.mm, __p['eye'][1].to_f.mm, (__p['eye'][2] || 0).to_f.mm)
@@ -678,41 +772,77 @@ __res = {
     )
 }
 
-pub fn build_set_shadow_info(params: &Value) -> String {
-    wrap_ruby(
-        params,
-        r#"
-si = __m.shadow_info
-si['DisplayShadows'] = (__p['display'] ? true : false) if __p.key?('display')
-si['Latitude'] = __p['latitude'].to_f if __p.key?('latitude')
-si['Longitude'] = __p['longitude'].to_f if __p.key?('longitude')
-si['NorthAngle'] = __p['north_angle'].to_f if __p.key?('north_angle')
-si['DisplayNorth'] = (__p['display_north'] ? true : false) if __p.key?('display_north')
-si['TZOffset'] = __p['tz_offset'].to_f if __p.key?('tz_offset')
-si['DaylightSavings'] = (__p['daylight_savings'] ? true : false) if __p.key?('daylight_savings')
-si['Dark'] = [[__p['dark'].to_i, 0].max, 100].min if __p.key?('dark')
-si['Light'] = [[__p['light'].to_i, 0].max, 100].min if __p.key?('light')
-si['UseSunForAllShading'] = (__p['use_sun_for_all_shading'] ? true : false) if __p.key?('use_sun_for_all_shading')
-
-if __p['time_iso'] && !__p['time_iso'].to_s.strip.empty?
-  m = __p['time_iso'].to_s.strip.match(/\A(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?/)
-  raise ArgumentError, "time_iso must be YYYY-MM-DDTHH:MM(:SS) local solar time, got: #{__p['time_iso']}" unless m
-  si['ShadowTime'] = Time.utc(m[1].to_i, m[2].to_i, m[3].to_i, m[4].to_i, m[5].to_i, (m[6] || 0).to_i)
+// SketchUp stores the local solar clock in UTC fields. A zone suffix does
+// not shift that clock. TZOffset and DaylightSavings are separate settings.
+const SHADOW_HELPERS: &str = r#"
+__shadow_time = lambda do |value, key|
+  next nil if value.nil? || value.to_s.strip.empty?
+  invalid = "Invalid #{key}: #{value}. Expected a valid local solar time YYYY-MM-DDTHH:MM(:SS)"
+  parts = value.to_s.strip.match(/\A(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:[.,]\d+)?)?(?:\s*(?:[Zz]|[+-](?:[01]\d|2[0-3])(?::?[0-5]\d)?))?\z/)
+  raise ArgumentError, invalid unless parts
+  y, m, d, hour, minute, second = parts.captures.map(&:to_i)
+  begin
+    # Time.utc normalizes nonexistent dates like February 29 of a common year
+    # and rolls hour 24 into the next day.
+    date = Time.utc(y, m, d)
+    raise ArgumentError unless date.month == m && date.day == d && hour < 24 && minute < 60 && second < 60
+    Time.utc(y, m, d, hour, minute, second)
+  rescue ArgumentError, RangeError
+    raise ArgumentError, invalid
+  end
 end
+__shadow_restore = lambda do |si|
+  snapshot = {}
+  si.each { |key, value| snapshot[key] = value }
+  lambda do
+    snapshot.each do |key, value|
+      begin
+        si[key] = value unless si[key] == value
+      rescue StandardError
+        # Derived ShadowInfo fields are read-only. Restore the remaining keys.
+        next
+      end
+    end
+  end
+end
+"#;
 
-__m.active_view.invalidate
-__res = __shadow_read.call
-"#,
-    )
+pub fn build_set_shadow_info(params: &Value) -> String {
+    let body = r#"
+time = __shadow_time.call(__p['time_iso'], 'time_iso')
+si = __m.shadow_info
+restore = __shadow_restore.call(si) unless __p.empty?
+begin
+  si['DisplayShadows'] = (__p['display'] ? true : false) if __p.key?('display')
+  si['Latitude'] = __p['latitude'].to_f if __p.key?('latitude')
+  si['Longitude'] = __p['longitude'].to_f if __p.key?('longitude')
+  si['NorthAngle'] = __p['north_angle'].to_f if __p.key?('north_angle')
+  si['DisplayNorth'] = (__p['display_north'] ? true : false) if __p.key?('display_north')
+  si['TZOffset'] = __p['tz_offset'].to_f if __p.key?('tz_offset')
+  si['DaylightSavings'] = (__p['daylight_savings'] ? true : false) if __p.key?('daylight_savings')
+  si['Dark'] = [[__p['dark'].to_i, 0].max, 100].min if __p.key?('dark')
+  si['Light'] = [[__p['light'].to_i, 0].max, 100].min if __p.key?('light')
+  si['UseSunForAllShading'] = (__p['use_sun_for_all_shading'] ? true : false) if __p.key?('use_sun_for_all_shading')
+  si['ShadowTime'] = time if time
+  __m.active_view.invalidate
+  __res = __shadow_read.call
+rescue StandardError
+  restore.call if restore
+  raise
+end
+"#;
+    wrap_ruby(params, &[SHADOW_HELPERS, body].concat())
 }
 
 pub fn build_capture_views(params: &Value) -> String {
-    wrap_ruby(
-        params,
-        r#"
+    let body = r#"
 require 'securerandom'
 views = Array(__p['views'])
 raise ArgumentError, 'views must be a non-empty list' if views.empty?
+# Validate the entire sequence before moving a camera or switching scenes.
+times = views.map do |view_spec|
+  __shadow_time.call(view_spec['shadow_time_iso'], 'shadow_time_iso') if view_spec.is_a?(Hash)
+end
 out_dir = __p['output_dir'].to_s
 raise ArgumentError, 'output_dir is required' if out_dir.empty?
 FileUtils.mkdir_p(out_dir)
@@ -747,8 +877,7 @@ walk_folders = lambda do |holder|
   end
 end
 walk_folders.call(__m.layers)
-snap_shadow = {}
-__m.shadow_info.each { |k, v| snap_shadow[k] = v }
+restore_shadows = __shadow_restore.call(__m.shadow_info)
 
 std_dirs = {
   'iso'    => [[-1.0, -1.0, 1.0], Z_AXIS, true],
@@ -780,21 +909,22 @@ restore_layers = lambda do
   snap_folders.each { |f, v| f.visible = v if f.valid? && f.respond_to?(:visible=) && f.visible? != v }
 end
 
-restore_shadows = lambda do
-  si = __m.shadow_info
-  snap_shadow.each do |k, v|
-    begin
-      si[k] = v unless si[k] == v
-    rescue StandardError
-      nil
-    end
-  end
-end
-
 captures = []
 layers_dirty = false
 shadows_dirty = false
 page_dirty = false
+# Scene tabs can change section planes and styles as well as the camera.
+# Restore the original tab before each subsequent shot, including "current".
+restore_view = lambda do
+  if page_dirty && snap_page && snap_page.valid?
+    __m.pages.selected_page = snap_page
+    page_dirty = false
+  end
+  restore_layers.call if layers_dirty
+  restore_shadows.call if shadows_dirty
+  layers_dirty = shadows_dirty = false
+  view.camera = snap_cam
+end
 needs_page_switch = views.any? do |raw|
   s = raw.is_a?(Hash) ? raw : { 'name_or_view' => raw.to_s }
   (!s['scene'].to_s.strip.empty?) || (s['name_or_view'] && !__find_page.call(s['name_or_view'].to_s.strip).nil?)
@@ -803,16 +933,10 @@ begin
   popts['ShowTransition'] = false if needs_page_switch && popts && old_trans != false
   views.each_with_index do |raw, idx|
     spec = raw.is_a?(Hash) ? raw : { 'name_or_view' => raw.to_s }
-    if layers_dirty
-      restore_layers.call
-      layers_dirty = false
-    end
-    if shadows_dirty
-      restore_shadows.call
-      shadows_dirty = false
-    end
-    view.camera = snap_cam
+    restore_view.call
 
+    shared = {}
+    conservative = false
     label = spec['label'].to_s.strip
     scene_name = spec['scene'].to_s.strip
     std_name = spec['view'].to_s.strip
@@ -839,14 +963,7 @@ begin
       shadows_dirty = true
       label = __utf8.call(pg.name) if label.empty?
     elsif spec['entity_ids'].is_a?(Array) && !spec['entity_ids'].empty?
-      bb = Geom::BoundingBox.new
-      spec['entity_ids'].each do |id|
-        e = __m.find_entity_by_id(id.to_i)
-        raise ArgumentError, "Entity id #{id} not found" unless e
-        eb = e.bounds
-        8.times { |i| bb.add(eb.corner(i)) } unless eb.empty?
-      end
-      raise ArgumentError, 'Target entities have empty bounds' if bb.empty?
+      bb, _, shared, conservative = __frame.call(spec['entity_ids'])
       dkey = (spec['direction'] || 'iso').to_s
       dv = spec['direction'].is_a?(Array) ? spec['direction'].map(&:to_f) : (std_dirs[dkey] ? std_dirs[dkey][0] : std_dirs['iso'][0])
       vec = Geom::Vector3d.new(dv[0], dv[1], dv[2]).normalize
@@ -866,7 +983,9 @@ begin
       else
         cam = Sketchup::Camera.new(ctr.offset(vec, [bb.diagonal * 2.0, 1000.mm].max), ctr, up)
         cam.perspective = false
-        u = up.normalize; r = vec.reverse.cross(u).normalize
+        forward = vec.reverse
+        r = forward.cross(up).normalize
+        u = r.cross(forward).normalize
         eu = 0.0; er = 0.0
         8.times { |i| v = bb.corner(i) - ctr; eu = [eu, (v % u).abs].max; er = [er, (v % r).abs].max }
         cam.height = [2.0 * eu, 2.0 * er / aspect, 100.mm].max * margin
@@ -916,16 +1035,10 @@ begin
     end
     Array(spec['hide_tags']).each { |tn| t = __find_tag.call(tn); if t && t != __m.layers[0] && t.visible?; t.visible = false; layers_dirty = true; end }
 
-    if spec.key?('display_shadows')
-      __m.shadow_info['DisplayShadows'] = spec['display_shadows'] ? true : false
+    if spec.key?('display_shadows') || times[idx]
       shadows_dirty = true
-    end
-    if spec['shadow_time_iso'] && !spec['shadow_time_iso'].to_s.empty?
-      sm = spec['shadow_time_iso'].to_s.strip.match(/\A(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?/)
-      raise ArgumentError, "Invalid shadow_time_iso: #{spec['shadow_time_iso']}" unless sm
-      __m.shadow_info['DisplayShadows'] = true unless spec.key?('display_shadows')
-      __m.shadow_info['ShadowTime'] = Time.utc(sm[1].to_i, sm[2].to_i, sm[3].to_i, sm[4].to_i, sm[5].to_i, (sm[6] || 0).to_i)
-      shadows_dirty = true
+      __m.shadow_info['DisplayShadows'] = spec.fetch('display_shadows', true) ? true : false
+      __m.shadow_info['ShadowTime'] = times[idx] if times[idx]
     end
 
     vw = view.vpwidth; vh = view.vpheight
@@ -943,18 +1056,20 @@ begin
     raise IOError, "SketchUp view.write_image failed (returned #{ok.inspect}) for #{fp}" unless ok == true
     raise IOError, "SketchUp view.write_image did not produce a non-empty file at #{fp}" unless File.exist?(fp) && File.size(fp) > 0
     captures << { 'label' => label, 'path' => fp, 'filename' => final_name, 'write_ok' => true, 'width' => w, 'height' => h, 'size_bytes' => File.size(fp), 'format' => ext }
+    captures.last['shared_placements'] = shared unless shared.empty?
+    captures.last['conservative_bounds'] = true if conservative
   end
 ensure
-  __m.pages.selected_page = snap_page if page_dirty && snap_page && snap_page.valid?
-  restore_layers.call if layers_dirty
-  restore_shadows.call if shadows_dirty
-  view.camera = snap_cam
-  popts['ShowTransition'] = old_trans if needs_page_switch && popts && !old_trans.nil? && old_trans != false
-  view.invalidate
+  begin
+    restore_view.call
+  ensure
+    popts['ShowTransition'] = old_trans if needs_page_switch && popts && !old_trans.nil? && old_trans != false
+    view.invalidate
+  end
 end
-__res = { 'count' => captures.size, 'restored' => true, 'captures' => captures }
-"#,
-    )
+__res = { 'count' => captures.size, 'restored' => __m.pages.selected_page == snap_page, 'captures' => captures }
+"#;
+    wrap_spatial_ruby(params, &[SHADOW_HELPERS, body].concat())
 }
 
 pub fn build_edit_material(params: &Value) -> String {
@@ -963,6 +1078,31 @@ pub fn build_edit_material(params: &Value) -> String {
         r#"
 name = __p['material'].to_s.strip
 raise ArgumentError, 'material name is required' if name.empty?
+clear_inner = __p['clear_inner_face_materials'] == true
+back_too = __p['back_too'] == true
+targets = Array(__p['entity_ids']).map do |id|
+  __m.find_entity_by_id(id.to_i) || raise(ArgumentError, "Entity id #{id} not found")
+end.uniq
+container = lambda { |x| x.is_a?(Sketchup::Group) || x.is_a?(Sketchup::ComponentInstance) }
+
+# An entity ID identifies the entity in its definition, not one of the
+# paths through a repeated parent. Resolve ambiguous targets before edits.
+selected = targets.each_with_object({}) { |e, h| h[e] = true }
+covered = {}
+all_selected = lambda do |d|
+  next covered[d] if covered.key?(d)
+  covered[d] = !d.instances.empty? && d.instances.all? do |i|
+    selected[i] || (i.parent.is_a?(Sketchup::ComponentDefinition) && all_selected.call(i.parent))
+  end
+end
+if clear_inner
+  targets.each do |e|
+    parent = e.parent
+    if parent.is_a?(Sketchup::ComponentDefinition) && parent.count_used_instances > 1 && !all_selected.call(parent)
+      raise ArgumentError, "Entity #{e.entityID} is inside a shared parent. Make the intended parent path unique and re-read its child IDs first."
+    end
+  end
+end
 mat = __find_mat.call(name)
 created = mat.nil?
 mat = __m.materials.add(__nfc.call(name)) if created
@@ -992,35 +1132,59 @@ if update
   end
 end
 
-applied = 0
+targets.each do |e|
+  e.material = mat if e.respond_to?(:material=)
+  e.back_material = mat if back_too && e.respond_to?(:back_material=)
+end
+
 cleared = 0
-clear_inner = __p['clear_inner_face_materials'] == true
-back_too = __p['back_too'] == true
-ids = Array(__p['entity_ids'])
-clear_walk = lambda do |ents|
-  ents.each do |x|
+isolated = 0
+painted = {}
+needs_clear = lambda do |d|
+  next painted[d] if painted.key?(d)
+  painted[d] = d.entities.any? do |x|
+    (x.is_a?(Sketchup::Face) && (x.material || (back_too && x.back_material))) ||
+      (container.call(x) && needs_clear.call(x.definition))
+  end
+end
+
+# Copy only painted branches shared with instances outside the selection.
+# A parent copy still references the original nested component definitions.
+copies = {}
+clear_walk = lambda do |instance|
+  d = instance.definition
+  next unless needs_clear.call(d)
+  if copies[d] && instance.respond_to?(:definition=)
+    instance.definition = copies[d]
+    next
+  end
+  if !all_selected.call(d)
+    instance.make_unique
+    raise 'Cannot isolate shared definition' if instance.definition == d
+    copies[d] = instance.definition
+    d = instance.definition
+    isolated += 1
+  end
+  painted[d] = false
+  d.entities.each do |x|
     if x.is_a?(Sketchup::Face)
+      cleared_face = false
       if x.material
         x.material = nil
-        cleared += 1
+        cleared_face = true
       end
       if back_too && x.back_material
         x.back_material = nil
+        cleared_face = true
       end
-    elsif x.is_a?(Sketchup::Group) || x.is_a?(Sketchup::ComponentInstance)
-      clear_walk.call(x.definition.entities)
+      cleared += 1 if cleared_face
+    elsif container.call(x)
+      clear_walk.call(x)
     end
   end
 end
 
-ids.each do |id|
-  e = __m.find_entity_by_id(id.to_i)
-  raise ArgumentError, "Entity id #{id} not found" unless e
-  e.material = mat if e.respond_to?(:material=)
-  e.back_material = mat if back_too && e.respond_to?(:back_material=)
-  clear_walk.call(e.definition.entities) if clear_inner && (e.is_a?(Sketchup::Group) || e.is_a?(Sketchup::ComponentInstance))
-  applied += 1
-end
+targets.each { |e| clear_walk.call(e) if container.call(e) } if clear_inner
 
 __res = {
   'material' => __utf8.call(mat.display_name),
@@ -1029,7 +1193,8 @@ __res = {
   'alpha' => mat.alpha.round(3),
   'texture' => mat.texture ? __utf8.call(File.basename(mat.texture.filename.to_s)) : nil,
   'texture_size_mm' => mat.texture ? [__to_mm.call(mat.texture.width), __to_mm.call(mat.texture.height)] : nil,
-  'applied_count' => applied,
+  'applied_count' => targets.size,
+  'isolated_definitions' => isolated,
   'cleared_inner_faces' => cleared
 }
 "#,
@@ -1229,7 +1394,18 @@ fp = __p['path'].to_s.strip
 ver_s = __p['version'].to_s.strip
 if fp.empty?
   expected = __p['expected_path'].to_s
-  raise 'Active model changed before save' if expected.empty? || __utf8.call(__m.path) != expected
+  cur_path = __utf8.call(__m.path)
+  same_active = !expected.empty? && !cur_path.empty? && (
+    cur_path == expected ||
+    (File.exist?(cur_path) && File.exist?(expected) && File.identical?(cur_path, expected)) ||
+    (begin
+       File.realpath(cur_path) == File.realpath(expected)
+     rescue StandardError
+       false
+     end) ||
+    File.expand_path(cur_path).unicode_normalize(:nfc) == File.expand_path(expected).unicode_normalize(:nfc)
+  )
+  raise 'Active model changed before save' unless same_active
 end
 FileUtils.mkdir_p(File.dirname(fp)) unless fp.empty?
 ver_low = ver_s.downcase

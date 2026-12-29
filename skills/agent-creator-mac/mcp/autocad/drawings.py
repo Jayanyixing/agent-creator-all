@@ -17,6 +17,7 @@ Self-check:  python3 drawings.py
 """
 from __future__ import annotations
 
+import atexit
 from collections import Counter
 import contextlib
 import hashlib
@@ -26,6 +27,7 @@ import logging
 import math
 import os
 import select
+import signal
 import subprocess
 import sys
 import tempfile
@@ -35,6 +37,7 @@ import traceback
 from pathlib import Path
 
 import ezdxf
+from ezdxf.lldxf.encoding import decode_dxf_unicode
 
 # ezdxf attaches a stdout handler and narrates dictionaries while setting up a
 # new document. The MCP server speaks JSON-RPC over stdout, so silence chatter.
@@ -126,6 +129,9 @@ def _open(path: str, dxfversion: str, *, allow_cache: bool = False):
 def _atomic_save_dxf(doc, save_as: str, source: str = "") -> str:
     """Save DXF atomically via temp file in destination directory."""
     global _RO_CACHE_KEY, _RO_CACHE_DOC
+    raw = str(save_as)
+    if not raw or raw.endswith(("/", os.sep, "/.", "/..")) or raw in (".", ".."):
+        raise DrawingError("Expected a .dxf destination, not a directory")
     requested = Path(save_as).expanduser()
     dst = requested.parent.resolve() / requested.name
     if dst.suffix.lower() != ".dxf" or dst.is_dir():
@@ -190,6 +196,14 @@ def run(code: str, path: str = "", save_as: str = "",
     except Exception:
         error = traceback.format_exc(limit=6)
 
+    out_text = stdout.getvalue()[-8000:]
+    if error is None:
+        # Ensure reply payload is UTF-8 serializable before committing disk writes.
+        try:
+            json.dumps({"emitted": emitted, "stdout": out_text}, ensure_ascii=False).encode("utf-8")
+        except UnicodeEncodeError as exc:
+            error = f"UnicodeEncodeError: {exc}"
+
     saved = None
     if save_as and error is None:
         try:
@@ -199,8 +213,8 @@ def run(code: str, path: str = "", save_as: str = "",
 
     return {
         "ok": error is None,
-        "emitted": emitted,
-        "stdout": stdout.getvalue()[-8000:],
+        "emitted": emitted if error is None else [],
+        "stdout": out_text if error is None else out_text.encode("utf-8", "replace").decode("utf-8"),
         "error": error,
         "saved": saved,
     }
@@ -353,28 +367,41 @@ class _DrawingWorker:
     def __init__(self):
         self._lock = threading.Lock()
         self._proc: subprocess.Popen | None = None
+        self._session_owner: int | None = None
 
     def _ensure_started(self):
         if self._proc is not None and self._proc.poll() is None:
             return
+        if self._proc is not None:
+            self._kill()
         self._proc = subprocess.Popen(
             [sys.executable, str(Path(__file__).resolve()), "--worker"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             bufsize=0,
+            start_new_session=os.name == "posix",
         )
+        self._session_owner = os.getpid()
 
     def _kill(self):
-        proc = self._proc
-        self._proc = None
-        if proc is None:
+        proc, self._proc = self._proc, None
+        owner, self._session_owner = self._session_owner, None
+        if proc is None or (owner is not None and owner != os.getpid()):
             return
-        try:
-            proc.kill()
-            proc.wait(timeout=2)
-        except Exception:
-            pass
+        # Signal only our own session, before wait/poll can free the leader's
+        # PID for reuse. Helpers which detach from this group are out of scope.
+        if proc.returncode is None:
+            try:
+                if os.name == "posix" and owner is not None and proc.pid > 1 and proc.pid != os.getpgrp():
+                    os.killpg(proc.pid, signal.SIGKILL)
+                else:
+                    proc.kill()
+            except OSError:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                proc.wait(timeout=2)
         for stream in (proc.stdin, proc.stdout, proc.stderr):
             if stream is not None:
                 try:
@@ -386,21 +413,66 @@ class _DrawingWorker:
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= 3600:
             return {"ok": False, "error": "Invalid worker timeout: expected 0 < seconds <= 3600"}
         with self._lock:
-            self._ensure_started()
-            assert self._proc is not None and self._proc.stdin and self._proc.stdout
-            payload = (json.dumps({"op": op, "kwargs": kwargs}, ensure_ascii=False) + "\n").encode("utf-8")
+            previous = self._proc
             try:
-                self._proc.stdin.write(payload)
-                self._proc.stdin.flush()
-            except BrokenPipeError:
-                self._kill()
                 self._ensure_started()
-                assert self._proc is not None and self._proc.stdin and self._proc.stdout
-                self._proc.stdin.write(payload)
-                self._proc.stdin.flush()
+            except OSError as exc:
+                return {"ok": False, "error": f"Could not start drawing worker: {exc}"}
+            assert self._proc is not None and self._proc.stdin and self._proc.stdout and self._proc.stderr
+            payload = (json.dumps({"op": op, "kwargs": kwargs}, ensure_ascii=False) + "\n").encode("utf-8")
+            deadline = time.monotonic() + timeout
+            # Drain raw bytes alongside stdin/stdout under the same lock and
+            # deadline. A caller may write binary or newline-free diagnostics.
+            err_fd = self._proc.stderr.fileno()
+            os.set_blocking(err_fd, False)
+            err_fds = [err_fd]
+            tail = bytearray()
+
+            def read_log():
+                try:
+                    chunk = os.read(err_fd, 65536)
+                except BlockingIOError:
+                    return False
+                if not chunk:
+                    err_fds.clear()
+                    return False
+                tail.extend(chunk)
+                del tail[:-2000]
+                return True
+
+            # A reply can arrive before all logs from that command are read.
+            if previous is self._proc:
+                while time.monotonic() < deadline and read_log():
+                    pass
+                tail.clear()
+
+            # Large scripts can fill a stalled worker's pipe before it ever
+            # reads the newline. Include dispatch in the same timeout.
+            fd = self._proc.stdin.fileno()
+            pending = memoryview(payload)
+            try:
+                os.set_blocking(fd, False)
+                while pending:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(f"drawing_{op} timed out writing to worker")
+                    readable, writable, _ = select.select(err_fds, [fd], [], remaining)
+                    if readable:
+                        read_log()
+                    if not writable:
+                        continue
+                    try:
+                        sent = os.write(fd, pending)
+                    except BlockingIOError:
+                        continue
+                    if not sent:
+                        raise BrokenPipeError("drawing worker closed its input")
+                    pending = pending[sent:]
+            except OSError as exc:
+                self._kill()
+                return {"ok": False, "error": f"{exc}. Check output before retrying."}
 
             fd = self._proc.stdout.fileno()
-            deadline = time.monotonic() + max(1.0, timeout)
             buf = bytearray()
             while True:
                 remaining = deadline - time.monotonic()
@@ -408,12 +480,12 @@ class _DrawingWorker:
                     self._kill()
                     return {
                         "ok": False,
-                        "error": f"drawing_{op} timed out after {timeout}s (worker terminated safely)",
+                        "error": f"drawing_{op} timed out after {timeout}s. Check output before retrying. Detached processes may continue.",
                     }
-                rlist, _, _ = select.select([fd], [], [], min(remaining, 0.5))
-                if not rlist:
-                    if self._proc.poll() is not None:
-                        break
+                rlist, _, _ = select.select([fd, *err_fds], [], [], min(remaining, 0.5))
+                if err_fd in rlist:
+                    read_log()
+                if fd not in rlist:
                     continue
                 chunk = os.read(fd, 65536)
                 if not chunk:
@@ -422,19 +494,34 @@ class _DrawingWorker:
                 nl = buf.find(b"\n")
                 if nl != -1:
                     line = bytes(buf[:nl]).decode("utf-8", "replace")
-                    return json.loads(line)
+                    try:
+                        parsed = json.loads(line)
+                    except json.JSONDecodeError as exc:
+                        self._kill()
+                        return {"ok": False, "error": f"Malformed worker reply: {exc}"}
+                    if not isinstance(parsed, dict):
+                        self._kill()
+                        return {"ok": False, "error": "Malformed worker reply: expected JSON object"}
+                    return parsed
 
-            err_tail = ""
-            try:
-                if self._proc and self._proc.stderr:
-                    err_tail = self._proc.stderr.read(2000).decode("utf-8", "replace")
-            except Exception:
-                pass
+            # Give stderr a short grace window to flush any crash traceback before killing the group.
+            drain_until = min(deadline, time.monotonic() + 0.15)
+            while err_fds:
+                wait = drain_until - time.monotonic()
+                if wait <= 0:
+                    break
+                rlist, _, _ = select.select(err_fds, [], [], wait)
+                if not rlist:
+                    break
+                while read_log():
+                    pass
+            err_tail = tail.decode("utf-8", "replace")
             self._kill()
             return {"ok": False, "error": f"drawing worker exited unexpectedly: {err_tail.strip()}"}
 
 
 _WORKER = _DrawingWorker()
+atexit.register(_WORKER._kill)
 
 
 def run_isolated(code: str, path: str = "", save_as: str = "",
@@ -467,31 +554,143 @@ def summary_isolated(
     )
 
 
+def _patterned_strokes(doc):
+    """Find strokes that use a pattern in at least one placed instance."""
+    def key(name):
+        return decode_dxf_unicode(name).casefold()
+
+    patterns = {key(lt.dxf.name) for lt in doc.linetypes
+                if lt.pattern_tags.is_complex_type() or lt.simplified_line_pattern()}
+    if not patterns:
+        return set()
+    layers = {key(layer.dxf.name) for layer in doc.layers if key(layer.dxf.linetype) in patterns}
+    # Only two inherited bits affect the result: the effective layer's
+    # pattern and the INSERT's own pattern. Visit each definition at most
+    # four times, even with cycles, arrays or many instances on many layers.
+    pending = [(layout, "0" in layers, False) for layout in doc.layouts]
+    seen = set()
+    strokes = set()
+    while pending:
+        space, parent_layer, parent_type = pending.pop()
+        for e in space:
+            kind = e.dxftype()
+            if kind not in {"LINE", "ARC", "CIRCLE", "POLYLINE", "LWPOLYLINE",
+                            "ELLIPSE", "SPLINE", "3DFACE", "SOLID", "TRACE",
+                            "INSERT", "DIMENSION"}:
+                continue
+            layer = key(e.dxf.layer)
+            by_layer = parent_layer if layer == "0" else layer in layers
+            ltype = key(e.dxf.linetype)
+            if ltype == "bylayer":
+                patterned = by_layer
+            elif ltype == "byblock":
+                patterned = parent_type
+            else:
+                patterned = ltype in patterns
+            if kind in {"INSERT", "DIMENSION"}:
+                name = e.dxf.name if kind == "INSERT" else e.dxf.get("geometry", "")
+                child = doc.blocks.get(name)
+                state = (child, by_layer, patterned)
+                if child is not None and state not in seen:
+                    seen.add(state)
+                    pending.append(state)
+            elif patterned:
+                strokes.add(e)
+    return strokes
+
+
 def _retarget_inventory(doc):
     """Independent, per-layout and block inventory of serialized entities."""
-    layouts = {layout.name: dict(Counter(e.dxftype() for e in layout)) for layout in doc.layouts}
-    blocks = {b.name: dict(Counter(e.dxftype() for e in b))
+    # Pre-2007 DXF may represent the same Chinese name with Unicode escapes.
+    layouts = {decode_dxf_unicode(layout.name): dict(Counter(e.dxftype() for e in layout))
+               for layout in doc.layouts}
+    blocks = {decode_dxf_unicode(b.name): dict(Counter(e.dxftype() for e in b))
               for b in doc.blocks if not b.is_any_layout and len(b)}
-    # Preserve explicitly assigned colours on downgrade. Older formats
-    # can discard true colour/transparency even with unchanged entity counts.
+    # Compare effective defaults, since an older writer may omit a default
+    # tag or assign new handles (R12) without changing the appearance.
     appearance = Counter()
-    layer_true_colors = {layer.dxf.name: layer.dxf.true_color for layer in doc.layers
+    layer_true_colors = {decode_dxf_unicode(layer.dxf.name): layer.dxf.true_color for layer in doc.layers
                          if layer.dxf.hasattr("true_color")}
+    layer_appearance = {decode_dxf_unicode(layer.dxf.name): (
+        layer.dxf.color, layer.dxf.lineweight, layer.dxf.plot, layer.transparency
+    ) for layer in doc.layers}
+    # R12 drops entity linetype scale and cannot define complex linetypes.
+    patterned = _patterned_strokes(doc)
+    gradients = Counter()
+    background_masks = Counter()
     multiline_attributes = {}
+    viewports = {}
+
+    def _vp_vec(val, n):
+        if val is None:
+            return None
+        return tuple(round(float(x), 6) for x in tuple(val)[:n])
+
+    for layout in doc.layouts:
+        if layout.is_modelspace:
+            continue
+        vp_counts = Counter()
+        for e in layout:
+            if e.dxftype() != "VIEWPORT" or e.dxf.get("id", 0) == 1:
+                continue
+            vh = e.dxf.get("view_height", None)
+            vta = e.dxf.get("view_twist_angle", None)
+            frz = tuple(sorted(decode_dxf_unicode(n) for n in getattr(e, "frozen_layers", [])))
+            sig = (
+                _vp_vec(e.dxf.get("view_center_point", None), 2),
+                _vp_vec(e.dxf.get("view_target_point", None), 3),
+                _vp_vec(e.dxf.get("view_direction_vector", None), 3),
+                round(float(vh), 6) if vh is not None else None,
+                round(float(vta), 6) if vta is not None else None,
+                e.dxf.get("flags", None),
+                bool(e.dxf.get("clipping_boundary_handle", None)),
+                frz,
+            )
+            vp_counts[str(sig)] += 1
+        if vp_counts:
+            viewports[decode_dxf_unicode(layout.name)] = dict(vp_counts)
+
+    def inspect_entity(e):
+        # Both attribute definitions and their instances can contain embedded
+        # MTEXT. Older formats keep only the single-line fallback.
+        if e.dxftype() in ("ATTDEF", "ATTRIB") and e.has_embedded_mtext_entity:
+            data = e.virtual_mtext_entity().text.encode("utf-8")
+            multiline_attributes[e.dxf.handle] = hashlib.sha256(data).hexdigest()
+        attrs = e.dxfattribs()
+        pattern_scale = attrs.get("ltscale", 1.0) if e in patterned else None
+        style = (attrs.get("color", 256), attrs.get("lineweight", -1),
+                 attrs.get("true_color"), attrs.get("transparency"),
+                 decode_dxf_unicode(attrs.get("color_name", "")),
+                 attrs.get("invisible", 0), pattern_scale)
+        if style != (256, -1, None, None, "", 0, None):
+            appearance[str((e.dxftype(), *style))] += 1
+        # Group 450 value 0 marks an ordinary solid, not a gradient.
+        if e.dxftype() == "HATCH" and e.gradient and e.gradient.kind:
+            g = e.gradient
+            gradients[str((g.name, g.number_of_colors, tuple(g.color1), tuple(g.color2),
+                           g.aci1, g.aci2, g.one_color, round(g.rotation, 10),
+                           g.centered, g.tint))] += 1
+        if e.dxftype() == "MTEXT" and attrs.get("bg_fill"):
+            mask = (attrs["bg_fill"], attrs.get("box_fill_scale", 1.5),
+                    attrs.get("bg_fill_color"), attrs.get("bg_fill_true_color"),
+                    decode_dxf_unicode(attrs.get("bg_fill_color_name", "")),
+                    attrs.get("bg_fill_transparency"))
+            background_masks[str(mask)] += 1
+
     for block in doc.blocks:
         for e in block:
-            # ATTRIB children are not separate layout entities. A downgrade
-            # can silently keep just the first line of their embedded MTEXT.
+            inspect_entity(e)
+            # Linked entities are not visited by layout/block iteration.
             if e.dxftype() == "INSERT":
                 for attr in e.attribs:
-                    if attr.has_embedded_mtext_entity:
-                        data = attr.virtual_mtext_entity().text.encode("utf-8")
-                        multiline_attributes[attr.dxf.handle] = hashlib.sha256(data).hexdigest()
-            if e.dxf.hasattr("true_color") or e.dxf.hasattr("transparency"):
-                key = (e.dxftype(), e.dxf.get("true_color"), e.dxf.get("transparency"))
-                appearance[str(key)] += 1
+                    inspect_entity(attr)
+            elif e.dxftype() == "POLYLINE":
+                for vertex in e.vertices:
+                    inspect_entity(vertex)
     return {"insunits": doc.units, "layouts": sorted(layouts), "appearance": dict(appearance),
             "layer_true_colors": layer_true_colors, "multiline_attributes": multiline_attributes,
+            "layer_appearance": layer_appearance, "gradients": dict(gradients),
+            "background_masks": dict(background_masks), "viewports": viewports,
             "total_entities": sum(sum(group.values()) for group in layouts.values()),
             "model_entities": len(doc.modelspace()), "by_layout": layouts, "by_block": blocks}
 
@@ -525,7 +724,15 @@ def retarget_isolated(path, save_as, version, verify, timeout):
 
 
 def _worker_main() -> int:
-    # Keep stdin/stdout strictly for JSON-RPC framing
+    # redirect_stdout captures Python print(), but native libraries and child
+    # processes also write to fd 1. Keep the reply pipe private and route their
+    # output to the parent's bounded, binary-safe diagnostic stream.
+    with os.fdopen(os.dup(1), "wb") as replies:
+        os.dup2(2, 1)
+        return _serve_worker(replies)
+
+
+def _serve_worker(replies) -> int:
     for raw_line in sys.stdin.buffer:
         line = raw_line.strip()
         if not line:
@@ -542,13 +749,17 @@ def _worker_main() -> int:
                 res = summary(**kw)
             else:
                 res = {"ok": False, "error": f"unknown worker op: {op}"}
+            out = (json.dumps(res, ensure_ascii=False) + "\n").encode("utf-8")
         except DrawingError as e:
-            res = {"ok": False, "error": str(e)}
+            out = (json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False) + "\n").encode("utf-8", "replace")
         except Exception as e:
-            res = {"ok": False, "error": f"{type(e).__name__}: {e}"}
-        out = (json.dumps(res, ensure_ascii=False) + "\n").encode("utf-8")
-        sys.stdout.buffer.write(out)
-        sys.stdout.buffer.flush()
+            out = (json.dumps({"ok": False, "error": f"{type(e).__name__}: {e}"}, ensure_ascii=False) + "\n").encode("utf-8", "replace")
+        # Publish even an unterminated log before the caller resets its tail.
+        with contextlib.suppress(Exception):
+            sys.stdout.flush()
+            sys.stderr.flush()
+        replies.write(out)
+        replies.flush()
     return 0
 
 

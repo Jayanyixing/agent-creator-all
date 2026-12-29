@@ -118,21 +118,41 @@ impl<'a> Source<'a> {
     }
 
     pub fn decode(self) -> Result<Image> {
+        self.decode_pixels(false)
+    }
+
+    pub fn decode_mask(self) -> Result<Image> {
+        self.decode_pixels(true)
+    }
+
+    fn decode_pixels(self, external_mask: bool) -> Result<Image> {
+        // PNG decoding expands a tRNS key to alpha. Only the original
+        // grayscale format uses Pillow's I;16 label rule, not true gray+alpha.
+        let gray_png_mask = external_mask
+            && self.format == ImageFormat::Png
+            && png::Decoder::new(self.bytes.as_slice())
+                .read_header_info()
+                .is_ok_and(|info| info.color_type == png::ColorType::Grayscale);
         let mut reader = ImageReader::with_format(Cursor::new(self.bytes), self.format);
         reader.limits(image_limits());
         let img = reader
             .decode()
             .map_err(|e| format!("{}: {e}", self.path.display()))?;
         let size = self.size;
+        let label = |gray: u16| {
+            let v = gray.min(255) as u8;
+            [v, v, v, 255]
+        };
         let pixels = match img {
-            DynamicImage::ImageLuma16(buf) => buf
-                .as_raw()
-                .iter()
-                .flat_map(|&l| {
-                    let v = l.min(255) as u8;
-                    [v, v, v, 255]
-                })
-                .collect(),
+            // Legacy Pillow I;16 -> L masks use the original sample > 127,
+            // including 0/255 labels stored in a 16-bit container. Actual
+            // source images use the full range for both display and HSV.
+            DynamicImage::ImageLuma16(buf) if external_mask => {
+                buf.pixels().flat_map(|p| label(p[0])).collect()
+            }
+            DynamicImage::ImageLumaA16(buf) if gray_png_mask => {
+                buf.pixels().flat_map(|p| label(p[0])).collect()
+            }
             other => other.into_rgba8().into_raw(),
         };
         Ok(Image { size, pixels })
