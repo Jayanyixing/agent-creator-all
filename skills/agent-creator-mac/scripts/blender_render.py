@@ -13,6 +13,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -50,8 +51,8 @@ def srgb_to_linear(c: float) -> float:
 def parse_vec3(raw: str) -> tuple[float, float, float]:
     """Parse 'x,y,z' meter coordinates into a 3-float tuple."""
     parts = [float(p.strip()) for p in raw.split(",")]
-    if len(parts) != 3:
-        raise ValueError(f"Expected 'x,y,z' vector, got {raw!r}")
+    if len(parts) != 3 or not all(math.isfinite(v) for v in parts):
+        raise ValueError(f"Expected finite 'x,y,z' vector, got {raw!r}")
     return (parts[0], parts[1], parts[2])
 
 
@@ -126,7 +127,11 @@ def _self_test() -> None:
 
 def _same_file(a: Path, b: Path) -> bool:
     a, b = a.resolve(), b.resolve()
-    return a == b or (a.exists() and b.exists() and a.samefile(b))
+    if a == b or (a.exists() and b.exists() and a.samefile(b)):
+        return True
+    if sys.platform == "darwin":
+        return unicodedata.normalize("NFC", str(a)).casefold() == unicodedata.normalize("NFC", str(b)).casefold()
+    return False
 
 
 def _check_metadata_files(args):
@@ -144,6 +149,15 @@ def _check_outputs(args, src, live_project):
         raise ValueError("--allow-in-place requires --save-blend")
     if args.width <= 0 or (args.height is not None and args.height <= 0):
         raise ValueError("Render dimensions must be positive")
+    if args.samples <= 0:
+        raise ValueError("Render samples must be positive")
+    if not math.isfinite(args.fov) or not (0.0 < args.fov < 180.0):
+        raise ValueError("Camera FOV must be strictly between 0 and 180 degrees")
+    if args.eye and args.target:
+        eye = parse_vec3(args.eye)
+        target = parse_vec3(args.target)
+        if math.dist(eye, target) <= 1e-9:
+            raise ValueError("Camera --eye and --target must be distinct points")
     if args.output and args.save_blend and _same_file(args.output, args.save_blend):
         raise ValueError("Render and scene outputs must be separate files")
     for dest, suffix in [(args.output, ".png"), (args.save_blend, ".blend")]:
@@ -169,6 +183,7 @@ def _image_candidate_paths(bpy, image) -> list[Path]:
     """Return all on-disk file paths belonging to a FILE, TILED (UDIM), or SEQUENCE image."""
     raw = bpy.path.abspath(image.filepath, library=image.library)
     base = Path(raw)
+    base_name_nfc = unicodedata.normalize("NFC", base.name)
     candidates = [base]
     source = getattr(image, "source", "FILE")
     re_flags = re.IGNORECASE if sys.platform in ("darwin", "win32") else 0
@@ -184,21 +199,21 @@ def _image_candidate_paths(bpy, image) -> list[Path]:
             parent = base.parent
             if parent.is_dir():
                 pat = re.compile(
-                    "^" + re.escape(base.name).replace(re.escape("<UDIM>"), r"\d{4}") + "$",
+                    "^" + re.escape(base_name_nfc).replace(re.escape("<UDIM>"), r"\d{4}") + "$",
                     re_flags,
                 )
                 try:
                     for entry in parent.iterdir():
-                        if pat.match(entry.name):
+                        if pat.match(unicodedata.normalize("NFC", entry.name)):
                             candidates.append(entry)
                 except OSError:
                     pass
         else:
             # Blender may store the concrete first tile (e.g. tile.1001.png) in filepath.
-            m = re.search(r"(\d{4})(?=\.[^.]+$)", base.name)
+            m = re.search(r"(\d{4})(?=\.[^.]+$)", base_name_nfc)
             if m:
-                prefix = base.name[: m.start(1)]
-                suffix = base.name[m.end(1) :]
+                prefix = base_name_nfc[: m.start(1)]
+                suffix = base_name_nfc[m.end(1) :]
                 for num in tile_numbers:
                     candidates.append(base.with_name(f"{prefix}{num}{suffix}"))
                 if base.parent.is_dir():
@@ -208,20 +223,20 @@ def _image_candidate_paths(bpy, image) -> list[Path]:
                     )
                     try:
                         for entry in base.parent.iterdir():
-                            if pat.match(entry.name):
+                            if pat.match(unicodedata.normalize("NFC", entry.name)):
                                 candidates.append(entry)
                     except OSError:
                         pass
     elif source == "SEQUENCE":
         # Match numbered frames in the same directory sharing prefix + digit run + suffix.
-        m = re.search(r"(\d+)(?=\.[^.]+$)", base.name)
+        m = re.search(r"(\d+)(?=\.[^.]+$)", base_name_nfc)
         if m and base.parent.is_dir():
-            prefix = base.name[: m.start(1)]
-            suffix = base.name[m.end(1) :]
+            prefix = base_name_nfc[: m.start(1)]
+            suffix = base_name_nfc[m.end(1) :]
             pat = re.compile("^" + re.escape(prefix) + r"\d+" + re.escape(suffix) + "$", re_flags)
             try:
                 for entry in base.parent.iterdir():
-                    if pat.match(entry.name):
+                    if pat.match(unicodedata.normalize("NFC", entry.name)):
                         candidates.append(entry)
             except OSError:
                 pass
@@ -232,23 +247,36 @@ def _movieclip_candidate_paths(bpy, clip) -> list[Path]:
     """Return all on-disk file paths belonging to a MovieClip (movie or PNG/image sequence)."""
     raw = bpy.path.abspath(clip.filepath, library=clip.library)
     base = Path(raw)
+    base_name_nfc = unicodedata.normalize("NFC", base.name)
     candidates = [base]
     re_flags = re.IGNORECASE if sys.platform in ("darwin", "win32") else 0
     if getattr(clip, "source", "") == "SEQUENCE" or base.suffix.lower() in {
         ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".tga", ".bmp", ".exr", ".webp", ".dpx", ".cin", ".hdr"
     }:
-        m = re.search(r"(\d+)(?=\.[^.]+$)", base.name)
+        m = re.search(r"(\d+)(?=\.[^.]+$)", base_name_nfc)
         if m and base.parent.is_dir():
-            prefix = base.name[: m.start(1)]
-            suffix = base.name[m.end(1) :]
+            prefix = base_name_nfc[: m.start(1)]
+            suffix = base_name_nfc[m.end(1) :]
             pat = re.compile("^" + re.escape(prefix) + r"\d+" + re.escape(suffix) + "$", re_flags)
             try:
                 for entry in base.parent.iterdir():
-                    if pat.match(entry.name):
+                    if pat.match(unicodedata.normalize("NFC", entry.name)):
                         candidates.append(entry)
             except OSError:
                 pass
     return candidates
+
+
+def _check_save_blend_libraries(bpy, save_blend: Path | None) -> None:
+    if not save_blend:
+        return
+    for lib in getattr(bpy.data, "libraries", ()):
+        fpath = getattr(lib, "filepath", "")
+        if not fpath:
+            continue
+        lib_path = Path(bpy.path.abspath(fpath, library=getattr(lib, "library", None)))
+        if _same_file(save_blend, lib_path):
+            raise ValueError(f"--save-blend conflicts with linked library {lib_path}")
 
 
 def _image_has_unpacked_conflict(bpy, image, output: Path) -> bool:
@@ -444,6 +472,7 @@ def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False
         bounds = _scene_bounds(bpy, sc, Vector, include_hidden=True)
         return _scene_summary(bpy, sc, src, args, bounds)
     _check_external_images(bpy, sc, args.output)
+    _check_save_blend_libraries(bpy, args.save_blend)
     if ext == ".obj":
         _tune_obj_materials(set(bpy.data.materials) - existing_materials)
 

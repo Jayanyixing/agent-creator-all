@@ -111,7 +111,18 @@ pub(super) fn preview_bounds(scene: &Scene) -> BBox2D {
             |x: f64, y: f64| Point2::new(t.pos.x + x * cos - y * sin, t.pos.y + x * sin + y * cos);
         let h = t.height;
         let step = 1.35 * h;
-        let block = h + t.lines.len().saturating_sub(1) as f64 * step;
+        if !h.is_finite() || h <= 0.0 || !step.is_finite() {
+            continue;
+        }
+        let extra = t.lines.len().saturating_sub(1);
+        let block = if extra == 0 {
+            h
+        } else {
+            h + extra as f64 * step
+        };
+        if !block.is_finite() {
+            continue;
+        }
         let top = match t.valign {
             TextVAlign::Baseline | TextVAlign::Bottom => block,
             TextVAlign::Middle => 0.5 * block,

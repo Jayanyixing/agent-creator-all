@@ -133,6 +133,33 @@ fn find_sketchup_app(explicit: Option<&str>) -> Option<PathBuf> {
 // Fields owned by the bridge use their declared types. Upstream tools handle
 // their own JSON-compatible arguments. In particular, never reinterpret a
 // string such as a regular expression, scene name, filename or Ruby program.
+fn matches_number_bounds(n: f64, spec: &Value) -> bool {
+    if !n.is_finite() {
+        return false;
+    }
+    if let Some(min) = spec["minimum"].as_f64() {
+        if n < min {
+            return false;
+        }
+    }
+    if let Some(max) = spec["maximum"].as_f64() {
+        if n > max {
+            return false;
+        }
+    }
+    if let Some(ex_min) = spec["exclusiveMinimum"].as_f64() {
+        if n <= ex_min {
+            return false;
+        }
+    }
+    if let Some(ex_max) = spec["exclusiveMaximum"].as_f64() {
+        if n >= ex_max {
+            return false;
+        }
+    }
+    true
+}
+
 fn matches_field(value: &Value, spec: &Value) -> bool {
     if let Some(variants) = spec["oneOf"].as_array() {
         return variants.iter().any(|variant| matches_field(value, variant));
@@ -149,8 +176,15 @@ fn matches_field(value: &Value, spec: &Value) -> bool {
         }),
         Some("object") => value.is_object(),
         Some("string") => value.is_string(),
-        Some("integer") => value.is_i64() || value.is_u64(),
-        Some("number") => value.is_number(),
+        Some("integer") => {
+            (value.is_i64() || value.is_u64())
+                && value
+                    .as_f64()
+                    .is_some_and(|n| matches_number_bounds(n, spec))
+        }
+        Some("number") => value
+            .as_f64()
+            .is_some_and(|n| matches_number_bounds(n, spec)),
         Some("boolean") => value.is_boolean(),
         _ => true,
     }
@@ -2070,9 +2104,39 @@ pub fn run_mcp_stdio(cfg: McpConfig) -> Result<(), String> {
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
+        let msg = match serde_json::from_str::<Value>(trimmed) {
+            Ok(v) => v,
+            Err(_) => {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": {"code": -32700, "message": "Parse error"}
+                    })
+                )
+                .map_err(|e| format!("stdout write error: {e}"))?;
+                out.flush()
+                    .map_err(|e| format!("stdout flush error: {e}"))?;
+                continue;
+            }
         };
+        if !msg.is_object() {
+            writeln!(
+                out,
+                "{}",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {"code": -32600, "message": "Invalid Request: expected JSON object"}
+                })
+            )
+            .map_err(|e| format!("stdout write error: {e}"))?;
+            out.flush()
+                .map_err(|e| format!("stdout flush error: {e}"))?;
+            continue;
+        }
         if msg.get("id").is_none() {
             if let Some(method) = msg.get("method").and_then(|v| v.as_str()) {
                 if let Some(ref mut up) = server.upstream {

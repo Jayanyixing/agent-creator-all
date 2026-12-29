@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-use crate::dxf::geom::{decode_unicode_escapes, Point2, Point3};
+use crate::dxf::geom::{decode_unicode_escapes, Point2, Point3, Transform2D};
 use crate::dxf::model::{
     Block, BlockRecord, CommonEntity, DxfDocument, DxfLoadError, Entity, EntityKind, HatchBoundary,
     HatchEdge, Header, Layer, LayoutObject, LwVertex, MeshTopology, ParseErrorItem, TextData,
@@ -80,13 +80,18 @@ fn decode_dxf_bytes(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>, DxfLoadEr
     };
     let mut var: &[u8] = b"";
     while let (Some(code), Some(value)) = (next_line(), next_line()) {
-        match (code, value) {
-            (b"2", b"HEADER") => header = true,
-            (b"0", b"ENDSEC" | b"EOF") => break,
-            (b"9", _) if header => var = value,
-            (b"1", _) if var == b"$ACADVER" => version = value,
-            (b"3", _) if var == b"$DWGCODEPAGE" => codepage = value,
-            _ => {}
+        if code == b"2" && value.eq_ignore_ascii_case(b"HEADER") {
+            header = true;
+        } else if code == b"0"
+            && (value.eq_ignore_ascii_case(b"ENDSEC") || value.eq_ignore_ascii_case(b"EOF"))
+        {
+            break;
+        } else if code == b"9" && header {
+            var = value;
+        } else if code == b"1" && var.eq_ignore_ascii_case(b"$ACADVER") {
+            version = value;
+        } else if code == b"3" && var.eq_ignore_ascii_case(b"$DWGCODEPAGE") {
+            codepage = value;
         }
     }
     // A pre-2007 ANSI_936 drawing can also be byte-valid UTF-8.
@@ -96,7 +101,7 @@ fn decode_dxf_bytes(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>, DxfLoadEr
         encoding_rs::UTF_8
     } else {
         match cp.as_str() {
-            "ANSI_936" | "GB2312" | "GBK" | "CP936" => encoding_rs::GB18030,
+            "ANSI_936" | "GB2312" | "GBK" | "GB18030" | "CP936" => encoding_rs::GB18030,
             "ANSI_950" | "BIG5" | "CP950" => encoding_rs::BIG5,
             "ANSI_932" | "SHIFT_JIS" | "CP932" => encoding_rs::SHIFT_JIS,
             "ANSI_949" | "CP949" | "EUC_KR" => encoding_rs::EUC_KR,
@@ -945,6 +950,21 @@ fn parse_tables(
                     },
                 );
             }
+        } else if tag.code != 999 {
+            push_error(
+                errors,
+                ParseErrorItem {
+                    handle: None,
+                    group_code: Some(tag.code),
+                    line: tag.value_line,
+                    value: tag.value.trim().to_string(),
+                    message: format!(
+                        "Unexpected stray tag (group {}) outside record in TABLES section at line {}",
+                        tag.code, tag.value_line
+                    ),
+                },
+            );
+            validate_record_tags(&[tag], "TABLES", None, errors);
         }
     }
     if let Some((tname, tline)) = in_table.take() {
@@ -1283,6 +1303,21 @@ fn parse_blocks(
             );
             let rec = stream.collect_record();
             validate_record_tags(&rec, &rec_type, None, errors);
+        } else if tag.code != 999 {
+            push_error(
+                errors,
+                ParseErrorItem {
+                    handle: None,
+                    group_code: Some(tag.code),
+                    line: tag.value_line,
+                    value: tag.value.trim().to_string(),
+                    message: format!(
+                        "Unexpected stray tag (group {}) outside BLOCK in BLOCKS section at line {}",
+                        tag.code, tag.value_line
+                    ),
+                },
+            );
+            validate_record_tags(&[tag], "BLOCKS", None, errors);
         }
     }
     push_error(
@@ -1436,6 +1471,22 @@ fn parse_entity_sequence(
             return SeqOutcome::HitEof(tag.value_line);
         }
         if tag.code != 0 {
+            if tag.code != 999 {
+                push_error(
+                    errors,
+                    ParseErrorItem {
+                        handle: None,
+                        group_code: Some(tag.code),
+                        line: tag.value_line,
+                        value: tag.value.trim().to_string(),
+                        message: format!(
+                            "Unexpected stray tag (group {}) outside entity at line {}",
+                            tag.code, tag.value_line
+                        ),
+                    },
+                );
+                validate_record_tags(&[tag], "ENTITIES", None, errors);
+            }
             continue;
         }
 
@@ -2449,7 +2500,7 @@ fn build_entity(etype: &str, rec: &[Tag<'_>], is_r12: bool) -> Entity {
                         }
                     }
                     71 if text_fields => generation_flags = try_i32(tag.value).unwrap_or(0),
-                    71 if is_attr => multiline = try_i32(tag.value) == Some(2),
+                    71 if is_attr => multiline = matches!(try_i32(tag.value), Some(2 | 4)),
                     72 if !attribute_fields => {
                         if let Some(v) = try_i32(tag.value) {
                             halign = v;
@@ -2473,12 +2524,17 @@ fn build_entity(etype: &str, rec: &[Tag<'_>], is_r12: bool) -> Entity {
                 let inner = if let Some((marker, body)) =
                     embedded.and_then(|tags| tags.split_first())
                 {
-                    // Only the first embedded object belongs to this text.
+                    // Only the first embedded object belongs to this text; stop before any
+                    // subsequent embedded object, trailing AcDbXrecord, or XDATA (1001).
                     let end = body
                         .iter()
-                        .position(|t| t.code == 101)
+                        .position(|t| {
+                            t.code == 101
+                                || t.code == 1001
+                                || (t.code == 100 && t.value.trim() == "AcDbXrecord")
+                        })
                         .unwrap_or(body.len());
-                    let multiple = end < body.len();
+                    let multiple = body.get(end).is_some_and(|t| t.code == 101);
                     let body = &body[..end];
                     let mut mtext = build_entity("MTEXT", body, is_r12);
                     if body.iter().any(|t| t.code == 210) {
@@ -2494,7 +2550,7 @@ fn build_entity(etype: &str, rec: &[Tag<'_>], is_r12: bool) -> Entity {
                     } = &mut mtext.kind
                     {
                         if !body.iter().any(|t| t.code == 10) {
-                            *pos = insert;
+                            *pos = Transform2D::ocs_to_wcs(insert, common.extrusion);
                         }
                         if !body.iter().any(|t| t.code == 40) {
                             *h = height;
@@ -2534,9 +2590,10 @@ fn build_entity(etype: &str, rec: &[Tag<'_>], is_r12: bool) -> Entity {
                         None
                     };
                     chunks.push_str(&text);
-                    let anchor = align
+                    let anchor_ocs = align
                         .filter(|_| halign != 0 || valign != 0)
                         .unwrap_or(insert);
+                    let anchor = Transform2D::ocs_to_wcs(anchor_ocs, common.extrusion);
                     let row = match valign {
                         3 => 0,
                         2 => 1,
@@ -2598,7 +2655,23 @@ fn build_entity(etype: &str, rec: &[Tag<'_>], is_r12: bool) -> Entity {
             let mut ref_width = 0.0;
             let mut rotation_deg = 0.0;
             let mut attachment = 1;
+            let mut appdata_depth = 0usize;
             for &tag in rec {
+                if tag.code == 1001 || (tag.code == 100 && tag.value.trim() == "AcDbXrecord") {
+                    break;
+                }
+                if tag.code == 102 {
+                    let vt = tag.value.trim();
+                    if vt.starts_with('{') {
+                        appdata_depth += 1;
+                    } else if vt == "}" {
+                        appdata_depth = appdata_depth.saturating_sub(1);
+                    }
+                    continue;
+                }
+                if appdata_depth > 0 {
+                    continue;
+                }
                 match tag.code {
                     3 => text_chunks.push_str(tag.value),
                     1 => tail_text.push_str(tag.value),
@@ -3034,11 +3107,15 @@ fn parse_hatch(rec: &[Tag<'_>]) -> EntityKind {
                                 }
                                 97 => {
                                     // Source boundary objects count; skip count + handles (330)
-                                    let skip_objs = try_i32(ptg.value).unwrap_or(0).max(0) as usize;
+                                    let skip_objs = (try_i32(ptg.value).unwrap_or(0).max(0)
+                                        as usize)
+                                        .min(n.saturating_sub(i + 1));
                                     i += 1;
                                     for _ in 0..skip_objs {
                                         if i < n && rec[i].code == 330 {
                                             i += 1;
+                                        } else {
+                                            break;
                                         }
                                     }
                                     break;
@@ -3289,11 +3366,14 @@ fn parse_hatch(rec: &[Tag<'_>]) -> EntityKind {
                             }
                         }
                         if i < n && rec[i].code == 97 {
-                            let skip_objs = try_i32(rec[i].value).unwrap_or(0).max(0) as usize;
+                            let skip_objs = (try_i32(rec[i].value).unwrap_or(0).max(0) as usize)
+                                .min(n.saturating_sub(i + 1));
                             i += 1;
                             for _ in 0..skip_objs {
                                 if i < n && rec[i].code == 330 {
                                     i += 1;
+                                } else {
+                                    break;
                                 }
                             }
                         }
@@ -3377,6 +3457,21 @@ fn parse_objects(
                     layouts.push(ly);
                 }
             }
+        } else if tag.code != 999 {
+            push_error(
+                errors,
+                ParseErrorItem {
+                    handle: None,
+                    group_code: Some(tag.code),
+                    line: tag.value_line,
+                    value: tag.value.trim().to_string(),
+                    message: format!(
+                        "Unexpected stray tag (group {}) outside object in OBJECTS section at line {}",
+                        tag.code, tag.value_line
+                    ),
+                },
+            );
+            validate_record_tags(&[tag], "OBJECTS", None, errors);
         }
     }
     push_error(

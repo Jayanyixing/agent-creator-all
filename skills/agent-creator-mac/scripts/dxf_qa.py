@@ -177,6 +177,8 @@ def validate_pairs(stream):
                     number = kind(value)
                     if kind is float and not math.isfinite(number):
                         raise ValueError
+                    if kind is int and not (-(1 << 63) <= number <= (1 << 63) - 1):
+                        raise ValueError
                 except ValueError as exc:
                     raise ValueError(f"Invalid {record} (handle {owner}) group {code} "
                                      f"value {value!r} at line {line}") from exc

@@ -606,3 +606,42 @@ print("WEBWALK_BAKE done")
         self.custom_handler = handle_save
         res_absent = self.call("save_model", version="2020", overwrite=True)
         self.assertTrue(res_absent.get("ok"), res_absent)
+
+        # R16: export_web_walk must reject <symlink_dir>/missing/.. and <symlink_dir>/real_sub/..
+        victim_walk = self.home / "victim_walk_r16"
+        (victim_walk / "real_sub").mkdir(parents=True)
+        (victim_walk / "index.html").write_text("VICTIM_ORIG", encoding="utf-8")
+        link_walk = self.home / "link_walk_r16"
+        link_walk.symlink_to(victim_walk)
+        self.calls.clear()
+        for bad_folder in (str(link_walk / "missing" / ".."), str(link_walk / "real_sub" / "..")):
+            self.call("export_web_walk", error=True, folder=bad_folder, overwrite=True)
+        self.assertEqual((victim_walk / "index.html").read_text(encoding="utf-8"), "VICTIM_ORIG")
+        self.assertEqual(self.calls, [], f"export_web_walk symlink/.. must block before bridge: {self.calls}")
+
+        # R16: CLI export-obj --folder "" rejected, MCP numeric bounds enforced, malformed/array JSON-RPC handled.
+        skp_tmp = self.home / "empty_folder_test.skp"
+        skp_tmp.write_bytes(b"not-needed")
+        cwd_empty = self.home / "empty_cwd"
+        cwd_empty.mkdir()
+        p_ef = subprocess.run(
+            [str(self.binary), "export-obj", str(skp_tmp), "--folder", ""],
+            cwd=cwd_empty, capture_output=True, text=True, timeout=10,
+        )
+        self.assertNotEqual(p_ef.returncode, 0, p_ef.stdout + p_ef.stderr)
+        self.assertEqual(list(cwd_empty.iterdir()), [])
+
+        self.calls.clear()
+        self.call("skp_headless_find", error=True, path=str(skp_tmp), max_depth=-1)
+        self.call("set_camera", error=True, eye=[0, 0, 1000], target=[0, 0, 0], fov=-10)
+        self.assertEqual(self.calls, [], f"set_camera fov=-10 must block before bridge: {self.calls}")
+
+        p_proto = subprocess.run(
+            [str(self.binary), "--mcp"],
+            input="{broken-json\n[1,2,3]\n",
+            env=dict(self.env, SKETCHUP_MCP_ENHANCED="1"),
+            capture_output=True, text=True, timeout=10,
+        )
+        reps_p = [json.loads(line) for line in p_proto.stdout.splitlines() if line.strip()]
+        self.assertEqual([r["error"]["code"] for r in reps_p], [-32700, -32600], reps_p)
+        self.assertTrue(all(r["id"] is None for r in reps_p), reps_p)

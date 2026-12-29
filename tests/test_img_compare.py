@@ -363,6 +363,34 @@ class ImageCompareTest(unittest.TestCase):
                 self.assertEqual(json.loads(proc.stderr)["status"], "error")
                 self.assertFalse((self.root / "out_bad_bin_r15").exists())
 
+    def test_rejects_duplicate_spec_keys_and_invalid_landmark_schema(self):
+        # First create a valid output directory to test overwrite protection against duplicate mask keys.
+        self.invoke()
+        overlay = self.out / "overlay.png"
+        orig_overlay = overlay.read_bytes()
+        mask1 = self.root / "mask1.png"
+        png(mask1, (20, 16), lambda x, y: WHITE)
+        dup_specs = [
+            f'{{"reference":{{"mask":{json.dumps(str(overlay))},"mask":{json.dumps(str(mask1))}}},"candidate":{{"alpha":true}}}}',
+            f'{{"reference":{{"mask":{json.dumps(str(mask1))}}},"ref\\u0065rence":{{"mask":{json.dumps(str(mask1))}}}}}',
+            '{"landmarks":[{"name":"tip","reference":[1,1],"candidate":[1,1],"bogus_key":999}]}',
+            '{"landmarks":[{"name":"","reference":[1,1],"candidate":[1,1]}]}',
+        ]
+        for idx, raw_spec in enumerate(dup_specs):
+            with self.subTest(idx=idx):
+                sp = self.root / f"bad_spec_{idx}.json"
+                sp.write_text(raw_spec, encoding="utf-8")
+                proc = subprocess.run(
+                    [str(self.tool), "img-compare",
+                     "--reference", str(self.a), "--candidate", str(self.b),
+                     "--spec", str(sp), "--out", str(self.out), "--overwrite"],
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertFalse(proc.stdout)
+                self.assertEqual(json.loads(proc.stderr)["status"], "error")
+        self.assertEqual(overlay.read_bytes(), orig_overlay)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,8 +7,10 @@ No scene saves, preference changes, repairs, or external Python dependencies.
 import argparse
 import json
 import math
+import os
 from pathlib import Path
 import re
+import stat
 import sys
 import uuid
 
@@ -487,7 +489,17 @@ def cli():
     spec = {key: value for key, value in vars(args).items() if value is not None and key != "no_render"}
     spec["render"] = not args.no_render
     if args.landmarks:
-        spec["landmarks"] = json.loads(Path(args.landmarks).read_text(encoding="utf-8"))
+        lm_raw = args.landmarks
+        if not lm_raw or lm_raw.endswith(("/", os.sep, "/.", "/..")) or lm_raw in (".", ".."):
+            raise ValueError(f"Landmarks path is not a regular file: {lm_raw!r}")
+        lm_path = Path(lm_raw).expanduser()
+        if not lm_path.is_file():
+            raise ValueError(f"Landmarks path is not a regular file: {lm_raw!r}")
+        with open(lm_path, "rb", opener=lambda p, f: os.open(p, f | getattr(os, "O_NONBLOCK", 0))) as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                raise ValueError(f"Landmarks path is not a regular file: {lm_raw!r}")
+            lm_text = fh.read().decode("utf-8")
+        spec["landmarks"] = json.loads(lm_text)
     return run(spec)
 
 

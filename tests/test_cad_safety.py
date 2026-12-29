@@ -947,3 +947,99 @@ raise ValueError('drawing failed')
         finally:
             t.join(timeout=3)
             srv.close()
+
+        # R16 CAD checks:
+        # 1. HATCH 97=2147483647 must not CPU-spin (<2s).
+        dos_hatch = self.root / "dos_hatch.dxf"
+        hb = "92\n2\n72\n0\n73\n1\n93\n3\n10\n0\n20\n0\n10\n10\n20\n0\n10\n5\n20\n10\n97\n2147483647\n" * 10
+        dos_hatch.write_text(f"0\nSECTION\n2\nENTITIES\n0\nHATCH\n5\nH3\n8\n0\n70\n1\n91\n10\n{hb}98\n0\n0\nENDSEC\n0\nEOF\n", encoding="utf-8")
+        p_dos = subprocess.run([str(CAD_DXF_BIN), "summary", str(dos_hatch)], capture_output=True, text=True, timeout=3)
+        self.assertEqual(p_dos.returncode, 0, p_dos.stderr)
+
+        # 2. Extreme TEXT height 1.4e308 (no y="NaN"), extreme viewport [-1.5e308,-0.5e308] (no L inf),
+        #    and s=10 PaperSpace viewport clipping a +/-1e308 SOLID HATCH (rendered, not dropped).
+        t_nan = self.root / "t_nan.dxf"
+        t_nan.write_text("0\nSECTION\n2\nENTITIES\n0\nTEXT\n5\nT3\n8\n0\n10\n0\n20\n0\n40\n1.4e308\n1\nI\n0\nVIEWPORT\n5\nV2\n67\n1\n69\n2\n68\n2\n10\n50\n20\n50\n40\n100\n41\n100\n45\n100\n0\nENDSEC\n0\nEOF\n", encoding="utf-8")
+        t_nan_svg = self.root / "t_nan.svg"
+        subprocess.run([str(CAD_DXF_BIN), "preview", str(t_nan), str(t_nan_svg), "--layout", "Layout1"], capture_output=True, text=True, check=True)
+        self.assertNotIn("NaN", t_nan_svg.read_text(encoding="utf-8"))
+
+        vp_inf = self.root / "vp_inf.dxf"
+        vp_inf.write_text("0\nSECTION\n2\nENTITIES\n0\nLINE\n5\nL1\n8\n0\n10\n-1.0e308\n20\n0\n11\n0.5e308\n21\n0\n0\nVIEWPORT\n5\nV1\n67\n1\n69\n2\n68\n2\n10\n-1.0e308\n20\n0\n40\n1.0e308\n41\n1.0e308\n12\n-1.0e308\n22\n0\n45\n1.0e308\n16\n0\n26\n0\n36\n1\n0\nENDSEC\n0\nEOF\n", encoding="utf-8")
+        vp_inf_svg = self.root / "vp_inf.svg"
+        subprocess.run([str(CAD_DXF_BIN), "preview", str(vp_inf), str(vp_inf_svg), "--layout", "Layout1"], capture_output=True, text=True, check=True)
+        self.assertNotIn("inf", vp_inf_svg.read_text(encoding="utf-8").lower())
+
+        s10_hatch = self.root / "s10_hatch.dxf"
+        s10_hatch.write_text(
+            "0\nSECTION\n2\nENTITIES\n0\nHATCH\n5\nH1\n8\n0\n70\n1\n91\n1\n92\n2\n72\n0\n73\n1\n93\n4\n"
+            "10\n-1e308\n20\n-1e308\n10\n1e308\n20\n-1e308\n10\n1e308\n20\n1e308\n10\n-1e308\n20\n1e308\n97\n0\n"
+            "0\nVIEWPORT\n5\nV1\n67\n1\n69\n2\n68\n2\n10\n50\n20\n50\n40\n100\n41\n100\n12\n0\n22\n0\n45\n10\n0\nENDSEC\n0\nEOF\n",
+            encoding="utf-8",
+        )
+        s10_svg = self.root / "s10_hatch.svg"
+        subprocess.run([str(CAD_DXF_BIN), "preview", str(s10_hatch), str(s10_svg), "--layout", "Layout1"], capture_output=True, text=True, check=True)
+        s10_txt = s10_svg.read_text(encoding="utf-8")
+        self.assertIn("<g clip-path=", s10_txt)
+        self.assertIn('fill-rule="evenodd"', s10_txt)
+        self.assertNotIn("inf", s10_txt.lower())
+
+        # 3. Stray non-zero invalid float tag inside ENTITIES/TABLES must fail cad-dxf-rs summary.
+        stray_bad = self.root / "stray_bad_float.dxf"
+        stray_bad.write_text("0\nSECTION\n2\nENTITIES\n10\nNOT_A_FLOAT\n0\nLINE\n5\n30\n8\n0\n10\n0\n20\n0\n11\n10\n21\n0\n0\nENDSEC\n0\nEOF\n", encoding="utf-8")
+        p_stray = subprocess.run([str(CAD_DXF_BIN), "summary", str(stray_bad)], capture_output=True, text=True)
+        self.assertNotEqual(p_stray.returncode, 0, p_stray.stdout)
+
+        # 4. Multiline ATTDEF OCS extrusion (0,0,-1) -> x <= 0, 71=4 missing-embedded warning, AcDbXrecord non-leak.
+        att_ocs = self.root / "att_ocs.dxf"
+        att_ocs.write_text("0\nSECTION\n2\nENTITIES\n0\nATTDEF\n5\n42\n100\nAcDbEntity\n8\n0\n100\nAcDbText\n10\n100\n20\n50\n40\n10\n1\nOCS_L1\\POCS_L2\n210\n0\n220\n0\n230\n-1\n100\nAcDbAttributeDefinition\n3\nP\n2\nT\n70\n0\n0\nENDSEC\n0\nEOF\n", encoding="utf-8")
+        sum_ocs = json.loads(subprocess.run([str(CAD_DXF_BIN), "summary", str(att_ocs)], capture_output=True, text=True, check=True).stdout)
+        self.assertLessEqual(sum_ocs["extents"]["max"][0], -99.0, sum_ocs["extents"])
+
+        att_71_4 = self.root / "att_71_4.dxf"
+        att_71_4.write_text("0\nSECTION\n2\nENTITIES\n0\nATTDEF\n5\n40\n100\nAcDbEntity\n8\n0\n100\nAcDbText\n10\n0\n20\n0\n40\n10\n1\nFIRST_ONLY\n100\nAcDbAttributeDefinition\n3\nP\n2\nT\n70\n2\n71\n4\n72\n0\n0\nENDSEC\n0\nEOF\n", encoding="utf-8")
+        rep_71_4 = json.loads(subprocess.run([str(CAD_DXF_BIN), "preview", str(att_71_4), str(self.root / "att_71_4.svg")], capture_output=True, text=True, check=True).stdout)
+        self.assertTrue(rep_71_4.get("incomplete"), rep_71_4)
+
+        att_xrec = self.root / "att_xrec.dxf"
+        att_xrec.write_text("0\nSECTION\n2\nENTITIES\n0\nATTDEF\n5\n41\n100\nAcDbEntity\n8\n0\n100\nAcDbText\n10\n0\n20\n0\n40\n10\n1\nFALLBACK\n100\nAcDbAttributeDefinition\n3\nP\n2\nT\n70\n2\n71\n4\n72\n0\n101\nEmbedded Object\n100\nAcDbMText\n10\n0\n20\n0\n40\n10\n71\n1\n72\n5\n1\nEMBEDDED_OK\n100\nAcDbXrecord\n70\n1\n1\nXRECORD_JUNK\n0\nENDSEC\n0\nEOF\n", encoding="utf-8")
+        xrec_svg = self.root / "att_xrec.svg"
+        subprocess.run([str(CAD_DXF_BIN), "preview", str(att_xrec), str(xrec_svg)], capture_output=True, text=True, check=True)
+        self.assertIn("EMBEDDED_OK", xrec_svg.read_text(encoding="utf-8"))
+        self.assertNotIn("XRECORD_JUNK", xrec_svg.read_text(encoding="utf-8"))
+
+        # 5. Out-of-order 4-edge HATCH reconstructs 4-corner square (not 3-corner triangle) & small-scale disconnected loops stay split.
+        ooo_hatch = self.root / "ooo_hatch.dxf"
+        ooo_hatch.write_text(
+            "0\nSECTION\n2\nENTITIES\n0\nHATCH\n5\nH3\n8\n0\n70\n1\n91\n1\n92\n1\n93\n4\n"
+            "72\n1\n10\n0\n20\n0\n11\n10\n21\n0\n"
+            "72\n1\n10\n10\n20\n10\n11\n0\n21\n10\n"
+            "72\n1\n10\n10\n20\n0\n11\n10\n21\n10\n"
+            "72\n1\n10\n0\n20\n10\n11\n0\n21\n0\n97\n0\n0\nENDSEC\n0\nEOF\n",
+            encoding="utf-8",
+        )
+        ooo_svg = self.root / "ooo_hatch.svg"
+        subprocess.run([str(CAD_DXF_BIN), "preview", str(ooo_hatch), str(ooo_svg)], capture_output=True, text=True, check=True)
+        m_poly = re.search(r'<path d="([^"]+)" fill="[^"]+" fill-opacity', ooo_svg.read_text(encoding="utf-8"))
+        self.assertIsNotNone(m_poly)
+        self.assertGreaterEqual(len(re.findall(r"[ML]\s*[+-]?\d", m_poly.group(1))), 4, m_poly.group(1))
+
+        # 6. Python server.py / live.py reject missing/../<source>, render.py preserves <text> & guards nan/inf,
+        #    and cad-dxf-rs serve returns -32700 on malformed JSON and -32600 on array frames.
+        import render as py_render, server as py_server
+        miss_in = str(self.root / "no_dir_r16" / ".." / att_dxf.name)
+        self.assertFalse(py_server.autocad_convert(miss_in, str(self.root / "out.dwg"))["ok"])
+        self.assertFalse(py_live.documents(action="open", path=miss_in)["ok"])
+        svg_sample = '<svg viewBox="0 0 100 100"><path style="stroke-width: 0.5;" /><text>stroke-width: 0.0001 px</text></svg>'
+        self.assertIn("<text>stroke-width: 0.0001 px</text>", py_render._display_stroke(svg_sample, 1.4, 800))
+        self.assertNotIn("nan", py_render._display_stroke(svg_sample, float("nan"), 800).lower())
+        self.assertNotIn("inf", py_render._display_stroke(svg_sample, float("inf"), 800).lower())
+
+        p_mal = subprocess.run(
+            [str(CAD_DXF_BIN), "serve"],
+            input='{"jsonrpc":"2.0"\n[{"jsonrpc":"2.0","id":1,"method":"ping"}]\n',
+            capture_output=True, text=True, timeout=10,
+        )
+        mal_reps = [json.loads(line) for line in p_mal.stdout.splitlines() if line.strip()]
+        self.assertEqual([r["error"]["code"] for r in mal_reps], [-32700, -32600], mal_reps)
+        self.assertTrue(all(r["id"] is None for r in mal_reps), mal_reps)

@@ -153,6 +153,27 @@ impl Transform2D {
         self.project_axes(z, x, y, normal)
     }
 
+    /// Convert a 3D point from Object Coordinate System (OCS) to World Coordinate System (WCS)
+    /// using the DXF Arbitrary Axis Algorithm.
+    pub fn ocs_to_wcs(p: Point3, ext: Point3) -> Point3 {
+        if ext.x == 0.0 && ext.y == 0.0 && ext.z >= 0.0 {
+            return p;
+        }
+        let normal = normalize3([ext.x, ext.y, ext.z]);
+        let reference = if normal[0].abs() < 1.0 / 64.0 && normal[1].abs() < 1.0 / 64.0 {
+            [0.0, 1.0, 0.0]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        let x = normalize3(cross3(reference, normal));
+        let y = cross3(normal, x);
+        Point3::new(
+            x[0] * p.x + y[0] * p.y + normal[0] * p.z,
+            x[1] * p.x + y[1] * p.y + normal[1] * p.z,
+            x[2] * p.x + y[2] * p.y + normal[2] * p.z,
+        )
+    }
+
     fn project_axes(self, z: Point2, x: [f64; 3], y: [f64; 3], normal: [f64; 3]) -> (Self, Point2) {
         let project = |v: [f64; 3]| {
             Point2::new(

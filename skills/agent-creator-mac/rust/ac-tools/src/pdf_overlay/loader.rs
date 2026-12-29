@@ -33,7 +33,11 @@ fn is_pdf_delim(b: u8) -> bool {
 
 /// Non-recursive pre-scan of PDF object syntax to prevent `lopdf`'s recursive
 /// parser from overflowing the stack on maliciously nested arrays/dictionaries.
-fn check_object_nesting(bytes: &[u8], stop_at_object_end: bool) -> Result<()> {
+fn check_object_nesting(
+    bytes: &[u8],
+    stop_at_object_end: bool,
+    require_balanced: bool,
+) -> Result<()> {
     let mut i = 0usize;
     let mut depth = 0usize;
     let n = bytes.len();
@@ -63,6 +67,9 @@ fn check_object_nesting(bytes: &[u8], stop_at_object_end: bool) -> Result<()> {
                     _ => i += 1,
                 }
             }
+            if paren > 0 {
+                return Err("Unterminated PDF literal string".into());
+            }
             continue;
         }
         if b == b'<' {
@@ -75,11 +82,17 @@ fn check_object_nesting(bytes: &[u8], stop_at_object_end: bool) -> Result<()> {
             } else {
                 // Hex string <...>
                 i += 1;
-                while i < n && bytes[i] != b'>' {
+                let mut closed = false;
+                while i < n {
+                    if bytes[i] == b'>' {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
                     i += 1;
                 }
-                if i < n {
-                    i += 1;
+                if !closed {
+                    return Err("Unterminated PDF hex string".into());
                 }
             }
             continue;
@@ -102,7 +115,10 @@ fn check_object_nesting(bytes: &[u8], stop_at_object_end: bool) -> Result<()> {
             i += 1;
             continue;
         }
-        if stop_at_object_end && depth == 0 && (i == 0 || is_pdf_delim(bytes[i - 1])) {
+        if stop_at_object_end
+            && depth == 0
+            && (i == 0 || (is_pdf_delim(bytes[i - 1]) && bytes[i - 1] != b'/'))
+        {
             for kw in [&b"endobj"[..], &b"stream"[..]] {
                 let end = i + kw.len();
                 if bytes.get(i..end) == Some(kw) && (end == n || is_pdf_delim(bytes[end])) {
@@ -112,6 +128,9 @@ fn check_object_nesting(bytes: &[u8], stop_at_object_end: bool) -> Result<()> {
         }
         i += 1;
     }
+    if require_balanced && depth != 0 {
+        return Err("Unbalanced PDF object delimiters".into());
+    }
     Ok(())
 }
 
@@ -120,7 +139,7 @@ fn object_at(data: &[u8], id: ObjectId, offset: u32) -> Result<Object> {
     let slice = data
         .get(offset as usize..)
         .ok_or("Invalid PDF object offset")?;
-    check_object_nesting(slice, true)?;
+    check_object_nesting(slice, true, false)?;
     let mut r = reader(data);
     r.document.reference_table.insert(
         id.0,
@@ -427,15 +446,23 @@ pub(super) fn load(data: &[u8], budget: &mut usize) -> Result<(Document, Decimal
     r.document = sections(data, budget)?;
     let mut containers = Vec::new();
     let mut pending = Vec::new();
+    // Pre-scan EVERY Normal object before invoking `r.get_object`, so a forward
+    // indirect reference (such as `/Length 2 0 R` inside object 1) can never reach
+    // `lopdf`'s recursive parser before nesting limits are verified.
+    for entry in r.document.reference_table.entries.values() {
+        let XrefEntry::Normal { offset, .. } = entry else {
+            continue;
+        };
+        let slice = data
+            .get(*offset as usize..)
+            .ok_or("Invalid PDF object offset")?;
+        check_object_nesting(slice, true, false)?;
+    }
     for (&num, entry) in &r.document.reference_table.entries {
         let XrefEntry::Normal { generation, offset } = entry else {
             continue;
         };
         let id = (num, *generation);
-        let slice = data
-            .get(*offset as usize..)
-            .ok_or("Invalid PDF object offset")?;
-        check_object_nesting(slice, true)?;
         let obj = r.get_object(id, &mut HashSet::new()).map_err(error)?;
         if let Object::Stream(s) = &obj {
             if s.dict.has_type(b"ObjStm") {
@@ -454,17 +481,38 @@ pub(super) fn load(data: &[u8], budget: &mut usize) -> Result<(Document, Decimal
         let s = stream.as_stream_mut().map_err(error)?;
         decode(s, budget, &doc)?;
         let first = integer(&s.dict, b"First")? as usize;
-        if first > s.content.len() || integer(&s.dict, b"N")? as usize > first / 2 {
+        let count = integer(&s.dict, b"N")? as usize;
+        if first > s.content.len() || count > first / 2 {
             return Err("Invalid PDF object stream index".into());
         }
-        check_object_nesting(&s.content[first..], false)?;
+        let mut index = &s.content[..first];
+        let mut members = Vec::with_capacity(count);
+        let mut unique_starts = Vec::with_capacity(count);
+        for _ in 0..count {
+            let member = (uint(&mut index)?, 0);
+            let offset = uint(&mut index)? as usize;
+            let start = first
+                .checked_add(offset)
+                .ok_or("Invalid compressed object offset")?;
+            if start > s.content.len() {
+                return Err("Invalid compressed object offset".into());
+            }
+            members.push((member, start));
+            unique_starts.push(start);
+        }
+        unique_starts.sort_unstable();
+        unique_starts.dedup();
+        for (idx, &start) in unique_starts.iter().enumerate() {
+            let end = unique_starts
+                .get(idx + 1)
+                .copied()
+                .unwrap_or(s.content.len());
+            check_object_nesting(&s.content[start..end], false, true)?;
+        }
         // set_plain_content stripped the filter, so this parses already
         // bounded data and cannot start a second decompressor.
         let mut objects = ObjectStream::new(s).map_err(error)?.objects;
-        let mut index = &s.content[..first];
-        for _ in 0..integer(&s.dict, b"N")? {
-            let member = (uint(&mut index)?, 0);
-            let offset = uint(&mut index)? as usize;
+        for (member, start) in members {
             if matches!(
                 doc.reference_table.get(member.0),
                 Some(XrefEntry::Compressed { container, .. }) if *container == id.0
@@ -474,7 +522,7 @@ pub(super) fn load(data: &[u8], budget: &mut usize) -> Result<(Document, Decimal
                     .ok_or("Missing PDF object stream member")?;
                 let source = s
                     .content
-                    .get(first + offset..)
+                    .get(start..)
                     .ok_or("Invalid compressed object offset")?;
                 decimals.capture(member, &obj, source, false)?;
                 doc.objects.insert(member, obj);

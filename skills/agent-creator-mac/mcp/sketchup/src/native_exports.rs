@@ -39,17 +39,7 @@ fn folder(args: &Value) -> Result<PathBuf, String> {
     if !dir.is_absolute() {
         return Err("folder must be an absolute path".into());
     }
-    // Strip trailing slashes / "." segments, then normalize only parent ancestors
-    // so `missing/../existing_walk` resolves cleanly while keeping a symlinked
-    // leaf undereferenced for symlink_metadata checks.
-    let trimmed = dir.components().as_path();
-    let resolved = match (trimmed.parent(), trimmed.file_name()) {
-        (Some(parent), Some(leaf)) => {
-            crate::headless::normalize_path_best_effort(parent).join(leaf)
-        }
-        _ => crate::headless::normalize_path_best_effort(trimmed),
-    };
-    Ok(resolved)
+    Ok(crate::headless::normalize_dir_target(&dir))
 }
 
 fn check_folder(dir: &Path, response: &Value) -> Result<(), String> {

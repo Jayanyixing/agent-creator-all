@@ -112,10 +112,17 @@ fn write_svg_primitives<F>(
             if lp.len() < 3 {
                 continue;
             }
-            let (x0, y0) = map_pt(lp[0]);
+            let mapped: Vec<(f64, f64)> = lp
+                .iter()
+                .map(|&pt| map_pt(pt))
+                .filter(|(x, y)| x.is_finite() && y.is_finite())
+                .collect();
+            if mapped.len() < 3 {
+                continue;
+            }
+            let (x0, y0) = mapped[0];
             let _ = write!(d, "M {x0:.3} {y0:.3} ");
-            for pt in &lp[1..] {
-                let (x, y) = map_pt(*pt);
+            for &(x, y) in &mapped[1..] {
                 let _ = write!(d, "L {x:.3} {y:.3} ");
             }
             d.push_str("Z ");
@@ -136,11 +143,19 @@ fn write_svg_primitives<F>(
         if pl.points.len() < 2 {
             continue;
         }
+        let mapped: Vec<(f64, f64)> = pl
+            .points
+            .iter()
+            .map(|&pt| map_pt(pt))
+            .filter(|(x, y)| x.is_finite() && y.is_finite())
+            .collect();
+        if mapped.len() < 2 {
+            continue;
+        }
         let mut d = String::new();
-        let (x0, y0) = map_pt(pl.points[0]);
+        let (x0, y0) = mapped[0];
         let _ = write!(d, "M {x0:.3} {y0:.3}");
-        for pt in &pl.points[1..] {
-            let (x, y) = map_pt(*pt);
+        for &(x, y) in &mapped[1..] {
             let _ = write!(d, " L {x:.3} {y:.3}");
         }
         if pl.closed {
@@ -157,6 +172,9 @@ fn write_svg_primitives<F>(
     // 3. Points
     for pt in points {
         let (x, y) = map_pt(pt.pos);
+        if !x.is_finite() || !y.is_finite() {
+            continue;
+        }
         let hex = rgb_to_hex(pt.color);
         let _ = writeln!(
             svg,
@@ -175,6 +193,9 @@ fn write_svg_primitives<F>(
     // 4. Texts
     for txt in texts {
         let (x, y) = map_pt(txt.pos);
+        if !x.is_finite() || !y.is_finite() {
+            continue;
+        }
         let hex = rgb_to_hex(txt.color);
         let anchor = match txt.halign {
             TextHAlign::Left => "start",
@@ -188,12 +209,23 @@ fn write_svg_primitives<F>(
         };
         let rot_deg = -txt.rotation_rad.to_degrees();
         let line_step = txt.height * 1.35;
-        let block_offset = match txt.valign {
-            TextVAlign::Middle => -0.5,
-            TextVAlign::Bottom => -1.0,
-            TextVAlign::Top | TextVAlign::Baseline => 0.0,
-        } * txt.lines.len().saturating_sub(1) as f64
-            * line_step;
+        if !line_step.is_finite() {
+            continue;
+        }
+        let extra_lines = txt.lines.len().saturating_sub(1);
+        let block_offset = if extra_lines == 0 {
+            0.0
+        } else {
+            let align_scale = match txt.valign {
+                TextVAlign::Middle => -0.5,
+                TextVAlign::Bottom => -1.0,
+                TextVAlign::Top | TextVAlign::Baseline => 0.0,
+            };
+            align_scale * (extra_lines as f64) * line_step
+        };
+        if !block_offset.is_finite() {
+            continue;
+        }
         // Browser fonts can have different advances from the PNG backend.
         // Force two-point labels to the exact projected length in SVG.
         let (width_factor, length_attr) = if let Some(w) = txt.fitted_width {
@@ -222,7 +254,14 @@ fn write_svg_primitives<F>(
             if line.is_empty() {
                 continue;
             }
-            let ly = y + block_offset + (li as f64) * line_step;
+            let ly = if li == 0 {
+                y + block_offset
+            } else {
+                y + block_offset + (li as f64) * line_step
+            };
+            if !ly.is_finite() {
+                continue;
+            }
             let escaped = xml_escape(line);
             let _ = writeln!(
                 svg,

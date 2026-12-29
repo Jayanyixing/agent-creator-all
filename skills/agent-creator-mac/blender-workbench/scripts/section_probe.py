@@ -43,11 +43,26 @@ def parse(args):
     return opts
 
 
+def resolve_view_layer_object(view_layer, name):
+    """Resolve an object by exact `name_full`, or bare `name` when unambiguous in `view_layer.objects`."""
+    objs = list(view_layer.objects)
+    exact_full = [obj for obj in objs if obj.name_full == name]
+    if len(exact_full) == 1:
+        return exact_full[0]
+    by_name = [obj for obj in objs if obj.name == name]
+    if len(by_name) == 1:
+        return by_name[0]
+    if len(by_name) > 1:
+        choices = ", ".join(sorted(obj.name_full for obj in by_name))
+        raise ValueError(f"Ambiguous object name {name!r}; specify full name ({choices}).")
+    return None
+
+
 def measure(opts):
     import bpy
     if not bpy.app.background:
         raise RuntimeError("Use a separate background Blender process")
-    obj = bpy.context.view_layer.objects.get(opts.object)
+    obj = resolve_view_layer_object(bpy.context.view_layer, opts.object)
     if not obj or obj.type != "MESH":
         raise ValueError("Specify one mesh in the active view layer")
     evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())

@@ -335,6 +335,40 @@ class SkpAuditTest(unittest.TestCase):
             self.assertEqual(p_bad.returncode, 2, p_bad.stdout + p_bad.stderr)
             self.assertIn("SKETCHUP_MCP_RS_BIN", p_bad.stdout + p_bad.stderr)
 
+            # R16: audit_skp(fifo) fails immediately, +x bad binary returns exit 2 JSON,
+            # --min-bytes -1 returns exit 2 in both modes, and trailing PNG bytes after IEND fail in both modes.
+            fifo = root / "skp.fifo"
+            os.mkfifo(fifo)
+            with self.assertRaises(ValueError):
+                skp_audit.audit_skp(fifo, min_bytes=64)
+
+            bad_exec = root / "bad_exec_bin"
+            bad_exec.write_bytes(b"\x00\x01\x02\x03not-an-exec")
+            bad_exec.chmod(0o755)
+            p_exec = subprocess.run(
+                [sys.executable, str(SCRIPT), str(skp), "--min-bytes", "64"],
+                env=dict(os.environ, SKETCHUP_MCP_RS_BIN=str(bad_exec), SKP_AUDIT_FORCE_PYTHON="0"),
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(p_exec.returncode, 2, p_exec.stdout + p_exec.stderr)
+            self.assertFalse(json.loads(p_exec.stdout)["ok"])
+
+            trailing_skp = root / "trailing_iend.skp"
+            _make_v2021_skp(trailing_skp, "26.0.428", thumb_bytes=_make_valid_png() + b"JUNK")
+            for force_py in ("1", "0"):
+                env = dict(os.environ, SKP_AUDIT_FORCE_PYTHON=force_py)
+                p_neg = subprocess.run(
+                    [sys.executable, str(SCRIPT), str(skp), "--min-bytes", "-1"],
+                    env=env, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(p_neg.returncode, 2, (force_py, p_neg.stdout, p_neg.stderr))
+                p_tr = subprocess.run(
+                    [sys.executable, str(SCRIPT), str(trailing_skp), "--min-bytes", "64", "--require-thumbnail"],
+                    env=env, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(p_tr.returncode, 1, (force_py, p_tr.stdout, p_tr.stderr))
+                self.assertFalse(json.loads(p_tr.stdout)["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

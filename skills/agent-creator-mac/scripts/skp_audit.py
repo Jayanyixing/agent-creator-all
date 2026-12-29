@@ -428,8 +428,12 @@ def _run_rust_audit(
         cmd.extend(["--extract-thumbnail", str(extract_thumbnail)])
         if overwrite:
             cmd.append("--overwrite")
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=120)
-    return proc.returncode, proc.stdout, proc.stderr
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=120)
+        return proc.returncode, proc.stdout, proc.stderr
+    except OSError as exc:
+        msg = f"Failed to execute {rust_bin}: {exc}"
+        return 2, json.dumps({"ok": False, "error": msg}, ensure_ascii=False) + "\n", f"{msg}\n"
 
 
 def audit_skp(
@@ -444,6 +448,8 @@ def audit_skp(
 ) -> dict:
     if isinstance(path, str) and _is_dir_like_path(path):
         raise ValueError(f"Input path is a directory or invalid: '{path}'")
+    if min_bytes < 0:
+        raise ValueError(f"Invalid --min-bytes: must be non-negative (got {min_bytes})")
     path = Path(path).expanduser()
     if extract_thumbnail is not None:
         extract_thumbnail = _validate_extract_target(path, extract_thumbnail, overwrite)
@@ -467,7 +473,12 @@ def audit_skp(
             raise ValueError(detail)
         return json.loads(out)
 
-    raw = path.read_bytes()
+    if not path.is_file():
+        raise ValueError(f"Input path is not a regular file: '{path}'")
+    with open(path, "rb", opener=lambda p, f: os.open(p, f | getattr(os, "O_NONBLOCK", 0))) as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise ValueError(f"Input path is not a regular file: '{path}'")
+        raw = fh.read()
     size = len(raw)
     sha256 = hashlib.sha256(raw).hexdigest()
     header = parse_header(raw[:512])

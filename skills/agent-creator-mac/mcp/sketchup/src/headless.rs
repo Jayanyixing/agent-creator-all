@@ -226,6 +226,29 @@ pub fn validate_png_bytes(bytes: &[u8]) -> Result<(u32, u32), String> {
     reader
         .finish()
         .map_err(|e| format!("Corrupt or truncated PNG trailing chunks/IEND: {e}"))?;
+    // Ensure no trailing garbage bytes follow the IEND chunk (matching Python skp_audit.py).
+    let mut pos = PNG_SIG.len();
+    let mut seen_iend = false;
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
+        let ctype = &bytes[pos + 4..pos + 8];
+        let next = pos
+            .checked_add(12)
+            .and_then(|v| v.checked_add(len))
+            .ok_or_else(|| "Corrupt PNG chunk length".to_string())?;
+        if next > bytes.len() {
+            return Err("Truncated PNG chunk".to_string());
+        }
+        pos = next;
+        if ctype == b"IEND" {
+            seen_iend = true;
+            break;
+        }
+    }
+    if !seen_iend || pos != bytes.len() {
+        return Err("Unexpected trailing bytes after PNG IEND chunk".to_string());
+    }
     Ok((frame.width, frame.height))
 }
 
@@ -266,13 +289,36 @@ pub(crate) fn apfs_path_key(path: &Path) -> String {
         .to_lowercase()
 }
 
-/// Normalize a directory target path so `missing/../dir` resolves cleanly before
-/// preflight checks or `fs::create_dir`, while keeping a symlinked final directory
-/// component undereferenced for `symlink_metadata` checks.
+/// Normalize a directory target path so `missing/../dir` and `<symlink>/sub/..`
+/// resolve lexically before preflight checks or `fs::create_dir`, while keeping
+/// a symlinked final directory component undereferenced for `symlink_metadata` checks.
 pub(crate) fn normalize_dir_target(dir: &Path) -> PathBuf {
-    let trimmed = dir.components().as_path();
+    use std::path::Component;
+    let mut parts: Vec<Component<'_>> = Vec::new();
+    for comp in dir.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match parts.last() {
+                Some(Component::Normal(_)) => {
+                    parts.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => parts.push(comp),
+            },
+            other => parts.push(other),
+        }
+    }
+    let collapsed: PathBuf = parts.iter().collect();
+    let trimmed = if collapsed.as_os_str().is_empty() {
+        dir.components().as_path()
+    } else {
+        collapsed.as_path()
+    };
     match (trimmed.parent(), trimmed.file_name()) {
-        (Some(parent), Some(leaf)) => normalize_path_best_effort(parent).join(leaf),
+        (Some(parent), Some(leaf)) if !parent.as_os_str().is_empty() => {
+            normalize_path_best_effort(parent).join(leaf)
+        }
+        (Some(_), Some(leaf)) => normalize_path_best_effort(Path::new(".")).join(leaf),
         _ => normalize_path_best_effort(trimmed),
     }
 }
@@ -4082,6 +4128,9 @@ pub fn headless_export_obj(
     overwrite: bool,
 ) -> Result<Value, String> {
     let t0 = Instant::now();
+    if folder.as_os_str().is_empty() {
+        return Err("Export folder path must not be empty".to_string());
+    }
     let folder_buf = normalize_dir_target(folder);
     let folder = folder_buf.as_path();
     let raw_stem = match name.filter(|s| !s.is_empty()) {

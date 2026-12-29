@@ -577,12 +577,40 @@ class NativeDxfQaTest(unittest.TestCase):
                 self.cli("pending", "diff", gb_dxf, gb_dxf, "--policy", dup_policy)
                 self.cli("pending", "check", gb_dxf, "--rules", huge_rules)
 
-        # Explicit $DWGCODEPAGE=GB18030 with lowercase ac1015 decodes in both Rust & Python.
+        # Explicit $DWGCODEPAGE=GB18030 and lowercase $dwgcodepage decode in both Rust & Python.
         gb18030_dxf = self.root / "gb18030_cp.dxf"
         gb18030_dxf.write_bytes(raw.replace(b"ANSI_936", b"GB18030"))
+        lower_cp_dxf = self.root / "lower_cp.dxf"
+        lower_cp_dxf.write_bytes(raw.replace(b"$DWGCODEPAGE", b"$dwgcodepage"))
         for disable in ("0", "1"):
             with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
                 self.cli("passed", "check", gb18030_dxf, "--rules", gb_rules)
+                self.cli("passed", "check", lower_cp_dxf, "--rules", gb_rules)
+
+        # R16: i64 integer tag bounds in DXF AND overflow-safe 1e200 dist3d parity across Rust & Python.
+        big_int_dxf = self.root / "big_int_tag.dxf"
+        big_int_dxf.write_text(
+            "  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1027\n  9\n$INSUNITS\n 70\n4\n  0\nENDSEC\n"
+            "  0\nSECTION\n  2\nENTITIES\n  0\nLINE\n  5\n30\n  8\n0\n 62\n99999999999999999999\n"
+            " 10\n0\n 20\n0\n 11\n10\n 21\n0\n  0\nENDSEC\n  0\nEOF\n",
+            encoding="utf-8",
+        )
+        big_line_dxf = self.root / "big_dist.dxf"
+        big_line_dxf.write_text(
+            "  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1027\n  9\n$INSUNITS\n 70\n4\n  0\nENDSEC\n"
+            "  0\nSECTION\n  2\nENTITIES\n  0\nLINE\n  5\n30\n  8\n0\n"
+            " 10\n0\n 20\n0\n 11\n1e200\n 21\n0\n  0\nENDSEC\n  0\nEOF\n",
+            encoding="utf-8",
+        )
+        big_line_rules = self.root / "big_dist_rules.json"
+        big_line_rules.write_text(json.dumps({
+            "units": 4,
+            "checks": [{"kind": "endpoints", "handle": "30", "expected": [[0, 0], [0, 0]], "tolerance": 1e201}],
+        }), encoding="utf-8")
+        for disable in ("0", "1"):
+            with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                self.cli("pending", "check", big_int_dxf, "--rules", big_line_rules)
+                self.cli("passed", "check", big_line_dxf, "--rules", big_line_rules)
 
         for disable in ("0", "1"):
             with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):

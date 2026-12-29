@@ -260,7 +260,10 @@ def documents(
             return {"ok": False, "error": "action='open' requires 'path'"}
         if accore.is_dir_like_path(path):
             return {"ok": False, "error": f"Input path is a directory: {path}"}
-        p = Path(path).expanduser().resolve()
+        try:
+            p = Path(path).expanduser().resolve(strict=True)
+        except OSError:
+            return {"ok": False, "error": f"Drawing file not found: {path}"}
         if not p.is_file():
             return {"ok": False, "error": f"Drawing file not found: {p}"}
         res = rpc("open_document", {"path": str(p)}, timeout=timeout)

@@ -476,6 +476,16 @@ pub fn dispatch_tool(name: &str, raw_args: Option<&Value>) -> Value {
 
 /// Handle a single JSON-RPC 2.0 request object and return an optional JSON-RPC response.
 pub fn handle_jsonrpc_message(msg: &Value) -> Option<Value> {
+    if !msg.is_object() {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": {
+                "code": -32600,
+                "message": "Invalid Request: expected JSON object"
+            }
+        }));
+    }
     let id = msg.get("id")?.clone();
     if !(id.is_string() || id.is_number()) {
         return Some(json!({
@@ -603,8 +613,26 @@ pub fn run_mcp_stdio() -> Result<(), String> {
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
+        let msg = match serde_json::from_str::<Value>(trimmed) {
+            Ok(v) => v,
+            Err(_) => {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": {
+                            "code": -32700,
+                            "message": "Parse error"
+                        }
+                    })
+                )
+                .map_err(|e| format!("stdout write error: {e}"))?;
+                out.flush()
+                    .map_err(|e| format!("stdout flush error: {e}"))?;
+                continue;
+            }
         };
         if let Some(resp) = handle_jsonrpc_message(&msg) {
             writeln!(out, "{resp}").map_err(|e| format!("stdout write error: {e}"))?;

@@ -505,6 +505,40 @@ class OverlayTest(unittest.TestCase):
                 self.assertTrue(data["review_required"])
                 self.assertFalse(out.exists())
 
+        # Forward indirect /Length 2 0 R (object 1 references object 2 with 8000-deep array) must not SIGABRT.
+        objs_fwd = [
+            b"<< /Length 2 0 R >>\nstream\n0 0 m 100 0 l S\nendstream",
+            b"[" * 8000 + b"1" + b"]" * 8000,
+            b"<< /Type /Catalog /Pages 4 0 R >>",
+            b"<< /Type /Pages /Count 1 /Kids [5 0 R] /MediaBox [0 0 200 200] >>",
+            b"<< /Type /Page /Parent 4 0 R /Contents 1 0 R >>",
+        ]
+        raw_fwd = bytearray(b"%PDF-1.6\n")
+        offs = []
+        for idx, obj in enumerate(objs_fwd, 1):
+            offs.append(len(raw_fwd))
+            raw_fwd.extend(f"{idx} 0 obj\n".encode() + obj + b"\nendobj\n")
+        sx = len(raw_fwd)
+        raw_fwd.extend(f"xref\n0 {len(objs_fwd)+1}\n0000000000 65535 f \n".encode())
+        for off in offs:
+            raw_fwd.extend(f"{off:010d} 00000 n \n".encode())
+        raw_fwd.extend(f"trailer\n<< /Size {len(objs_fwd)+1} /Root 3 0 R >>\nstartxref\n{sx}\n%%EOF\n".encode())
+        self.gen.write_bytes(raw_fwd)
+        r_fwd = self.invoke(self.root / "out_fwd_len", pages=(2, 1))
+        self.assertEqual(r_fwd.returncode, 2, f"rc={r_fwd.returncode} stderr={r_fwd.stderr}")
+        self.assertFalse(json.loads(r_fwd.stdout)["ok"])
+
+        # ObjStm with unclosed '(' or '<' before a compressed member holding 8000-deep array must not SIGABRT.
+        for label, pad in (("objstm_paren", b"(         "), ("objstm_hex", b"<         ")):
+            with self.subTest(label=label):
+                body = b"10 10 " + pad + b"[" * 8000 + b"1" + b"]" * 8000
+                comp = zlib.compress(body)
+                objstm = f"<< /Type /ObjStm /N 1 /First 6 /Filter /FlateDecode /Length {len(comp)} >>\nstream\n".encode() + comp + b"\nendstream"
+                plot(self.gen, "1 w 20 30 m 120 30 l S", extras=[objstm])
+                r_os = self.invoke(self.root / f"out_{label}")
+                self.assertEqual(r_os.returncode, 2, f"rc={r_os.returncode} stderr={r_os.stderr}")
+                self.assertFalse(json.loads(r_os.stdout)["ok"])
+
     def test_wrapper_rejects_empty_and_dir_like_ac_tools_bin(self):
         script = self.root / "skill/scripts/pdf_overlay.py"
         script.parent.mkdir(parents=True, exist_ok=True)

@@ -381,9 +381,9 @@ fn sniff_dxf_header_encoding(bytes: &[u8]) -> (String, String) {
             break;
         };
         let val = val_line.trim();
-        if code == 0 && val == "SECTION" {
+        if code == 0 && val.eq_ignore_ascii_case("SECTION") {
             if let (Some(c2), Some(v2)) = (lines.next(), lines.next()) {
-                if c2.trim() == "2" && v2.trim() == "HEADER" {
+                if c2.trim() == "2" && v2.trim().eq_ignore_ascii_case("HEADER") {
                     in_header = true;
                 }
             }
@@ -392,15 +392,15 @@ fn sniff_dxf_header_encoding(bytes: &[u8]) -> (String, String) {
         if !in_header {
             continue;
         }
-        if code == 0 && val == "ENDSEC" {
+        if code == 0 && val.eq_ignore_ascii_case("ENDSEC") {
             break;
         }
         if code == 9 {
             current_var = Some(val.to_string());
         } else if let Some(var) = &current_var {
-            if var == "$ACADVER" && code == 1 {
+            if var.eq_ignore_ascii_case("$ACADVER") && code == 1 {
                 acadver = val.to_string();
-            } else if var == "$DWGCODEPAGE" && code == 3 {
+            } else if var.eq_ignore_ascii_case("$DWGCODEPAGE") && code == 3 {
                 codepage = val.to_string();
             }
         }
@@ -1098,10 +1098,20 @@ fn endpoint_xyz(val: &Value) -> Result<[f64; 3], String> {
 }
 
 fn dist3d(a: [f64; 3], b: [f64; 3]) -> f64 {
-    let dx = a[0] - b[0];
-    let dy = a[1] - b[1];
-    let dz = a[2] - b[2];
-    (dx * dx + dy * dy + dz * dz).sqrt()
+    let dx = (a[0] - b[0]).abs();
+    let dy = (a[1] - b[1]).abs();
+    let dz = (a[2] - b[2]).abs();
+    let m = dx.max(dy).max(dz);
+    if !m.is_finite() {
+        return f64::INFINITY;
+    }
+    if m == 0.0 {
+        return 0.0;
+    }
+    let sx = dx / m;
+    let sy = dy / m;
+    let sz = dz / m;
+    m * (sx * sx + sy * sy + sz * sz).sqrt()
 }
 
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -1113,8 +1123,8 @@ fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 }
 
 fn normalize_vec(v: [f64; 3]) -> [f64; 3] {
-    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if len == 0.0 {
+    let len = dist3d(v, [0.0, 0.0, 0.0]);
+    if !len.is_finite() || len == 0.0 {
         [0.0, 0.0, 1.0]
     } else {
         [v[0] / len, v[1] / len, v[2] / len]

@@ -1047,4 +1047,24 @@ rl.on('line', (line) => {
                 bad_env_audit = mcp_empty_bin.call_tool("photoshop_audit_psd", {"path": str(fake_psd)})
                 self.assertTrue(bad_env_audit.get("isError"), bad_env_audit)
                 self.assertIn("AC_TOOLS_BIN", bad_env_audit["structuredContent"]["error"])
+
+            # Back-to-back identical invalid JSON-RPC IDs (false / object), malformed JSON,
+            # and non-object JSON frames must always emit protocol-valid id: null responses.
+            raw_stream = "\n".join([
+                '{"jsonrpc":"2.0","id":false,"method":"ping"}',
+                '{"jsonrpc":"2.0","id":false,"method":"ping"}',
+                '{"jsonrpc":"2.0","id":{"k":1},"method":"ping"}',
+                '{"jsonrpc":"2.0","id":{"k":1},"method":"ping"}',
+                '{not-json',
+                '[{"jsonrpc":"2.0","id":1,"method":"ping"}]',
+            ]) + "\n"
+            pr_proto = subprocess.run(
+                [str(self.bin)],
+                input=raw_stream,
+                env={**os.environ, "PHOTOSHOP_MCP_UPSTREAM": str(mock_marker2), "PSMCP_VISUAL": "1"},
+                capture_output=True, text=True, timeout=10,
+            )
+            reps_proto = [json.loads(line) for line in pr_proto.stdout.splitlines() if line.strip()]
+            self.assertEqual([r["error"]["code"] for r in reps_proto], [-32600, -32600, -32600, -32600, -32700, -32600], reps_proto)
+            self.assertTrue(all(r["id"] is None for r in reps_proto), reps_proto)
             self.assertFalse(spawn_marker2.exists(), "malformed tools/call must not spawn upstream")

@@ -240,12 +240,16 @@ fn landmarks(
 ) -> Result<Vec<Value>> {
     let mut result = Vec::new();
     for (idx, entry) in entries(spec, "landmarks")?.iter().enumerate() {
-        if !entry.is_object() {
-            return Err("landmark must be a JSON object".into());
-        }
+        check_keys(entry, &["name", "reference", "candidate"], "landmark")?;
         let default = format!("landmark-{}", idx + 1);
         let name = match entry.get("name") {
-            Some(n) => n.as_str().ok_or("landmark.name must be a string")?,
+            Some(n) => {
+                let s = n.as_str().ok_or("landmark.name must be a string")?;
+                if s.is_empty() {
+                    return Err("landmark.name must be non-empty".into());
+                }
+                s
+            }
             None => &default,
         };
         let mut points = [[0.; 2]; 2];
@@ -296,7 +300,9 @@ fn compare(mut args: Options) -> Result<String> {
     let spec = if let Some(p) = &mut args.spec {
         *p = resolve(p)?;
         inputs.push(p.clone());
-        serde_json::from_slice(&read_file(p)?).map_err(|e| e.to_string())?
+        let crate::delivery_version::UniqueJson(val) =
+            serde_json::from_slice(&read_file(p)?).map_err(|e| e.to_string())?;
+        val
     } else {
         json!({})
     };

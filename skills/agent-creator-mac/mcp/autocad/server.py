@@ -380,7 +380,10 @@ def autocad_run_lisp(
 
         staged_siblings: list[str] = []
         if input_dwg:
-            src_path = Path(input_dwg).expanduser().resolve()
+            try:
+                src_path = Path(input_dwg).expanduser().resolve(strict=True)
+            except OSError:
+                return {"ok": False, "error": f"Input drawing not found: {input_dwg}"}
             if not src_path.is_file():
                 return {"ok": False, "error": f"Input drawing not found: {src_path}"}
             accore.write_file(in_local, src_path.read_bytes())
@@ -522,7 +525,10 @@ def autocad_convert(
         return {"ok": False, "error": f"Input path is a directory: {input_path}"}
     if accore.is_dir_like_path(output_path):
         return {"ok": False, "error": f"Output path is a directory: {output_path}"}
-    src = Path(input_path).expanduser().resolve()
+    try:
+        src = Path(input_path).expanduser().resolve(strict=True)
+    except OSError:
+        return {"ok": False, "error": f"Input file not found: {input_path}"}
     dst = Path(output_path).expanduser()
     dst = dst.parent.resolve() / dst.name
     if dst.is_dir():

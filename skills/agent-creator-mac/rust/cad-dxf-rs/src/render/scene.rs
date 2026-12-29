@@ -288,6 +288,79 @@ fn clip_polygon_to_rect(pts: &[Point2], rect: &ClipRect) -> Vec<Point2> {
     )
 }
 
+fn safe_outer_clip(clip: ClipRect) -> ClipRect {
+    let span = (clip.max_x - clip.min_x).max(clip.max_y - clip.min_y);
+    if !span.is_finite() {
+        return clip;
+    }
+    let pad = (span * 0.05).max(1e-6);
+    let min_x = clip.min_x - pad;
+    let max_x = clip.max_x + pad;
+    let min_y = clip.min_y - pad;
+    let max_y = clip.max_y + pad;
+    if min_x.is_finite()
+        && max_x.is_finite()
+        && min_y.is_finite()
+        && max_y.is_finite()
+        && (max_x - min_x).is_finite()
+        && (max_y - min_y).is_finite()
+    {
+        ClipRect {
+            min_x,
+            max_x,
+            min_y,
+            max_y,
+        }
+    } else {
+        clip
+    }
+}
+
+fn prescale_and_clip_polygon<F>(
+    raw_len: usize,
+    clip: ClipRect,
+    mag: f64,
+    mut map_scaled: F,
+) -> Option<Vec<Point2>>
+where
+    F: FnMut(f64, usize) -> Point2,
+{
+    let inv = 1.0 / (mag.max(1.0) * 4.0);
+    if !inv.is_finite() || inv <= 0.0 {
+        return None;
+    }
+    let mut spts = Vec::with_capacity(raw_len);
+    for idx in 0..raw_len {
+        let p = map_scaled(inv, idx);
+        if !p.is_finite() {
+            return None;
+        }
+        spts.push(p);
+    }
+    let outer = safe_outer_clip(clip);
+    let s_outer = ClipRect {
+        min_x: outer.min_x * inv,
+        max_x: outer.max_x * inv,
+        min_y: outer.min_y * inv,
+        max_y: outer.max_y * inv,
+    };
+    let clipped = clip_polygon_to_rect(&spts, &s_outer);
+    if clipped.len() < 3 {
+        return None;
+    }
+    let inv_back = 1.0 / inv;
+    let unscaled: Vec<Point2> = clipped
+        .into_iter()
+        .map(|p| Point2::new(p.x * inv_back, p.y * inv_back))
+        .filter(|p| p.is_finite())
+        .collect();
+    if unscaled.len() >= 3 {
+        Some(unscaled)
+    } else {
+        None
+    }
+}
+
 impl PrimTarget<'_> {
     fn push_polyline(&mut self, mut pl: PolylinePrim) {
         if pl.points.len() < 2 {
@@ -303,15 +376,7 @@ impl PrimTarget<'_> {
             if !clip.overlaps_points(&pl.points, 0.5) {
                 return;
             }
-            let pad = (clip.max_x - clip.min_x)
-                .max(clip.max_y - clip.min_y)
-                .max(1e-6);
-            let outer = ClipRect {
-                min_x: clip.min_x - pad,
-                max_x: clip.max_x + pad,
-                min_y: clip.min_y - pad,
-                max_y: clip.max_y + pad,
-            };
+            let outer = safe_outer_clip(clip);
             if pl
                 .points
                 .iter()
@@ -348,15 +413,7 @@ impl PrimTarget<'_> {
             if !any_hit {
                 return;
             }
-            let pad = (clip.max_x - clip.min_x)
-                .max(clip.max_y - clip.min_y)
-                .max(1e-6);
-            let outer = ClipRect {
-                min_x: clip.min_x - pad,
-                max_x: clip.max_x + pad,
-                min_y: clip.min_y - pad,
-                max_y: clip.max_y + pad,
-            };
+            let outer = safe_outer_clip(clip);
             let needs_clip = poly.loops.iter().any(|lp| {
                 lp.iter()
                     .any(|p| !outer.overlaps_bounds(p.x, p.y, p.x, p.y, 0.0))
@@ -386,7 +443,8 @@ impl PrimTarget<'_> {
             return;
         }
         if let Some(clip) = self.clip_cull {
-            if !clip.overlaps_bounds(pt.pos.x, pt.pos.y, pt.pos.x, pt.pos.y, 1.0) {
+            let outer = safe_outer_clip(clip);
+            if !outer.overlaps_bounds(pt.pos.x, pt.pos.y, pt.pos.x, pt.pos.y, 0.0) {
                 return;
             }
         }
@@ -397,9 +455,13 @@ impl PrimTarget<'_> {
     }
 
     fn push_text(&mut self, txt: TextPrim) {
+        let line_step = txt.height * 1.35;
+        let block_span = line_step * txt.lines.len().max(1) as f64;
         if !txt.pos.is_finite()
             || !txt.height.is_finite()
             || txt.height <= 0.0
+            || !line_step.is_finite()
+            || !block_span.is_finite()
             || !txt.rotation_rad.is_finite()
             || !txt.width_factor.is_finite()
             || txt.fitted_width.is_some_and(|w| !w.is_finite())
@@ -411,6 +473,13 @@ impl PrimTarget<'_> {
             return;
         }
         if let Some(clip) = self.clip_cull {
+            let outer = safe_outer_clip(clip);
+            if !(txt.pos.x - clip.min_x).is_finite()
+                || !(clip.max_y - txt.pos.y).is_finite()
+                || !outer.overlaps_bounds(txt.pos.x, txt.pos.y, txt.pos.x, txt.pos.y, 0.0)
+            {
+                return;
+            }
             let margin = txt.height.abs().max(2.0);
             if !clip.overlaps_points(&corners, margin) {
                 return;
@@ -901,14 +970,12 @@ fn emit_entity(
                         let sz = Point2::new(z_vec.x * inv, z_vec.y * inv);
                         let sp0 = apply_pt3(sxf, sz, *start);
                         let sp1 = apply_pt3(sxf, sz, *end);
-                        let pad = (clip.max_x - clip.min_x)
-                            .max(clip.max_y - clip.min_y)
-                            .max(1e-6);
+                        let outer = safe_outer_clip(clip);
                         let s_outer = ClipRect {
-                            min_x: (clip.min_x - pad) * inv,
-                            max_x: (clip.max_x + pad) * inv,
-                            min_y: (clip.min_y - pad) * inv,
-                            max_y: (clip.max_y + pad) * inv,
+                            min_x: outer.min_x * inv,
+                            max_x: outer.max_x * inv,
+                            min_y: outer.min_y * inv,
+                            max_y: outer.max_y * inv,
                         };
                         if let Some([c0, c1]) = s_outer.trim_segment(sp0, sp1) {
                             let inv_back = 1.0 / inv;
@@ -1183,6 +1250,12 @@ fn emit_entity(
             if points.len() < 3 {
                 return;
             }
+            let raw_ordered: Vec<Point3> = if !is_3dface && points.len() >= 4 {
+                // DXF SOLID/TRACE bow-tie order -> perimeter (0, 1, 3, 2)
+                vec![points[0], points[1], points[3], points[2]]
+            } else {
+                points.clone()
+            };
             let map_solid_pt = |p: Point3| -> Point2 {
                 if *is_3dface {
                     apply_pt3(xform, z_vec, p)
@@ -1190,18 +1263,45 @@ fn emit_entity(
                     ocs_tf.project_point(ocs_z, p)
                 }
             };
-            let ordered: Vec<Point2> = if !is_3dface && points.len() >= 4 {
-                // DXF SOLID/TRACE bow-tie order -> perimeter (0, 1, 3, 2)
-                vec![
-                    map_solid_pt(points[0]),
-                    map_solid_pt(points[1]),
-                    map_solid_pt(points[3]),
-                    map_solid_pt(points[2]),
-                ]
+            let ordered: Vec<Point2> = raw_ordered.iter().map(|&p| map_solid_pt(p)).collect();
+            let pts: Vec<Point2> = if ordered.iter().all(|p| p.is_finite()) {
+                ordered
+            } else if raw_ordered.iter().all(|p| p.is_finite()) {
+                if let Some(clip) = target.clip_cull {
+                    let (tf, zv) = if *is_3dface {
+                        (xform, z_vec)
+                    } else {
+                        (ocs_tf, ocs_z)
+                    };
+                    prescale_and_clip_polygon(
+                        raw_ordered.len(),
+                        clip,
+                        tf.scale_approx(),
+                        |inv, idx| {
+                            let s_tf = Transform2D {
+                                a: tf.a * inv,
+                                b: tf.b * inv,
+                                c: tf.c * inv,
+                                d: tf.d * inv,
+                                tx: tf.tx * inv,
+                                ty: tf.ty * inv,
+                            };
+                            let s_z = Point2::new(zv.x * inv, zv.y * inv);
+                            if *is_3dface {
+                                apply_pt3(s_tf, s_z, raw_ordered[idx])
+                            } else {
+                                s_tf.project_point(s_z, raw_ordered[idx])
+                            }
+                        },
+                    )
+                    .unwrap_or_default()
+                } else {
+                    expansion.partial(ent, "coordinates overflowed f64 projection");
+                    Vec::new()
+                }
             } else {
-                points.iter().map(|&p| map_solid_pt(p)).collect()
+                ordered.into_iter().filter(|p| p.is_finite()).collect()
             };
-            let pts: Vec<Point2> = ordered.into_iter().filter(|p| p.is_finite()).collect();
             if pts.len() >= 3 {
                 if *is_3dface {
                     target.push_polyline(PolylinePrim {
@@ -1232,17 +1332,53 @@ fn emit_entity(
             if boundaries.is_empty() {
                 expansion.partial(ent, "no renderable boundary");
             }
+            let map_ocs_loop = |raw_loop: Vec<Point2>,
+                                expansion: &mut Expansion,
+                                clip_opt: Option<ClipRect>|
+             -> Option<Vec<Point2>> {
+                if raw_loop.len() < 2 {
+                    return None;
+                }
+                let mapped: Vec<Point2> = raw_loop.iter().map(|&p| ocs_tf.apply(p)).collect();
+                if mapped.iter().all(|p| p.is_finite()) {
+                    return Some(mapped);
+                }
+                if raw_loop.iter().all(|p| p.is_finite()) {
+                    if let Some(clip) = clip_opt {
+                        return prescale_and_clip_polygon(
+                            raw_loop.len(),
+                            clip,
+                            ocs_tf.scale_approx(),
+                            |inv, idx| {
+                                let s_tf = Transform2D {
+                                    a: ocs_tf.a * inv,
+                                    b: ocs_tf.b * inv,
+                                    c: ocs_tf.c * inv,
+                                    d: ocs_tf.d * inv,
+                                    tx: ocs_tf.tx * inv,
+                                    ty: ocs_tf.ty * inv,
+                                };
+                                s_tf.apply(raw_loop[idx])
+                            },
+                        );
+                    }
+                    expansion.partial(ent, "coordinates overflowed f64 projection");
+                    return None;
+                }
+                let finite: Vec<Point2> = mapped.into_iter().filter(|p| p.is_finite()).collect();
+                (finite.len() >= 2).then_some(finite)
+            };
             let mut loops: Vec<Vec<Point2>> = Vec::new();
             for b in boundaries {
-                let mut pts = Vec::new();
                 match b {
                     HatchBoundary::Polyline { vertices, closed } => {
                         if vertices.len() < 2 {
                             continue;
                         }
+                        let mut raw_pts = Vec::new();
                         let n = vertices.len();
                         let seg_count = if *closed { n } else { n - 1 };
-                        pts.push(ocs_tf.apply(Point2::new(vertices[0].x, vertices[0].y)));
+                        raw_pts.push(Point2::new(vertices[0].x, vertices[0].y));
                         for i in 0..seg_count {
                             let v1 = vertices[i];
                             let v2 = vertices[(i + 1) % n];
@@ -1253,28 +1389,26 @@ fn emit_entity(
                                 v1.bulge,
                                 &mut seg,
                             );
-                            pts.extend(seg.into_iter().map(|p| ocs_tf.apply(p)));
+                            raw_pts.extend(seg);
+                        }
+                        if let Some(mapped) = map_ocs_loop(raw_pts, expansion, target.clip_cull) {
+                            loops.push(mapped);
                         }
                     }
                     HatchBoundary::Edges(edges) => {
                         let pt_dist =
                             |a: Point2, b: Point2| -> f64 { (a.x - b.x).hypot(a.y - b.y) };
-                        let mut segs: Vec<Vec<Point2>> = Vec::with_capacity(edges.len());
+                        let mut raw_segs: Vec<Vec<Point2>> = Vec::with_capacity(edges.len());
                         for edge in edges {
                             let seg: Vec<Point2> = match edge {
-                                HatchEdge::Line { start, end } => {
-                                    vec![ocs_tf.apply(*start), ocs_tf.apply(*end)]
-                                }
+                                HatchEdge::Line { start, end } => vec![*start, *end],
                                 HatchEdge::Arc {
                                     center,
                                     radius,
                                     start_deg,
                                     end_deg,
                                     ccw,
-                                } => tessellate_arc(*center, *radius, *start_deg, *end_deg, *ccw)
-                                    .into_iter()
-                                    .map(|p| ocs_tf.apply(p))
-                                    .collect(),
+                                } => tessellate_arc(*center, *radius, *start_deg, *end_deg, *ccw),
                                 HatchEdge::Ellipse {
                                     center,
                                     major,
@@ -1289,10 +1423,7 @@ fn emit_entity(
                                     hatch_parameter(*start_deg, *ratio),
                                     hatch_parameter(*end_deg, *ratio),
                                     *ccw,
-                                )
-                                .into_iter()
-                                .map(|p| ocs_tf.apply(p))
-                                .collect(),
+                                ),
                                 HatchEdge::Spline {
                                     degree,
                                     knots,
@@ -1306,69 +1437,121 @@ fn emit_entity(
                                     weights,
                                     fit_points,
                                     false,
-                                )
-                                .into_iter()
-                                .map(|p| ocs_tf.apply(p))
-                                .collect(),
+                                ),
                             }
                             .into_iter()
                             .filter(|p| p.is_finite())
                             .collect();
-                            if !seg.is_empty() {
-                                segs.push(seg);
+                            if seg.len() >= 2 {
+                                raw_segs.push(seg);
                             }
                         }
-                        if segs.len() >= 2 {
-                            let s0_first = segs[0][0];
-                            let s0_last = *segs[0].last().unwrap();
-                            let s1_first = segs[1][0];
-                            let s1_last = *segs[1].last().unwrap();
-                            let d_end = pt_dist(s0_last, s1_first).min(pt_dist(s0_last, s1_last));
-                            let d_start =
-                                pt_dist(s0_first, s1_first).min(pt_dist(s0_first, s1_last));
-                            if d_start + 1e-6 < d_end {
-                                segs[0].reverse();
-                            }
+                        if raw_segs.is_empty() {
+                            continue;
                         }
-                        for seg_idx in 0..segs.len() {
-                            let mut seg = segs[seg_idx].clone();
-                            if let Some(&cur_end) = pts.last() {
-                                let d_first = pt_dist(cur_end, seg[0]);
-                                let d_last = pt_dist(cur_end, *seg.last().unwrap());
-                                if d_first.min(d_last) > 1e-3 && pts.len() >= 2 {
-                                    // Disconnected sub-loop inside a single EdgePath:
-                                    // flush current loop and start a fresh sub-loop.
-                                    loops.push(std::mem::take(&mut pts));
-                                    if let Some(next_seg) = segs.get(seg_idx + 1) {
-                                        let s0_first = seg[0];
-                                        let s0_last = *seg.last().unwrap();
-                                        let s1_first = next_seg[0];
-                                        let s1_last = *next_seg.last().unwrap();
-                                        let d_end = pt_dist(s0_last, s1_first)
-                                            .min(pt_dist(s0_last, s1_last));
-                                        let d_start = pt_dist(s0_first, s1_first)
-                                            .min(pt_dist(s0_first, s1_last));
-                                        if d_start + 1e-6 < d_end {
-                                            seg.reverse();
-                                        }
-                                    }
-                                    pts.extend(seg);
-                                } else {
-                                    if d_last + 1e-9 < d_first {
-                                        seg.reverse();
-                                    }
-                                    let start_idx = usize::from(pt_dist(cur_end, seg[0]) <= 1e-6);
-                                    pts.extend_from_slice(&seg[start_idx..]);
-                                }
+                        // Compute scale-relative join tolerance from boundary extent so both
+                        // small-scale (meter/km) disconnected loops and large-scale CAD loops
+                        // chain accurately without spurious bridge segments.
+                        let mut bb = BBox2D::default();
+                        for seg in &raw_segs {
+                            bb.expand_iter(seg.iter().copied());
+                        }
+                        let extent = if bb.has_data {
+                            let sx = bb.max_x - bb.min_x;
+                            let sy = bb.max_y - bb.min_y;
+                            if sx.is_finite() && sy.is_finite() {
+                                sx.max(sy)
                             } else {
-                                pts.extend(seg);
+                                f64::MAX
+                            }
+                        } else {
+                            0.0
+                        };
+                        let join_tol = if extent.is_finite() && extent > 0.0 {
+                            (extent * 1e-5).clamp(1e-12, 1e-3)
+                        } else {
+                            1e-6
+                        };
+                        let dedup_tol = (join_tol * 1e-3).max(1e-12);
+
+                        let mut used = vec![false; raw_segs.len()];
+                        let mut raw_loops: Vec<Vec<Point2>> = Vec::new();
+                        for start_idx in 0..raw_segs.len() {
+                            if used[start_idx] {
+                                continue;
+                            }
+                            used[start_idx] = true;
+                            let mut cur = raw_segs[start_idx].clone();
+                            // Repeatedly attach matching unused edges to tail (or head) of `cur`,
+                            // handling reversed edges and out-of-order edge lists cleanly.
+                            loop {
+                                let cur_start = cur[0];
+                                let cur_end = *cur.last().unwrap();
+                                if cur.len() >= 3 && pt_dist(cur_start, cur_end) <= join_tol {
+                                    break;
+                                }
+                                let mut best: Option<(usize, bool, bool, f64)> = None;
+                                // (seg_idx, attach_to_head, reverse_seg, dist)
+                                for (cand_idx, cand) in raw_segs.iter().enumerate() {
+                                    if used[cand_idx] {
+                                        continue;
+                                    }
+                                    let cf = cand[0];
+                                    let cl = *cand.last().unwrap();
+                                    let d_tf = pt_dist(cur_end, cf);
+                                    if d_tf <= join_tol && best.is_none_or(|b| d_tf < b.3) {
+                                        best = Some((cand_idx, false, false, d_tf));
+                                    }
+                                    let d_tl = pt_dist(cur_end, cl);
+                                    if d_tl <= join_tol && best.is_none_or(|b| d_tl < b.3) {
+                                        best = Some((cand_idx, false, true, d_tl));
+                                    }
+                                    let d_hl = pt_dist(cur_start, cl);
+                                    if d_hl <= join_tol && best.is_none_or(|b| d_hl < b.3) {
+                                        best = Some((cand_idx, true, false, d_hl));
+                                    }
+                                    let d_hf = pt_dist(cur_start, cf);
+                                    if d_hf <= join_tol && best.is_none_or(|b| d_hf < b.3) {
+                                        best = Some((cand_idx, true, true, d_hf));
+                                    }
+                                    if best.is_some_and(|b| b.3 <= dedup_tol) {
+                                        break;
+                                    }
+                                }
+                                let Some((cand_idx, attach_head, reverse_seg, _)) = best else {
+                                    break;
+                                };
+                                used[cand_idx] = true;
+                                let mut seg = raw_segs[cand_idx].clone();
+                                if reverse_seg {
+                                    seg.reverse();
+                                }
+                                if attach_head {
+                                    let drop_last = usize::from(
+                                        pt_dist(*seg.last().unwrap(), cur[0]) <= join_tol,
+                                    );
+                                    let mut merged = Vec::with_capacity(seg.len() + cur.len());
+                                    merged.extend_from_slice(&seg[..seg.len() - drop_last]);
+                                    merged.extend_from_slice(&cur);
+                                    cur = merged;
+                                } else {
+                                    let drop_first = usize::from(
+                                        pt_dist(*cur.last().unwrap(), seg[0]) <= join_tol,
+                                    );
+                                    cur.extend_from_slice(&seg[drop_first..]);
+                                }
+                            }
+                            if cur.len() >= 2 {
+                                raw_loops.push(cur);
+                            }
+                        }
+                        for raw_lp in raw_loops {
+                            if let Some(mapped) = map_ocs_loop(raw_lp, expansion, target.clip_cull)
+                            {
+                                loops.push(mapped);
                             }
                         }
                     }
-                }
-                pts.retain(|p| p.is_finite());
-                if pts.len() >= 2 {
-                    loops.push(pts);
                 }
             }
             if !loops.is_empty() {

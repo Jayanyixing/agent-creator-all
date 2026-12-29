@@ -744,9 +744,29 @@ pub fn run_mcp_stdio(cfg: McpConfig) -> Result<(), String> {
     let reader = thread::spawn(move || -> Result<(), String> {
         for line_res in io::stdin().lock().lines() {
             let line = line_res.map_err(|e| format!("stdin read error: {e}"))?;
-            let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
                 continue;
+            }
+            let msg = match serde_json::from_str::<Value>(trimmed) {
+                Ok(v) => v,
+                Err(_) => {
+                    write_response(&json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": {"code": -32700, "message": "Parse error"}
+                    }))?;
+                    continue;
+                }
             };
+            if !msg.is_object() {
+                write_response(&json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {"code": -32600, "message": "Invalid Request: expected JSON object"}
+                }))?;
+                continue;
+            }
             let method = msg.get("method").and_then(Value::as_str);
             if method == Some("notifications/cancelled") && msg.get("id").is_none() {
                 if let Some(id) = msg.pointer("/params/requestId") {
@@ -758,6 +778,14 @@ pub fn run_mcp_stdio(cfg: McpConfig) -> Result<(), String> {
             }
             let cancelled = Arc::new(AtomicBool::new(false));
             if let Some(id) = msg.get("id") {
+                if !(id.is_string() || id.is_number()) {
+                    write_response(&json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": {"code": -32600, "message": "Invalid Request: id must be a string or number"}
+                    }))?;
+                    continue;
+                }
                 let mut pending = requests.lock().unwrap();
                 if let std::collections::hash_map::Entry::Vacant(entry) =
                     pending.entry(id.to_string())

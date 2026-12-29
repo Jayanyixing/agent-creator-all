@@ -662,6 +662,54 @@ def _in_blender(root):
         render(main_blend, "-o", linked_png, "--engine", "BLENDER_EEVEE", "--samples", 1, "--width", 64)
     check.assertEqual(linked_png.read_bytes(), orig_bytes)
 
+    # R16: --save-blend must refuse overwriting linked library .blend via APFS case or NFD/NFC alias.
+    lib_orig_bytes = lib_blend.read_bytes()
+    with check.assertRaisesRegex(ValueError, "linked library"):
+        render(main_blend, "--save-blend", sublib / "VSE_LIB.BLEND")
+    check.assertEqual(lib_blend.read_bytes(), lib_orig_bytes)
+
+    cafe_lib = sublib / "caf\u00e9_lib.blend"
+    shutil.copyfile(lib_blend, cafe_lib)
+    cafe_lib_orig = cafe_lib.read_bytes()
+    bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
+    with bpy.data.libraries.load(str(cafe_lib), link=True) as (_df, _dt):
+        _dt.scenes = ["LinkedVseScene"]
+    cafe_main = root / "cafe_main.blend"
+    bpy.ops.wm.save_as_mainfile(filepath=str(cafe_main))
+    with check.assertRaisesRegex(ValueError, "linked library"):
+        render(cafe_main, "--save-blend", sublib / "cafe\u0301_lib.blend")
+    check.assertEqual(cafe_lib.read_bytes(), cafe_lib_orig)
+
+    # R16: SEQUENCE / TILED (UDIM) / MovieClip NFC-vs-NFD sibling frames must be protected on APFS.
+    nfc_dir = root / "nfc_seq"
+    nfc_dir.mkdir()
+    seq1 = nfc_dir / "caf\u00e9_0001.png"
+    seq2 = nfc_dir / "cafe\u0301_0002.png"
+    shutil.copyfile(texture, seq1)
+    shutil.copyfile(texture, seq2)
+    bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
+    bpy.ops.mesh.primitive_cube_add(size=1)
+    mat_seq = bpy.data.materials.new("SeqMat")
+    mat_seq.use_nodes = True
+    tex_node = mat_seq.node_tree.nodes.new("ShaderNodeTexImage")
+    im_seq = bpy.data.images.load(str(seq1))
+    im_seq.source = "SEQUENCE"
+    tex_node.image = im_seq
+    bpy.context.object.data.materials.append(mat_seq)
+    seq_blend = root / "nfc_seq.blend"
+    bpy.ops.wm.save_as_mainfile(filepath=str(seq_blend))
+    with check.assertRaisesRegex(ValueError, "external image"):
+        render(seq_blend, "-o", seq2, "--engine", "BLENDER_EEVEE", "--samples", 1, "--width", 32, "--height", 32)
+    check.assertEqual(seq2.read_bytes(), orig_bytes)
+
+    # R16: invalid samples / fov / degenerate eye==target must fail upfront with ValueError.
+    with check.assertRaisesRegex(ValueError, "samples"):
+        render(seq_blend, "-o", root / "bad_s.png", "--samples", 0, "--width", 32)
+    with check.assertRaisesRegex(ValueError, "FOV"):
+        render(seq_blend, "-o", root / "bad_fov.png", "--fov", 0, "--eye", "1,0,0", "--target", "0,0,0", "--samples", 1, "--width", 32)
+    with check.assertRaisesRegex(ValueError, "distinct"):
+        render(seq_blend, "-o", root / "bad_eye.png", "--eye", "1,2,3", "--target", "1,2,3", "--samples", 1, "--width", 32)
+
     print("HANDOFF_OK")
 
 

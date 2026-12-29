@@ -126,19 +126,39 @@ def _page(target_layout, pad_frac=0.015):
 
 
 def _display_stroke(svg: str, stroke_px: float, display_px: float) -> str:
-    """Scale every stroke width so the thinnest reads as `stroke_px` on screen."""
-    m = re.search(r'viewBox="0 0 ([\d.]+)', svg)
-    widths = [float(w) for w in re.findall(r"stroke-width:\s*([\d.]+)", svg)]
-    if not m or not widths:
+    """Scale every stroke width inside style=\"...\" so the thinnest reads as `stroke_px` on screen."""
+    import math
+    if not (math.isfinite(stroke_px) and stroke_px > 0 and math.isfinite(display_px) and display_px > 0):
         return svg
-    positive = [w for w in widths if w > 0]
+    m = re.search(r'viewBox="0 0 ([\d.]+)', svg)
+    if not m:
+        return svg
+    vb_w = float(m.group(1))
+    if not (math.isfinite(vb_w) and vb_w > 0):
+        return svg
+    style_re = re.compile(r'style="([^"]*)"')
+    sw_re = re.compile(r"stroke-width:\s*([\d.]+)")
+    positive = []
+    for style_m in style_re.finditer(svg):
+        for sw_m in sw_re.finditer(style_m.group(1)):
+            w = float(sw_m.group(1))
+            if math.isfinite(w) and w > 0:
+                positive.append(w)
     if not positive:
         return svg
     thinnest = min(positive)
-    factor = (stroke_px * float(m.group(1)) / display_px) / thinnest
-    return re.sub(r"stroke-width:\s*([\d.]+)",
-                  lambda mm: f"stroke-width: {float(mm.group(1)) * factor:.8f}",
-                  svg)
+    factor = (stroke_px * vb_w / display_px) / thinnest
+    if not (math.isfinite(factor) and factor > 0):
+        return svg
+
+    def _replace_style(sm):
+        def _replace_sw(mm):
+            scaled = float(mm.group(1)) * factor
+            safe = max(scaled, 1e-8) if math.isfinite(scaled) else max(vb_w, 1e-8)
+            return f"stroke-width: {safe:.8f}"
+        return f'style="{sw_re.sub(_replace_sw, sm.group(1))}"'
+
+    return style_re.sub(_replace_style, svg)
 
 
 def _atomic_write_text(out: Path, text: str) -> None:

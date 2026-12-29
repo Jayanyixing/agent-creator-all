@@ -30,13 +30,17 @@ fn rasterize_primitives<F>(
     for poly in polygons {
         let mut pb = PathBuilder::new();
         for lp in &poly.loops {
-            if lp.len() < 3 {
+            let mapped: Vec<(f32, f32)> = lp
+                .iter()
+                .map(|&pt| map_pt(pt))
+                .filter(|(x, y)| x.is_finite() && y.is_finite())
+                .collect();
+            if mapped.len() < 3 {
                 continue;
             }
-            let (x0, y0) = map_pt(lp[0]);
+            let (x0, y0) = mapped[0];
             pb.move_to(x0, y0);
-            for pt in &lp[1..] {
-                let (x, y) = map_pt(*pt);
+            for &(x, y) in &mapped[1..] {
                 pb.line_to(x, y);
             }
             pb.close();
@@ -57,14 +61,19 @@ fn rasterize_primitives<F>(
 
     // 2. Linework polylines (LINE, LWPOLYLINE, POLYLINE, CIRCLE, ARC, ELLIPSE, SPLINE, etc.)
     for pl in polylines {
-        if pl.points.len() < 2 {
+        let mapped: Vec<(f32, f32)> = pl
+            .points
+            .iter()
+            .map(|&pt| map_pt(pt))
+            .filter(|(x, y)| x.is_finite() && y.is_finite())
+            .collect();
+        if mapped.len() < 2 {
             continue;
         }
         let mut pb = PathBuilder::new();
-        let (x0, y0) = map_pt(pl.points[0]);
+        let (x0, y0) = mapped[0];
         pb.move_to(x0, y0);
-        for pt in &pl.points[1..] {
-            let (x, y) = map_pt(*pt);
+        for &(x, y) in &mapped[1..] {
             pb.line_to(x, y);
         }
         if pl.closed {
@@ -89,6 +98,9 @@ fn rasterize_primitives<F>(
     // 3. Points (small crisp cross markers)
     for pt in points {
         let (x, y) = map_pt(pt.pos);
+        if !x.is_finite() || !y.is_finite() {
+            continue;
+        }
         let mut pb = PathBuilder::new();
         pb.move_to(x - mark_r, y);
         pb.line_to(x + mark_r, y);
@@ -110,6 +122,9 @@ fn rasterize_primitives<F>(
     for txt in texts {
         let (px, py) = map_pt(txt.pos);
         let h_px = (txt.height * scale) as f32;
+        if !px.is_finite() || !py.is_finite() || !h_px.is_finite() || h_px <= 0.0 {
+            continue;
+        }
         draw_text_pixmap(
             pixmap,
             &txt.lines,

@@ -351,6 +351,31 @@ def _in_blender(root):
     with check.assertRaisesRegex(ValueError, "excluded from active view layer"):
         probe["run"](dict(out=root / "excl_local_coll", render=False, objects=["Cube"]))
 
+    # 4. R16: section_probe.py must resolve by name_full and reject ambiguous bare name on duplicate linked meshes.
+    sec = runpy.run_path(str(WORK / "section_probe.py"))
+    lib2_blend = root / "lib2.blend"
+    lib2_blend.write_bytes(lib_blend.read_bytes())
+    with bpy.data.libraries.load(str(lib2_blend), link=True) as (_df2, dt2):
+        dt2.objects = ["Cube"]
+    linked_cube2 = dt2.objects[0]
+    sc.collection.objects.link(linked_cube2)
+    bpy.context.view_layer.update()
+    with check.assertRaisesRegex(ValueError, "Ambiguous object name"):
+        sec["measure"](sec["parse"](["--object", "Cube", "--center", "0", "0", "--radii", "0.1", "0.2", "0.3", "--samples", "4"]))
+    rep_sec = sec["measure"](sec["parse"](["--object", linked_cube2.name_full, "--center", "0", "0", "--radii", "0.1", "0.2", "0.3", "--samples", "4"]))
+    check.assertTrue(rep_sec["ok"])
+
+    # 5. R16: scene_probe.py --landmarks on a FIFO must fail immediately without hanging.
+    fifo = root / "lm.fifo"
+    os.mkfifo(fifo)
+    old_argv = sys.argv[:]
+    try:
+        sys.argv = ["scene_probe.py", "--", "--out", str(root / "fifo_out"), "--landmarks", str(fifo)]
+        with check.assertRaisesRegex(ValueError, "regular file"):
+            probe["cli"]()
+    finally:
+        sys.argv = old_argv
+
     print("PROBE_OK")
 
 
