@@ -24,6 +24,8 @@
 
 ### 客户端处理与兼容方式
 
+- `furnish_room` 按毫米检验房间跨度，单边最多 1 公里。距离原点远的正常房间可用。JavaScriptCore 的单次求值默认限时 30 秒，显式配置 `SKETCHUP_MCP_TIMEOUT` 时使用该值（1 至 3600 秒）。超时后会丢弃计算上下文。若此前已发送写入命令，先查模型状态再决定下一步。
+- `plan_symbols` 和 `elevation_symbols` 先生成并校验最长边不超过 1400 像素的预览，再成套写出 JSON 和 DXF。两份输出放在同一卷可确保跨目录重命名可用。`export_for_render` 的目标目录必须是绝对路径，文件名只写单个名称。`export_web_walk` 请选真实目录，目标目录本身不能是符号链接。
 - 原生程序内置工具定义和桥接资产。Rust 负责 TCP、参数校验、标签、输出与回滚。室内算量、模型与设计检查、家具布置及平立面符号复用 [SketchUp MCP 的 MIT 计算规则](../mcp/sketchup/assets/LICENSE)，在进程内用系统 JavaScriptCore 按需计算，无需 Node 服务或网络下载。
 - 显式设 `SKETCHUP_MCP_NATIVE_BRIDGE=1` 强制原生。仅设置 `SKETCHUP_MCP_UPSTREAM` 才启用旧 Node 代理。两种模式均可设 `SKETCHUP_MCP_ENHANCED=0` 只使用基础接口。设置 `SKETCHUP_MCP_RUN_RUBY=0` 时不暴露 `run_ruby`，需要执行 Ruby 的增强操作也会报告不可用。
 - 本机 release 版从启动到列出 60 个工具的 11 轮中位数从 195.2 ms 降至 13.9 ms。测试使用独立随机端口模拟桥，未计真实模型计算耗时。

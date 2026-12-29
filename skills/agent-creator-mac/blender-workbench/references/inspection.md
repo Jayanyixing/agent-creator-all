@@ -68,7 +68,7 @@ Probe pixels use a top-left origin and continuous image-edge coordinates, `x=ndc
 
 ## Compare a reference and a render
 
-Use `ac-tools img-compare` directly or the Python 3 wrapper with the same arguments. The wrapper looks for an executable in `AC_TOOLS_BIN`, then `~/.local/bin/ac-tools`, then `rust/ac-tools/dist/ac-tools` under the parent skill. It needs only the Python standard library. The native command reads PNG, JPEG, BMP, GIF, TIFF and WebP. Each source and the fitted comparison canvas must fit within 100 million pixels.
+Use `ac-tools img-compare` directly or the Python 3 wrapper with the same arguments. The wrapper looks for an executable in `AC_TOOLS_BIN`, then `~/.local/bin/ac-tools`, then `rust/ac-tools/dist/ac-tools` under the parent skill. It needs only the Python standard library. The native command reads PNG, JPEG, BMP, GIF, TIFF and WebP. Each source, external mask and actual output canvas must be at most 65,535 pixels per side and 100 million pixels in area. For a comparison of width W and height H, the overlay measures W × (H + 24) and the contact sheet measures (2W + 8) × (H + 48). Both must fit independently, including when no resize is requested. These checks run before full image decoding. A larger candidate can use `--fit reference` when it meets the source limits and both outputs at reference size fit. The per-image decoder budget is 1 GiB to accommodate 16-bit RGBA inputs. Actual memory use depends on the input, masks and parallel processing.
 
 ```sh
 python3 "$WORKBENCH/scripts/compare.py" \
@@ -102,7 +102,7 @@ Different image dimensions require an explicit `--fit pad` or `--fit reference`.
 
 `--align bbox` additionally fits the candidate foreground bounding box using **uniform scale and translation**. The report retains `raw` statistics and adds `aligned` statistics plus the affine transform. Raw means before bbox alignment, but after any explicit dimension fitting. This removes framing/scale discrepancies; it does not calibrate a camera or prove perspective agreement. Keep the reference and evaluation settings fixed across model revisions.
 
-The contour distance pools nearest Euclidean distances in both directions, with each boundary pixel counted once per side. The mean and interpolated 95th percentile are in comparison-canvas pixels.
+The contour distance pools nearest Euclidean distances in both directions, with each boundary pixel counted once per side. The mean and interpolated 95th percentile are in comparison-canvas pixels. The percentile uses a double-precision rank of 0.95 × (sample count − 1) and linear interpolation between adjacent ordered distances.
 
 Each successful comparison emits strict JSON to stdout and writes:
 
@@ -112,9 +112,9 @@ Each successful comparison emits strict JSON to stdout and writes:
 
 Inspect the visual evidence before trusting numbers. Empty masks are explicit diagnostics, never a perfect match: both-empty IoU and unavailable contour distances are `null`. Metrics are affected by segmentation, lighting, occlusion, camera and resolution. A good silhouette score does not establish materials, hidden geometry or full 3D fidelity. Use a second view or a geometry check only when it addresses a concrete remaining uncertainty.
 
-Prefer a fresh output directory for every revision. The probe rejects an existing directory unless `overwrite:true`/`--overwrite`; comparison rejects existing named artifacts unless `--overwrite`. Explicit overwrite replaces matching artifacts and can leave older unrelated files, so a fresh directory provides cleaner evidence. The comparator additionally rejects output paths, including hard links, that would replace any input image, mask or spec. Input images are read only.
+Prefer a fresh output directory for every revision. The probe rejects an existing directory unless `overwrite:true`/`--overwrite`; comparison rejects existing named artifacts unless `--overwrite`. Explicit overwrite replaces matching artifacts and can leave older unrelated files, so a fresh directory provides cleaner evidence. The comparator additionally rejects output paths, including hard links, that would replace any input image, mask or spec. Input images are read only. The output directory itself must be a real directory or a new path. A trailing slash does not allow a directory symlink. A path ending in `..` is invalid, and directories traversed before `..` must already exist.
 
-For argument discovery, use `python3 "$WORKBENCH/scripts/compare.py" --help` or `"$BLENDER" -b --python-exit-code 1 --python "$WORKBENCH/scripts/scene_probe.py" -- --help`. Keep `--python-exit-code 1` before Blender's `--python` so a script failure produces a failing shell exit status. Invalid arguments and comparison errors exit 2 with JSON on stderr.
+Use an explicit equals sign for filenames that resemble options, for example `--reference=--draft.png` or `--out=-h`. For argument discovery, use `python3 "$WORKBENCH/scripts/compare.py" --help` or `"$BLENDER" -b --python-exit-code 1 --python "$WORKBENCH/scripts/scene_probe.py" -- --help`. Keep `--python-exit-code 1` before Blender's `--python` so a script failure produces a failing shell exit status. Invalid arguments and comparison errors exit 2 with JSON on stderr.
 
 ## Primary references
 

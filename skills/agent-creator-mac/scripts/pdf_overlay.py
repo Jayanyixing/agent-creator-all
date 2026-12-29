@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run the native PDF overlay CLI without loading Python PDF packages."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -7,19 +8,21 @@ import sys
 
 
 def main(argv):
-    override = os.environ.get("AC_TOOLS_BIN")
-    candidates = ([Path(override).expanduser()] if override else []) + [
-        Path.home() / ".local/bin/ac-tools",
-        Path(__file__).resolve().parents[1] / "rust/ac-tools/dist/ac-tools",
-    ]
-    for executable in candidates:
-        if executable.is_file() and os.access(executable, os.X_OK):
-            try:
+    try:
+        override = os.environ.get("AC_TOOLS_BIN")
+        candidates = [Path(override).expanduser()] if override is not None else [
+            Path.home() / ".local/bin/ac-tools",
+            Path(__file__).resolve().parents[1] / "rust/ac-tools/dist/ac-tools",
+        ]
+        for executable in candidates:
+            if executable.is_file() and os.access(executable, os.X_OK):
                 return subprocess.run([str(executable.absolute()), "pdf-overlay", *argv]).returncode
-            except OSError as exc:
-                print(f"Cannot run ac-tools: {exc}", file=sys.stderr)
-                return 2
-    print("Install ac-tools or set AC_TOOLS_BIN to the executable path.", file=sys.stderr)
+        message = (f"AC_TOOLS_BIN is not an executable file: {override!r}" if override is not None
+                   else "Install ac-tools or set AC_TOOLS_BIN to the executable path.")
+    except (OSError, RuntimeError) as exc:
+        message = f"Cannot run ac-tools: {exc}"
+    print(json.dumps({"ok": False, "error": message, "review_required": True, "drawing_accepted": False}))
+    print(message, file=sys.stderr)
     return 2
 
 

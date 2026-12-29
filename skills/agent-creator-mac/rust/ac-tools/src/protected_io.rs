@@ -76,7 +76,22 @@ impl Outputs {
         if dir.as_os_str().is_empty() {
             return Err("Empty output directory".into());
         }
-        let absolute = std::path::absolute(dir).map_err(|e| err(dir, e))?;
+        // POSIX lstat follows a directory link if the path ends in "/".
+        // Rebuild from components to drop trailing separators but preserve
+        // "..": removing it lexically could change the meaning after a link.
+        let absolute: PathBuf = std::path::absolute(dir)
+            .map_err(|e| err(dir, e))?
+            .components()
+            .collect();
+        let leaf = absolute
+            .file_name()
+            .ok_or("Missing output directory name")?;
+        let parent = absolute.parent().ok_or("Output needs a parent directory")?;
+        // Never synthesize a missing directory just to walk back out of it.
+        // Existing "../" paths are valid, including through a parent alias.
+        if let Some(up) = parent.ancestors().find(|p| p.ends_with("..")) {
+            up.canonicalize().map_err(|e| err(up, e))?;
+        }
         let original_dir = existing(&absolute)?
             .map(|m| {
                 if m.is_dir() {
@@ -86,13 +101,7 @@ impl Outputs {
                 }
             })
             .transpose()?;
-        let parent = absolute.parent().ok_or("Output needs a parent directory")?;
-        fs::create_dir_all(parent).map_err(|e| err(parent, e))?;
-        let dir = parent.canonicalize().map_err(|e| err(parent, e))?.join(
-            absolute
-                .file_name()
-                .ok_or("Missing output directory name")?,
-        );
+        let dir = absolute.as_path();
         // Both modes own overlay.png. Replacing it under a report from the
         // other mode would silently associate a new image with an old result.
         let other = if names.contains(&"report.json") {
@@ -102,7 +111,7 @@ impl Outputs {
         };
         if names.contains(&"overlay.png") && existing(&dir.join(other))?.is_some() {
             return Err(err(
-                &dir,
+                dir,
                 "already contains another comparison report; use a separate output directory",
             ));
         }
@@ -137,6 +146,15 @@ impl Outputs {
                 None
             };
             files.push((name.to_string(), id));
+        }
+        // All output names and inputs are checked before changing any directory.
+        fs::create_dir_all(parent).map_err(|e| err(parent, e))?;
+        let dir = parent
+            .canonicalize()
+            .map_err(|e| err(parent, e))?
+            .join(leaf);
+        if existing(&dir)?.as_ref().map(identity) != original_dir {
+            return Err(err(&dir, "directory changed before staging"));
         }
         let volume = if original_dir.is_some() {
             dir.as_path()
@@ -243,6 +261,51 @@ fn rename_new(src: &Path, dst: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_directory_paths_never_stage_or_create_parents() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let target = dir.join("target");
+        fs::create_dir(&target).unwrap();
+        symlink(&target, dir.join("link")).unwrap();
+        symlink("missing", dir.join("dangling")).unwrap();
+        fs::write(dir.join("file"), b"keep").unwrap();
+        // Force a distinct timestamp even on filesystems with coarse granularity.
+        fs::File::open(&target)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+            .unwrap();
+        let before = fs::metadata(&target).unwrap().modified().unwrap();
+        let names = ["overlay.png", "differences.json"];
+        for name in [
+            "link/",
+            "link/.",
+            "link///",
+            "dangling/",
+            "ghost/nested/..",
+            "ghost/nested/../out",
+            "file/dir",
+        ] {
+            assert!(
+                Outputs::new(&dir.join(name), &names, &[], true).is_err(),
+                "{name}"
+            );
+        }
+        assert_eq!(before, fs::metadata(&target).unwrap().modified().unwrap());
+        assert!(Outputs::new(
+            &dir.join("ghost/nested/out"),
+            &names,
+            &[dir.join("missing")],
+            true
+        )
+        .is_err());
+        assert!(!dir.join("ghost").exists());
+        assert!(!dir.join("missing").exists());
+        let output = Outputs::new(&dir.join("target/../ok/"), &names, &[], false).unwrap();
+        assert_eq!(output.dir(), dir.canonicalize().unwrap().join("ok"));
+    }
+
     #[test]
     fn distinct_report_sets_cannot_share_an_overlay() {
         let root = tempfile::tempdir().unwrap();

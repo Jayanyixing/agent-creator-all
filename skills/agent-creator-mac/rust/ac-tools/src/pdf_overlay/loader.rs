@@ -1,0 +1,445 @@
+//! Read PDF structure without lopdf's eager, unbounded load_mem decompression.
+//! Keep lopdf's indirect-object parser, but supply only plain, budgeted bytes
+//! to its cross-reference and object-stream decoders.
+use super::{content::inflate, Result};
+use lopdf::{
+    xref::{decode_xref_stream, Xref, XrefEntry, XrefType},
+    Dictionary, Document, Object, ObjectId, ObjectStream, Reader, Stream,
+};
+use std::collections::HashSet;
+
+fn error(e: impl std::fmt::Display) -> String {
+    format!("PDF structure: {e}")
+}
+
+fn reader(buffer: &[u8]) -> Reader<'_> {
+    Reader {
+        buffer,
+        document: Document::new(),
+        encryption_state: None,
+        raw_objects: Default::default(),
+    }
+}
+
+// Read one indirect object without loading the document's other streams.
+fn object_at(data: &[u8], id: ObjectId, offset: u32) -> Result<Object> {
+    let mut r = reader(data);
+    r.document.reference_table.insert(
+        id.0,
+        XrefEntry::Normal {
+            offset,
+            generation: id.1,
+        },
+    );
+    r.get_object(id, &mut HashSet::new()).map_err(error)
+}
+
+fn space(b: u8) -> bool {
+    matches!(b, 0 | 9 | 10 | 12 | 13 | 32)
+}
+
+fn skip(bytes: &mut &[u8]) {
+    while let Some(&b) = bytes.first() {
+        if space(b) {
+            *bytes = &bytes[1..];
+        } else if b == b'%' {
+            let end = bytes
+                .iter()
+                .position(|c| matches!(c, b'\r' | b'\n'))
+                .unwrap_or(bytes.len());
+            *bytes = &bytes[end..];
+        } else {
+            break;
+        }
+    }
+}
+
+fn uint(bytes: &mut &[u8]) -> Result<u32> {
+    skip(bytes);
+    let length = bytes.iter().take_while(|c| c.is_ascii_digit()).count();
+    let (num, rest) = bytes.split_at(length);
+    *bytes = rest;
+    std::str::from_utf8(num)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| "Invalid PDF xref number".to_string())
+}
+
+fn trailer(bytes: &[u8]) -> Result<Dictionary> {
+    // Feed a dictionary to the public indirect-object parser. Grow only for
+    // unusual trailers, not for every older revision in an incremental PDF.
+    let mut len = bytes.len().min(1024);
+    loop {
+        let mut object = Vec::from(&b"0 0 obj\n"[..]);
+        object.extend_from_slice(&bytes[..len]);
+        if let Ok(Object::Dictionary(dict)) = object_at(&object, (0, 0), 0) {
+            return Ok(dict);
+        }
+        if len == bytes.len() {
+            return Err("Invalid PDF trailer".into());
+        }
+        len = bytes.len().min(len.saturating_mul(2));
+    }
+}
+
+fn classic(mut bytes: &[u8]) -> Result<(Xref, Dictionary)> {
+    let mut refs = Xref::new(0, XrefType::CrossReferenceTable);
+    loop {
+        skip(&mut bytes);
+        if let Some(dict) = bytes.strip_prefix(b"trailer") {
+            let d = trailer(dict)?;
+            refs.size = integer(&d, b"Size")?;
+            return Ok((refs, d));
+        }
+        let start = uint(&mut bytes)?;
+        let count = uint(&mut bytes)?;
+        let end = start.checked_add(count).ok_or("Invalid PDF xref range")?;
+        for num in start..end {
+            let offset = uint(&mut bytes)?;
+            let generation = uint(&mut bytes)?;
+            skip(&mut bytes);
+            let entry = match bytes.first() {
+                Some(b'n') => XrefEntry::Normal {
+                    offset,
+                    generation: generation.try_into().map_err(|_| "Invalid generation")?,
+                },
+                Some(b'f') => XrefEntry::Free,
+                _ => return Err("Invalid PDF xref entry".into()),
+            };
+            bytes = &bytes[1..];
+            refs.insert(num, entry);
+        }
+    }
+}
+
+fn integer(d: &Dictionary, k: &[u8]) -> Result<u32> {
+    d.get(k)
+        .and_then(Object::as_i64)
+        .map_err(error)?
+        .try_into()
+        .map_err(|_| "Invalid PDF structural field".into())
+}
+
+fn debit(budget: &mut usize, n: usize) -> Result<()> {
+    *budget = budget
+        .checked_sub(n)
+        .ok_or("PDF decoded stream limit exceeded (including ObjStm and XRef)")?;
+    Ok(())
+}
+
+// A PDF with one filter can use a name or a one-element array. For
+// ordinary streams and object streams both forms can be indirect.
+pub(super) fn parameter<'a>(
+    doc: &'a Document,
+    dict: &'a Dictionary,
+    key: &[u8],
+) -> Result<Option<&'a Object>> {
+    if !dict.has(key) {
+        return Ok(None);
+    }
+    let obj = match dict.get_deref(key, doc).map_err(error)? {
+        Object::Array(values) if values.len() == 1 => doc.dereference(&values[0]).map_err(error)?.1,
+        Object::Array(values) if values.is_empty() => return Ok(None),
+        Object::Array(_) => return Err("Unsupported PDF filter chain".into()),
+        value => value,
+    };
+    Ok((!matches!(obj, Object::Null)).then_some(obj))
+}
+
+pub(super) fn flate(doc: &Document, dict: &Dictionary) -> Result<bool> {
+    match parameter(doc, dict, b"Filter")? {
+        None => Ok(false),
+        Some(Object::Name(name)) if matches!(name.as_slice(), b"FlateDecode" | b"Fl") => Ok(true),
+        _ => Err("Unsupported PDF stream filter".into()),
+    }
+}
+
+fn decode(s: &mut Stream, budget: &mut usize, doc: &Document) -> Result<()> {
+    if s.start_position.is_some() {
+        return Err("Unresolved structural stream length".into());
+    }
+    if !flate(doc, &s.dict)? {
+        s.dict.remove(b"Filter");
+        return debit(budget, s.content.len());
+    }
+    let mut bytes = Vec::new();
+    inflate(&s.content, |chunk| {
+        debit(budget, chunk.len())?;
+        bytes.extend_from_slice(chunk);
+        Ok(())
+    })?;
+    // Cross-reference streams commonly use PNG row prediction (Predictor 12).
+    if let Some(p) = parameter(doc, &s.dict, b"DecodeParms")? {
+        let dict = p.as_dict().map_err(error)?;
+        let value = |k: &[u8], default: u32| {
+            if dict.has(k) {
+                integer(dict, k)
+            } else {
+                Ok(default)
+            }
+        };
+        match value(b"Predictor", 1)? {
+            1 => {}
+            10..=15 => {
+                let bits = value(b"BitsPerComponent", 8)? as usize;
+                let channels = value(b"Colors", 1)? as usize;
+                let cols = value(b"Columns", 1)? as usize;
+                let pixel = bits
+                    .checked_mul(channels)
+                    .ok_or("Invalid PDF predictor")?
+                    .div_ceil(8);
+                let row = cols
+                    .checked_mul(pixel)
+                    .filter(|n| *n > 0 && *n < bytes.len())
+                    .ok_or("Invalid PDF predictor row")?;
+                if !bytes.len().is_multiple_of(row + 1)
+                    || bytes.chunks_exact(row + 1).any(|r| r[0] > 4)
+                {
+                    return Err("Invalid PDF predictor data".into());
+                }
+                bytes = lopdf::filters::png::decode_frame(&bytes, pixel, cols).map_err(error)?;
+            }
+            _ => return Err("Unsupported structural PDF predictor".into()),
+        }
+    }
+    s.set_plain_content(bytes);
+    Ok(())
+}
+
+fn xref_stream(data: &[u8], offset: u32, budget: &mut usize) -> Result<(Xref, Dictionary)> {
+    let mut input = data
+        .get(offset as usize..)
+        .ok_or("Invalid cross-reference offset")?;
+    let id = (
+        uint(&mut input)?,
+        uint(&mut input)?
+            .try_into()
+            .map_err(|_| "Invalid xref generation")?,
+    );
+    let Object::Stream(mut s) = object_at(data, id, offset)? else {
+        return Err("Expected PDF XRef stream".into());
+    };
+    // Some incremental writers omit Type. Only follow xref offsets from
+    // startxref, Prev or XRefStm and validate the row structure either way.
+    if s.dict.has(b"Type") && !s.dict.has_type(b"XRef") {
+        return Err("Invalid PDF XRef type".into());
+    }
+    decode(&mut s, budget, &Document::new())?;
+    let widths = s.dict.get(b"W").and_then(Object::as_array).map_err(error)?;
+    if widths.len() != 3 {
+        return Err("Invalid PDF XRef widths".into());
+    }
+    let mut width = 0;
+    for v in widths {
+        let w = v.as_i64().map_err(error)?;
+        if !(0..=8).contains(&w) {
+            return Err("Invalid PDF XRef field width".into());
+        }
+        width += w as usize;
+    }
+    let mut rows = 0usize;
+    if let Ok(index) = s.dict.get(b"Index") {
+        let a = index.as_array().map_err(error)?;
+        if !a.len().is_multiple_of(2) {
+            return Err("Invalid PDF XRef index".into());
+        }
+        for pair in a.as_chunks::<2>().0 {
+            let first = pair[0].as_i64().map_err(error)?;
+            let count = pair[1].as_i64().map_err(error)?;
+            if first < 0
+                || count < 0
+                || first
+                    .checked_add(count)
+                    .is_none_or(|end| end > u32::MAX as i64)
+            {
+                return Err("Invalid PDF XRef object range".into());
+            }
+            rows = rows
+                .checked_add(count as usize)
+                .ok_or("Invalid PDF XRef count")?;
+        }
+    } else {
+        rows = integer(&s.dict, b"Size")? as usize;
+    }
+    if width == 0 || rows > s.content.len() / width {
+        return Err("Invalid PDF XRef data length".into());
+    }
+    decode_xref_stream(s).map_err(error)
+}
+
+fn sections(data: &[u8], budget: &mut usize) -> Result<Document> {
+    let mut doc = Document::new();
+    let start = data
+        .windows(9)
+        .rposition(|w| w == b"startxref")
+        .ok_or("Missing PDF startxref")?;
+    let first = uint(&mut &data[start + 9..])?;
+    doc.xref_start = first as usize;
+    let mut seen = HashSet::new();
+    let mut current = Some(first);
+    while let Some(offset) = current {
+        if !seen.insert(offset) {
+            return Err("PDF cross-reference cycle".into());
+        }
+        let mut input = data
+            .get(offset as usize..)
+            .ok_or("Invalid PDF cross-reference offset")?;
+        skip(&mut input);
+        let (mut refs, d) = if let Some(table) = input.strip_prefix(b"xref") {
+            classic(table)?
+        } else {
+            xref_stream(data, offset, budget)?
+        };
+        if d.has(b"Encrypt") {
+            return Err("Encrypted PDF requires manual review".into());
+        }
+        // A hybrid reference stream takes precedence over placeholders
+        // in its own revision. Newer revisions take precedence over older ones.
+        if d.has(b"XRefStm") {
+            let hybrid = integer(&d, b"XRefStm")?;
+            if !seen.insert(hybrid) {
+                return Err("PDF cross-reference cycle".into());
+            }
+            let (supplement, _) = xref_stream(data, hybrid, budget)?;
+            refs.entries.extend(supplement.entries);
+        }
+        current = if d.has(b"Prev") {
+            Some(integer(&d, b"Prev")?)
+        } else {
+            None
+        };
+        if offset == first {
+            doc.reference_table = refs;
+            doc.trailer = d;
+        } else {
+            doc.reference_table.merge(refs);
+            if !doc.trailer.has(b"Root") && d.has(b"Root") {
+                doc.trailer
+                    .set("Root", d.get(b"Root").map_err(error)?.clone());
+            }
+        }
+    }
+    doc.max_id = doc.reference_table.max_id();
+    Ok(doc)
+}
+
+pub(super) fn load(data: &[u8], budget: &mut usize) -> Result<Document> {
+    let mut r = reader(data);
+    r.document = sections(data, budget)?;
+    let mut containers = Vec::new();
+    let mut pending = Vec::new();
+    for (&num, entry) in &r.document.reference_table.entries {
+        let XrefEntry::Normal { generation, .. } = entry else {
+            continue;
+        };
+        let id = (num, *generation);
+        let obj = r.get_object(id, &mut HashSet::new()).map_err(error)?;
+        if let Object::Stream(s) = &obj {
+            if s.dict.has_type(b"ObjStm") {
+                containers.push(id);
+            }
+            if let Some(pos) = s.start_position {
+                pending.push((id, pos));
+            }
+        }
+        r.document.objects.insert(id, obj);
+    }
+    let mut doc = r.document;
+    for id in containers {
+        let mut stream = doc.objects.remove(&id).ok_or("Missing PDF object stream")?;
+        let s = stream.as_stream_mut().map_err(error)?;
+        decode(s, budget, &doc)?;
+        let first = integer(&s.dict, b"First")? as usize;
+        if first > s.content.len() || integer(&s.dict, b"N")? as usize > first / 2 {
+            return Err("Invalid PDF object stream index".into());
+        }
+        // set_plain_content stripped the filter, so this parses already
+        // bounded data and cannot start a second decompressor.
+        for (member, obj) in ObjectStream::new(s).map_err(error)?.objects {
+            if matches!(
+                doc.reference_table.get(member.0),
+                Some(XrefEntry::Compressed { container, .. }) if *container == id.0
+            ) {
+                doc.objects.insert(member, obj);
+            }
+        }
+    }
+    for (id, pos) in pending {
+        let len = doc
+            .get_object(id)
+            .and_then(Object::as_stream)
+            .and_then(|s| s.dict.get_deref(b"Length", &doc))
+            .and_then(Object::as_i64)
+            .map_err(error)?;
+        let end = pos
+            .checked_add(len.try_into().map_err(|_| "Invalid PDF stream size")?)
+            .ok_or("Invalid PDF stream size")?;
+        let bytes = data.get(pos..end).ok_or("Truncated PDF stream")?;
+        doc.get_object_mut(id)
+            .and_then(Object::as_stream_mut)
+            .map_err(error)?
+            .set_content(bytes.to_vec());
+    }
+    Ok(doc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::{write::ZlibEncoder, Compression};
+    use std::io::Write;
+
+    fn compressed(kind: &str, data: &[u8]) -> Stream {
+        let mut zip = ZlibEncoder::new(Vec::new(), Compression::fast());
+        zip.write_all(data).unwrap();
+        let mut dict = Dictionary::new();
+        dict.set("Type", Object::Name(kind.as_bytes().to_vec()));
+        dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
+        Stream::new(dict, zip.finish().unwrap())
+    }
+
+    #[test]
+    fn structural_decode_debits_before_publish_and_shares_the_limit() {
+        let payload = vec![b' '; 32_768];
+        let mut first = compressed("XRef", &payload);
+        let mut second = compressed("ObjStm", &payload);
+        let encoded = second.content.clone();
+        let mut budget = 2 * payload.len() - 1;
+        decode(&mut first, &mut budget, &Document::new()).unwrap();
+        assert_eq!(first.content, payload);
+        assert!(!first.is_compressed());
+        assert_eq!(budget, payload.len() - 1);
+        assert!(decode(&mut second, &mut budget, &Document::new())
+            .unwrap_err()
+            .contains("limit"));
+        assert_eq!(second.content, encoded);
+        assert!(second.is_compressed());
+    }
+
+    #[test]
+    fn indirect_object_stream_filter_is_also_budgeted() {
+        let mut doc = Document::new();
+        let filter = doc.add_object(Object::Name(b"FlateDecode".to_vec()));
+        let mut s = compressed("ObjStm", b"3 0 (test)");
+        s.dict
+            .set("Filter", Object::Array(vec![Object::Reference(filter)]));
+        let mut budget = 9;
+        assert!(decode(&mut s, &mut budget, &doc)
+            .unwrap_err()
+            .contains("limit"));
+    }
+
+    #[test]
+    fn exact_budget_and_predictor_are_checked_on_decoded_bytes() {
+        let mut s = compressed("XRef", &[2, 0, 1, 2, 1, 2]);
+        let mut parms = Dictionary::new();
+        parms.set("Predictor", 12);
+        parms.set("Columns", 2);
+        s.dict.set("DecodeParms", parms);
+        let mut budget = 6;
+        decode(&mut s, &mut budget, &Document::new()).unwrap();
+        assert_eq!(s.content, [0, 1, 1, 3]);
+        assert_eq!(budget, 0);
+        assert!(debit(&mut budget, 1).is_err());
+    }
+}

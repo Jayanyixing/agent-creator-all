@@ -235,6 +235,12 @@ function planRoom(input) {
   const e4 = sub(pts[3], pts[0]);
   const L = Math.round(len(e1) * 100) / 100;
   const W = Math.round(len(e4) * 100) / 100;
+  // Limit room spans, not world coordinates. A one-kilometre wall already
+  // requires up to 20,001 placement trials at the normal 50 mm spacing.
+  const maxSpan = 1e6, spacing = 50;
+  if (!Number.isFinite(L) || !Number.isFinite(W) || Math.max(L, W) > maxSpan) {
+    throw new Error("Room spans must be finite and at most 1000000 mm. Check the dimensions and units.");
+  }
   if (L < 1200 || W < 1200) throw new Error(`The room is too small to furnish (${Math.round(L)} x ${Math.round(W)} mm).`);
   const u = [e1[0] / L, e1[1] / L];
   const v = [e4[0] / W, e4[1] / W];
@@ -336,8 +342,10 @@ function planRoom(input) {
     for (const [a, b] of segs) {
       if (b - a < 2 * r.hw) continue;
       const want = Math.min(b - r.hw, Math.max(a + r.hw, o.prefer ?? walls[k].len / 2));
-      for (let step = 0; step <= (b - a) / 50; step++) {
-        for (const s of step ? [want - step * 50, want + step * 50] : [want]) {
+      const last = Math.floor((b - a) / spacing);
+      if (!Number.isFinite(last) || last > maxSpan / spacing) throw new Error("Invalid room placement span.");
+      for (let step = 0; step <= last; step++) {
+        for (const s of step ? [want - step * spacing, want + step * spacing] : [want]) {
           if (s < a + r.hw - 0.5 || s > b - r.hw + 0.5) continue;
           const bx = box(k, s, r, o.gap || 0);
           const need = o.clear ? box(k, s, { ...r, front: r.front + o.clear }, o.gap || 0).b : bx.b;
@@ -346,7 +354,7 @@ function planRoom(input) {
           if (!best || cost < best.cost) best = { cost, s, bx };
           break;
         }
-        if (best && best.cost <= step * 50) break;
+        if (best && best.cost <= step * spacing) break;
       }
     }
     if (!best) return null;

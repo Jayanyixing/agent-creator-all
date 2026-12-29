@@ -1,9 +1,9 @@
 //! Interpret painted vector paths only. Unverified content is never treated
 //! as a clean comparison. Path coordinates are transformed when constructed.
+use super::content::{inflate, Content};
 use super::geometry::{distance, side, Clip, Edge, Matrix, Paint, Point, Rect};
 use super::Result;
-use flate2::{Decompress, FlushDecompress, Status};
-use lopdf::{content::Content, Dictionary, Document, Object, ObjectId, Stream};
+use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
@@ -69,8 +69,20 @@ fn nums<const N: usize>(a: &[Object]) -> Result<[f64; N]> {
     }
     Ok(out)
 }
-fn rect(o: &Object) -> Result<Rect> {
-    let [a, b, c, d] = nums(o.as_array().map_err(err)?)?;
+fn numbers<const N: usize>(doc: &Document, o: &Object) -> Result<[f64; N]> {
+    let items = o.as_array().map_err(err)?;
+    if items.len() != N {
+        return Err(format!("Expected {N} PDF numbers"));
+    }
+    let mut result = [0.; N];
+    for (element, raw) in result.iter_mut().zip(items) {
+        *element = number(doc.dereference(raw).map_err(err)?.1)?;
+    }
+    Ok(result)
+}
+
+fn rect(doc: &Document, o: &Object) -> Result<Rect> {
+    let [a, b, c, d] = numbers(doc, o)?;
     if a == c || b == d {
         return Err("Empty PDF box".into());
     }
@@ -100,11 +112,6 @@ fn page_matrix([l, b, r, t]: Rect, rot: i64, unit: f64) -> Result<(Matrix, Point
 // Explicit Flate end-of-stream validation avoids accepting truncated data
 // that just happens to contain a complete first drawing operation.
 fn stream_bytes(doc: &Document, s: &Stream, budget: &mut usize, out: &mut Vec<u8>) -> Result<()> {
-    let filters = if s.dict.has(b"Filter") {
-        s.filters().map_err(err)?
-    } else {
-        vec![]
-    };
     let mut append = |bytes: &[u8]| -> Result<()> {
         *budget = budget
             .checked_sub(bytes.len())
@@ -112,40 +119,16 @@ fn stream_bytes(doc: &Document, s: &Stream, budget: &mut usize, out: &mut Vec<u8
         out.extend_from_slice(bytes);
         Ok(())
     };
-    match filters.as_slice() {
-        [] => append(&s.content)?,
-        [b"FlateDecode" | b"Fl"] => {
-            if let Some(params) = field(doc, &s.dict, b"DecodeParms")? {
-                let params = match params {
-                    Object::Array(a) if a.len() == 1 => doc.dereference(&a[0]).map_err(err)?.1,
-                    other => other,
-                };
-                let predictor = match params {
-                    Object::Null => None,
-                    Object::Dictionary(d) => field(doc, d, b"Predictor")?,
-                    _ => return Err("Invalid PDF stream DecodeParms".into()),
-                };
-                if predictor.is_some_and(|p| p.as_i64().ok() != Some(1)) {
-                    return Err("Unsupported PDF stream predictor".into());
-                }
-            }
-            let mut z = Decompress::new(true);
-            let mut buf = [0u8; 16384];
-            loop {
-                let (i, j) = (z.total_in(), z.total_out());
-                let status = z
-                    .decompress(&s.content[i as usize..], &mut buf, FlushDecompress::None)
-                    .map_err(|e| format!("Invalid PDF FlateDecode: {e}"))?;
-                append(&buf[..(z.total_out() - j) as usize])?;
-                if status == Status::StreamEnd {
-                    break;
-                }
-                if z.total_in() == i && z.total_out() == j {
-                    return Err("Truncated PDF FlateDecode stream".into());
-                }
+    if super::loader::flate(doc, &s.dict)? {
+        if let Some(params) = super::loader::parameter(doc, &s.dict, b"DecodeParms")? {
+            let predictor = field(doc, params.as_dict().map_err(err)?, b"Predictor")?;
+            if predictor.is_some_and(|p| p.as_i64().ok() != Some(1)) {
+                return Err("Unsupported PDF stream predictor".into());
             }
         }
-        _ => return Err("Unsupported PDF content stream filter".into()),
+        inflate(&s.content, append)?;
+    } else {
+        append(&s.content)?;
     }
     out.push(b'\n');
     Ok(())
@@ -155,7 +138,8 @@ pub(super) fn extract(data: &[u8], page: u32, align: Matrix, tolerance: f64) -> 
     if !data.starts_with(b"%PDF-") || !data.trim_ascii_end().ends_with(b"%%EOF") {
         return Err("Invalid or incomplete PDF".into());
     }
-    let doc = Document::load_mem(data).map_err(err)?;
+    let mut budget = MAX_BYTES;
+    let doc = super::loader::load(data, &mut budget)?;
     if doc.is_encrypted() {
         return Err("Encrypted PDF requires manual review".into());
     }
@@ -164,10 +148,13 @@ pub(super) fn extract(data: &[u8], page: u32, align: Matrix, tolerance: f64) -> 
         .get(&page)
         .ok_or_else(|| format!("PDF page {page} not found ({} pages)", pages.len()))?;
     let d = doc.get_dictionary(id).map_err(err)?;
-    let media = rect(inherited(&doc, d, b"MediaBox")?.ok_or("PDF page has no MediaBox")?)?;
+    let media = rect(
+        &doc,
+        inherited(&doc, d, b"MediaBox")?.ok_or("PDF page has no MediaBox")?,
+    )?;
     let mut crop = media;
     if let Some(v) = inherited(&doc, d, b"CropBox")? {
-        let b = rect(v)?;
+        let b = rect(&doc, v)?;
         crop = [
             media[0].max(b[0]),
             media[1].max(b[1]),
@@ -197,7 +184,7 @@ pub(super) fn extract(data: &[u8], page: u32, align: Matrix, tolerance: f64) -> 
         warnings: BTreeSet::new(),
         stack: vec![],
         ops: MAX_OPS,
-        bytes: MAX_BYTES,
+        bytes: budget,
         points: MAX_POINTS,
         flatness: (tolerance / 8.).clamp(1e-6, 0.1),
     };
@@ -275,6 +262,15 @@ fn push(path: &mut Vec<Point>, p: Point, remaining: &mut usize) -> Result<()> {
     path.push(p);
     Ok(())
 }
+fn close_path(paths: &mut [Vec<Point>], budget: &mut usize) -> Result<()> {
+    if let Some(p) = paths.last_mut() {
+        if p.first() != p.last() {
+            push(p, p[0], budget)?;
+        }
+    }
+    Ok(())
+}
+
 fn cubic(
     path: &mut Vec<Point>,
     [a, b, c, d]: [Point; 4],
@@ -319,7 +315,11 @@ impl<'a> Reader<'a> {
             .map_err(err)?;
         let s = obj.as_stream().map_err(err)?;
         let d = &s.dict;
-        if d.get(b"Subtype").and_then(Object::as_name).map_err(err)? != b"Form" {
+        if d.get_deref(b"Subtype", self.doc)
+            .and_then(Object::as_name)
+            .map_err(err)?
+            != b"Form"
+        {
             self.warn("Image or unsupported PDF XObject requires visual review");
             return Ok(());
         }
@@ -328,13 +328,13 @@ impl<'a> Reader<'a> {
         }
         let mut state = state.clone();
         if let Some(m) = field(self.doc, d, b"Matrix")? {
-            state.ctm = state.ctm.compose(Matrix(nums(m.as_array().map_err(err)?)?));
+            state.ctm = state.ctm.compose(Matrix(numbers(self.doc, m)?));
             if !state.ctm.valid() {
                 return Err("Invalid PDF Form matrix".into());
             }
         }
         if let Some(b) = field(self.doc, d, b"BBox")? {
-            state.clips.push(Clip::rect(rect(b)?, state.ctm));
+            state.clips.push(Clip::rect(rect(self.doc, b)?, state.ctm));
         } else {
             self.warn("Form XObject has no bounding box")
         }
@@ -430,32 +430,18 @@ impl<'a> Reader<'a> {
         });
         Ok(())
     }
-    fn walk(
-        &mut self,
-        mut data: Vec<u8>,
-        mut state: State,
-        res: Option<&'a Dictionary>,
-    ) -> Result<()> {
-        // lopdf can return only the decodable prefix. Require a terminal
-        // operation after every byte of the supplied stream was consumed.
-        data.extend_from_slice(b"\nACENDCONTENT\n");
-        let mut ops = Content::decode(&data).map_err(err)?.operations;
-        if !ops
-            .pop()
-            .is_some_and(|op| op.operator == "ACENDCONTENT" && op.operands.is_empty())
-        {
-            return Err("Incomplete PDF content stream or trailing operands".into());
-        }
-        self.ops = self
-            .ops
-            .checked_sub(ops.len())
-            .ok_or("PDF operation limit exceeded")?;
+    fn walk(&mut self, data: Vec<u8>, mut state: State, res: Option<&'a Dictionary>) -> Result<()> {
+        let mut input = Content::new(&data);
+        let mut operands = Vec::new();
         let mut stack = Vec::new();
         let mut paths: Vec<Vec<Point>> = Vec::new();
         let mut pending_clip = false;
-        for op in ops {
-            let args = &op.operands;
-            let cmd = op.operator.as_str();
+        while let Some(cmd) = input.operation(&mut operands, &mut self.bytes)? {
+            self.ops = self
+                .ops
+                .checked_sub(1)
+                .ok_or("PDF operation limit exceeded")?;
+            let args = &operands;
             let ctm = state.ctm;
             let active = || "PDF path operation without current point".to_owned();
             match cmd {
@@ -522,8 +508,7 @@ impl<'a> Reader<'a> {
                 }
                 "h" => {
                     nums::<0>(args)?;
-                    let p = paths.last_mut().ok_or_else(active)?;
-                    push(p, p[0], &mut self.points)?;
+                    close_path(&mut paths, &mut self.points)?;
                 }
                 "W" | "W*" => {
                     nums::<0>(args)?;
@@ -532,8 +517,7 @@ impl<'a> Reader<'a> {
                 "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "n" => {
                     nums::<0>(args)?;
                     if matches!(cmd, "s" | "b" | "b*") {
-                        let p = paths.last_mut().ok_or_else(active)?;
-                        push(p, p[0], &mut self.points)?;
+                        close_path(&mut paths, &mut self.points)?;
                     }
                     let fill = matches!(cmd, "f" | "F" | "f*" | "B" | "B*" | "b" | "b*");
                     let stroke = matches!(cmd, "S" | "s" | "B" | "B*" | "b" | "b*");
@@ -553,9 +537,12 @@ impl<'a> Reader<'a> {
                         }
                     }
                     if pending_clip {
-                        let p = paths.first().map_or(&[][..], Vec::as_slice);
+                        let mut p = paths.first().map_or(&[][..], Vec::as_slice);
+                        while p.len() > 1 && p.first() == p.last() {
+                            p = &p[..p.len() - 1];
+                        }
                         if paths.len() == 1
-                            && (p.len() == 4 || (p.len() == 5 && p[0] == p[4]))
+                            && p.len() == 4
                             && (0..4).all(|i| {
                                 side(p[i], p[(i + 1) % 4], p[(i + 2) % 4]) * side(p[0], p[1], p[2])
                                     > 0.
@@ -579,7 +566,8 @@ impl<'a> Reader<'a> {
                     self.form(args[0].as_name().map_err(err)?, &state, res)?;
                 }
                 "Tj" | "TJ" | "'" | "\"" => self.warn("PDF text and fonts require visual review"),
-                "BI" | "sh" => self.warn("Inline image or shading requires visual review"),
+                "BI" => self.warn("Inline image skipped; review image content visually"),
+                "sh" => self.warn("PDF shading requires visual review"),
                 "gs" | "BDC" => {
                     self.warn("External graphics state or optional content requires visual review")
                 }
@@ -603,6 +591,26 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn closing_empty_or_closed_subpaths_is_idempotent() {
+        let mut paths = vec![];
+        let mut budget = 1;
+        close_path(&mut paths, &mut budget).unwrap();
+        paths.push(vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]]);
+        close_path(&mut paths, &mut budget).unwrap();
+        close_path(&mut paths, &mut budget).unwrap();
+        assert_eq!(paths[0].len(), 5);
+        assert_eq!(budget, 0);
+    }
+    #[test]
+    fn box_and_transform_numbers_resolve_indirect_members() {
+        let mut doc = Document::new();
+        let n = Object::Reference(doc.add_object(Object::Integer(3)));
+        let bbox = Object::Array(vec![0.into(), n.clone(), 10.into(), 11.into()]);
+        let matrix = Object::Array(vec![1.into(), 0.into(), 0.into(), 1.into(), n, 0.into()]);
+        assert_eq!(rect(&doc, &bbox).unwrap(), [0., 3., 10., 11.]);
+        assert_eq!(numbers(&doc, &matrix).unwrap(), [1., 0., 0., 1., 3., 0.]);
+    }
     #[test]
     fn page_rotations_use_visible_bottom_left() {
         for (deg, target) in [

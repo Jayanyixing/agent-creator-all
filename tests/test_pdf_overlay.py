@@ -285,3 +285,133 @@ class OverlayTest(unittest.TestCase):
         self.control = self.root / "pipe"
         os.mkfifo(self.control)
         self.assertNotEqual(self.invoke(self.root / "fifoInput").returncode, 0)
+
+    def test_inline_images_preserve_both_sides_and_warn(self):
+        first = b"20 30 m 120 30 l S "
+        last = b" 20 80 m 120 80 l S"
+        plot(self.ref, first + last)
+        # Fake operators, delimiters and comment markers inside binary pixels.
+        pixels = b" EI 1 2 m 3 4 l S BI %\n"
+        gray = b"BI /W 1 /H 1 /BPC 8 /CS /G "
+        cases = [
+            b"BI /W 1 /H 1 /BPC 8 ID \xff EI",
+            gray + b"ID \x00 EI",
+            gray + b"ID \n EI",
+            gray + b"ID \x20 EI",
+            gray + b"ID % EI",
+            gray + b"/F /Fl ID " + zlib.compress(b"\x00") + b" EI",
+            gray + b"/F [/FlateDecode] ID\r\n" + zlib.compress(b"\xff") + b" EI",
+            b"BI /W 9 /H 2 /IM true ID \x00\x00\xff\x00 EI",
+            b"BI /W 1 /H 1 /CS /RGB /BPC 8 ID \xff\x00\x00 EI",
+            b"BI /W %d /H 1 /CS /G /BPC 8 ID " % len(pixels) + pixels + b" EI",
+        ]
+        for i, image in enumerate(cases):
+            with self.subTest(case=i):
+                plot(self.gen, first + image + last, compress=i % 2 == 0)
+                r = self.check(f"内联{i}", 2, "--crop", 0, 0, 200, 3)
+                self.assertIn("Inline image", str(r["warnings"]))
+                self.assertEqual(r["geometry"], {"matched": 2, "missing": [], "extra": []})
+        plot(self.gen, first + b" ".join(cases) + b" 21 80 m 120 80 l S")
+        changes = self.check("末尾差异", 2, "--crop", 0, 0, 200, 3)["geometry"]
+        self.assertEqual(changes["matched"], 1)
+        self.assertEqual(changes["extra"][0]["start"], [21, 80])
+        self.assertEqual(changes["missing"][0]["start"], [20, 80])
+
+    def test_malformed_inline_images_return_json_without_panicking(self):
+        for i, content in enumerate([
+            b"BI /W 2 /H 1 /BPC 8 ID \xff",
+            b"BI /W 1 /H 1 /BPC 8 /F /Fl ID invalid EI",
+            b"BI /W 18446744073709551615 /H 2 /BPC 16 ID \xff EI",
+            b"BI /W 1 /H 1 /CS /G",
+            b"BI /F /Custom ID x EI xyz EI",
+        ]):
+            with self.subTest(case=i):
+                output = self.root / f"malformed{i}"
+                plot(self.gen, content)
+                result = self.invoke(output)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                report = json.loads(result.stdout)
+                self.assertFalse(report["ok"])
+                self.assertFalse(report["drawing_accepted"])
+                self.assertFalse(output.exists())
+
+    def test_comments_whitespace_and_opaque_text(self):
+        cases = [b"1 w 20 30 m 120 30 l S % end",
+                 b"% header\r\n \n\t 1 w 20 % split\r 30 m 120% next\n\n 30 l S",
+                 b"1\x00w\x0c20\t30\rm\n120\x0030\x0cl S",
+                 b"% BI /W 1 /H 1 /BPC 8 ID \xff EI\n1 w 20 30 m 120 30 l S"]
+        for i, content in enumerate(cases):
+            plot(self.gen, content)
+            report = self.check(f"注释{i}", 0, "--crop", 0, 0, 200, 3)
+            self.assertEqual(report["geometry"]["matched"], 1)
+        plot(self.gen, br"BT (100% BI \) (nested) ID EI) Tj [(BI) 12 <4549>] TJ ET 20 30 m 120 30 l S")
+        report = self.check("字符串", 2, "--crop", 0, 0, 200, 3)
+        self.assertIn("text", str(report["warnings"]))
+        self.assertNotIn("Inline image", str(report["warnings"]))
+        self.assertEqual(report["geometry"]["matched"], 1)
+
+    def test_empty_close_and_repeated_rectangle_closure_preserve_clip(self):
+        for i, path in enumerate(["20 0 100 200 re h", "20 0 m 120 0 l 120 200 l 20 200 l 20 0 l h"]):
+            plot(self.gen, f"s b b* {path} W n 0 30 m 190 30 l S")
+            report = self.check(f"重复闭合{i}", 0, "--crop", 0, 0, 200, 3)
+            self.assertEqual(report["geometry"]["matched"], 1)
+            self.assertFalse(report["warnings"])
+
+    def test_indirect_subtype_filter_and_numeric_array_members(self):
+        # References occur both in the page itself and in the nested form.
+        page = "/Resources << /XObject << /Mark 6 0 R >> >> /MediaBox [7 0 R 7 0 R 200 200]"
+        for i, filter_name in enumerate(("9 0 R", "[9 0 R]", "11 0 R")):
+            attrs = ("/Type /XObject /Subtype 8 0 R /BBox [7 0 R 0 150 150] "
+                     "/Matrix [1 0 0 1 10 0 R 0] /Filter " + filter_name)
+            plot(self.gen, "/Mark Do", page=page, extras=[
+                stream(zlib.compress(b"10 30 m 110 30 l S"), attrs),
+                b"0", b"/Form", b"/FlateDecode", b"10", b"[9 0 R]"])
+            r = self.check(f"间接引用{i}", 0, "--crop", 0, 0, 200, 3)
+            self.assertEqual(r["geometry"]["matched"], 1)
+
+    def test_input_page_and_crop_failure_leave_no_new_parent(self):
+        parent = self.root / "new"
+        out = parent / "child"
+        for pages, flags in [((2, 3), []), ((2, 2), ["--crop", 0, 0, 300, 100])]:
+            self.assertFalse(json.loads(self.invoke(out, *flags, pages=pages).stdout)["ok"])
+            self.assertFalse(parent.exists())
+        self.gen.write_bytes(b"bad PDF")
+        self.assertFalse(json.loads(self.invoke(out).stdout)["ok"])
+        self.assertFalse(parent.exists())
+        self.gen.unlink()
+        self.assertFalse(json.loads(self.invoke(out).stdout)["ok"])
+        self.assertFalse(parent.exists())
+
+    def test_dash_prefixed_filenames_and_output(self):
+        names = ["-reference.pdf", "--generated.pdf", "-h", "--result"]
+        for path, name in zip([self.ref, self.gen, self.control], names):
+            path.rename(self.root / name)
+        result = subprocess.run([str(self.binary), "pdf-overlay", "--reference-page", "2",
+                                 "--generated-page", "2", "--crop", "0", "0", "200", "3", "--", *names],
+                                cwd=self.root, text=True, capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(json.loads(result.stdout)["ok"])
+        self.assertTrue((self.root / names[-1] / "differences.json").is_file())
+
+    def test_wrapper_missing_or_explicit_invalid_binary_reports_json(self):
+        # An isolated script location also prevents the actual dist binary
+        # from being picked up on a machine with a full local installation.
+        script = self.root / "skill/scripts/pdf_overlay.py"
+        script.parent.mkdir(parents=True)
+        script.write_bytes((SKILL / "scripts/pdf_overlay.py").read_bytes())
+        env = dict(os.environ, HOME=str(self.root))
+        env.pop("AC_TOOLS_BIN", None)
+        for mode in ["missing", "explicit"]:
+            if mode == "explicit":
+                fallback = self.root / ".local/bin/ac-tools"
+                fallback.parent.mkdir(parents=True)
+                fallback.write_text('#!/bin/sh\n: > "$HOME/used-fallback"\nexit 0\n')
+                fallback.chmod(0o700)
+                env["AC_TOOLS_BIN"] = str(self.root / "not-installed")
+            result = subprocess.run([sys.executable, "-S", str(script)], env=env,
+                                    text=True, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            value = json.loads(result.stdout)
+            self.assertFalse(value["ok"])
+            self.assertIn("AC_TOOLS_BIN", value["error"])
+            self.assertFalse((self.root / "used-fallback").exists())

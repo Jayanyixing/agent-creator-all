@@ -156,6 +156,77 @@ class ImageCompareTest(unittest.TestCase):
         self.invoke(expect=2, wrapper=True)
         self.assertFalse(self.out.exists())
 
+    def test_final_directory_preflight_leaves_mtime_and_ancestors_untouched(self):
+        target = self.root / "target"
+        target.mkdir()
+        link = self.root / "link"
+        link.symlink_to(target, target_is_directory=True)
+        dangling = self.root / "dangling"
+        dangling.symlink_to("missing", target_is_directory=True)
+        pipe = self.root / "pipe"
+        os.mkfifo(pipe)
+        os.utime(target, (1700000000, 1700000000))
+        before = target.stat().st_mtime_ns
+        ghost = self.root / "ghost"
+        for dest in (str(link) + "/", str(link) + "//./", str(dangling) + "/",
+                     ghost / "nested" / "..", ghost / "nested" / ".." / "out",
+                     self.a / "not-a-folder", pipe):
+            with self.subTest(dest=dest):
+                self.out = dest
+                self.invoke("--overwrite", expect=2)
+                self.assertEqual(target.stat().st_mtime_ns, before)
+                self.assertEqual(list(target.iterdir()), [])
+                self.assertFalse(ghost.exists())
+                self.assertFalse((self.root / "missing").exists())
+        self.out = ghost / "nested" / "out"
+        self.invoke(a=pipe, expect=2)
+        self.assertFalse(ghost.exists())
+        self.out = target / ".." / "fresh"
+        self.invoke()
+
+    def test_canvas_limits_precede_decode_and_use_actual_fit(self):
+        def chunk(tag, data):
+            return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+        # A valid 2,000,000 x 1 one-bit PNG needs just 250,001 raw bytes.
+        # Mismatched sizes also prevent output allocation on an old binary.
+        wide = self.root / "wide.png"
+        wide.write_bytes(b"\x89PNG\r\n\x1a\n"
+                         + chunk(b"IHDR", struct.pack(">IIBBBBB", 2_000_000, 1, 1, 0, 0, 0, 0))
+                         + chunk(b"IDAT", zlib.compress(bytes(250_001))) + chunk(b"IEND", b""))
+        error = self.invoke(b=wide, expect=2)
+        self.assertNotIn("Image dimensions differ", error)
+        self.assertFalse(self.out.exists())
+        # Width 33,000 fits as input, but not when doubled for a contact sheet.
+        png(wide, (33_000, 1), lambda x, y: WHITE)
+        self.assertIn("side_by_side.png", self.invoke("--fit", "pad", b=wide, expect=2))
+        self.assertFalse(self.out.exists())
+        self.assertEqual(self.invoke("--fit", "reference", b=wide)["comparison_dimensions_wh"], [20, 16])
+
+    def test_option_values_with_leading_dashes_and_actual_help(self):
+        self.invoke(a="-h", expect=2)
+        self.invoke(b="--help", expect=2)
+        self.out = "-h"
+        self.invoke(expect=2)
+        for item in ("--ref", "-h"):
+            (self.root / item).write_bytes(self.a.read_bytes())
+        cmd = [self.tool, "img-compare"]
+        help_text = subprocess.run([*cmd, "--help"], cwd=self.root, capture_output=True, text=True,
+                                   timeout=10, check=True)
+        self.assertIn("Usage:", help_text.stdout)
+        result = subprocess.run([*cmd, "--reference=--ref", "--candidate=-h", "--out=--target"],
+                                cwd=self.root, capture_output=True, text=True, timeout=10, check=True)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["raw"]["silhouette_iou"], 1)
+        self.assertEqual(Path(report["artifacts"]["report"]), self.root / "--target/report.json")
+
+    def test_float64_percentile_interpolation(self):
+        # Nearest distances are [1, 7] and [1]. The 95th percentile of the
+        # three pooled samples is 6.4 with double-precision linear interpolation.
+        png(self.b, (20, 16), lambda x, y: RED if y == 3 and x in (3, 9) else CLEAR)
+        value = self.invoke()["raw"]["symmetric_contour_distance_px"]["p95"]
+        self.assertAlmostEqual(value, 6.4, places=12)
+
     def test_protect_all_sources_and_output_aliases(self):
         self.invoke()
         keep = self.out / "other.txt"

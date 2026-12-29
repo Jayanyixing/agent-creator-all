@@ -1,5 +1,7 @@
 //! PDF vector overlay. Only the chosen pages and supplied controls participate.
+mod content;
 mod geometry;
+mod loader;
 mod pdf;
 
 use crate::protected_io::{expand, read_file, Outputs};
@@ -17,7 +19,8 @@ use tiny_skia::{Color, LineCap, Paint, PathBuilder, Pixmap, Stroke, Transform};
 type Result<T> = std::result::Result<T, String>;
 const HELP: &str =
     "Usage: ac-tools pdf-overlay <reference.pdf> <generated.pdf> <controls.json> <output_dir> \
-    [--reference-page N] [--generated-page N] [--crop LEFT BOTTOM RIGHT TOP] [--overwrite]";
+    [--reference-page N] [--generated-page N] [--crop LEFT BOTTOM RIGHT TOP] [--overwrite]\n\
+    Place options before -- to pass filenames that begin with a hyphen.";
 const NAMES: [&str; 2] = ["overlay.png", "differences.json"];
 
 #[derive(Deserialize)]
@@ -70,6 +73,15 @@ fn arguments(args: &[String]) -> Result<Args> {
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
+            "--" => {
+                for path in it {
+                    if path.is_empty() {
+                        return Err("Empty PDF overlay path".into());
+                    }
+                    files.push(expand(path));
+                }
+                break;
+            }
             "--reference-page" | "--generated-page" => {
                 let i = usize::from(arg == "--generated-page");
                 if pages[i].is_some() {
@@ -187,7 +199,6 @@ fn execute(args: Args) -> Result<(bool, Value)> {
         return Err("Invalid geometry or stroke width tolerance".into());
     }
     let fit = geometry::register(&c)?;
-    let out = Outputs::new(dir, &NAMES, &args.paths[..3], args.overwrite)?;
     let load = |path: &Path, page: u32, m: Matrix| -> Result<(pdf::Page, String)> {
         let data = read_file(path)?;
         let result = pdf::extract(&data, page, m, tol)
@@ -230,6 +241,7 @@ fn execute(args: Args) -> Result<(bool, Value)> {
         || !d.missing.is_empty()
         || !d.extra.is_empty()
         || !d.widths.is_empty();
+    let out = Outputs::new(dir, &NAMES, &args.paths[..3], args.overwrite)?;
     let size = render(&d, view, &out.stage().join(NAMES[0]))?;
     let mut ai = a.info;
     let mut bi = b.info;
@@ -302,6 +314,26 @@ pub fn run(args: &[String]) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn double_dash_preserves_literal_paths() {
+        let args = [
+            "--reference-page",
+            "2",
+            "--",
+            "-a.pdf",
+            "--b.pdf",
+            "-h",
+            "--overwrite",
+        ]
+        .map(String::from);
+        let parsed = arguments(&args).unwrap();
+        assert_eq!(parsed.pages, [2, 1]);
+        assert_eq!(
+            parsed.paths,
+            ["-a.pdf", "--b.pdf", "-h", "--overwrite"].map(PathBuf::from)
+        );
+        assert!(!parsed.overwrite);
+    }
     #[test]
     fn overlay_has_distinct_reference_generated_and_matching_ink() {
         let edge = |y| Edge {

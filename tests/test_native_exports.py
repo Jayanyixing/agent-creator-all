@@ -32,6 +32,10 @@ def _reply(cmd, params, home):
     common = dict(folder=str(folder), cameras=cameras, lights=lights, missing_scenes=["Missing"])
     if cmd == "export_for_render":
         stem = params.get("name", "House")
+        if stem in (".", "..") or "/" in stem or "\\" in stem:
+            raise ValueError("invalid stem reached the mock")
+        if stem == "WrongReceipt":
+            stem = "OtherName"
         obj = folder / (stem + ".obj")
         mtl = folder / (stem + ".mtl")
         obj.write_text(f"mtllib {mtl.name}\nv 0 0 0\nv 1 0 0\nv 0 0 -1\nusemtl Clay\nf 1 2 3\n")
@@ -208,6 +212,38 @@ class NativeExportTests(unittest.TestCase):
         self.assertNotIn(str(stage), script.read_text())
         self.assertIn("os.path.abspath(__file__)", script.read_text())
         compile(script.read_text(), str(script), "exec")
+
+    def test_render_name_and_absolute_directory_checked_before_dispatch(self):
+        for enhanced in ("0", "1"):
+            with self.subTest(enhanced=enhanced):
+                self.mcp.close()
+                self.start_session(SKETCHUP_MCP_ENHANCED=enhanced)
+                self.calls.clear()
+                destination = self.home / "result"
+                for name in ("../escape", ".", "..", "bad\\name"):
+                    self.call("export_for_render", error=True, name=name, folder=str(destination))
+                relative = os.path.relpath(self.home / "relative")
+                message = self.call("export_for_render", error=True, folder=relative)
+                self.assertIn("absolute", message)
+                self.assertFalse((self.home / "relative").exists())
+                self.assertEqual(self.calls, [])
+                message = self.call("export_for_render", error=True, name="WrongReceipt", folder=str(destination))
+                self.assertIn("unexpected OBJ name", message)
+                self.assertFalse(destination.exists())
+                self.assertEqual([name for name, _ in self.calls], ["export_for_render"])
+
+    def test_web_walk_rejects_linked_and_dangling_folder_before_bridge(self):
+        original = self.home / "outside"
+        original.mkdir()
+        for i, target in enumerate((original, self.home / "missing")):
+            link = self.home / f"linked{i}"
+            link.symlink_to(target, target_is_directory=True)
+            for suffix in ("", "/", "///", "/./"):
+                with self.subTest(link=link, suffix=suffix):
+                    self.call("export_web_walk", error=True, folder=str(link) + suffix, overwrite=True)
+                    self.assertEqual(self.calls, [])
+                    self.assertFalse(list(original.iterdir()))
+                    self.assertFalse((self.home / "missing").exists())
 
     def test_viewer_coordinates_preview_and_conflicts(self):
         folder = self.home / "网页"

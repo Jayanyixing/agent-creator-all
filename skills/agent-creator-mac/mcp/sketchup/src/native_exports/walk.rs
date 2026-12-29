@@ -145,6 +145,14 @@ fn warnings(r: &Value, cfg: &Value) -> Vec<String> {
 // The Ruby exporter writes its model directly. Reject conflicts before calling
 // it, including links below the selected folder which could redirect a write.
 fn preflight(dir: &Path, overwrite: bool, bake: bool) -> Result<(), String> {
+    // lstat follows even the final symlink if the path ends with a slash.
+    let dir = dir.components().as_path();
+    match fs::symlink_metadata(dir) {
+        Ok(m) if m.is_dir() => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => return Err(format!("Invalid web walk directory: {}", dir.display())),
+        Err(e) => return Err(format!("Cannot inspect '{}': {e}", dir.display())),
+    }
     for rel in ["model", "model/tex", "bake"] {
         if rel == "bake" && !bake {
             continue;

@@ -205,6 +205,25 @@ fn pairwise(a: &[f32]) -> f32 {
     tail.iter().fold(sum, |a, b| a + b)
 }
 
+// Sample counts can exceed the largest consecutive integer in f32. Keep
+// both the order statistic and interpolation weight in double precision.
+fn percentile_rank(len: usize) -> (usize, f64) {
+    let rank = (len - 1) as f64 * 0.95;
+    (rank as usize, rank.fract())
+}
+
+fn p95(samples: &mut [f32]) -> f64 {
+    let (index, t) = percentile_rank(samples.len());
+    let (_, lo, upper) = samples.select_nth_unstable_by(index, f32::total_cmp);
+    let hi = f64::from(upper.iter().copied().reduce(f32::min).unwrap_or(*lo));
+    let lo = f64::from(*lo);
+    if t >= 0.5 {
+        hi - (hi - lo) * (1. - t)
+    } else {
+        lo + (hi - lo) * t
+    }
+}
+
 fn distances(a: &[u8], b: &[u8], size: Size) -> (f64, f64) {
     if a == b {
         return (0., 0.);
@@ -214,16 +233,7 @@ fn distances(a: &[u8], b: &[u8], size: Size) -> (f64, f64) {
         rayon::join(|| directed(&ea, &eb, size), || directed(&eb, &ea, size));
     samples.extend(other);
     let mean = samples.chunks(8192).map(pairwise).sum::<f32>() / samples.len() as f32;
-    let rank = (samples.len() - 1) as f32 * 0.95;
-    let (_, lo, upper) = samples.select_nth_unstable_by(rank as usize, f32::total_cmp);
-    let hi = upper.iter().copied().reduce(f32::min).unwrap_or(*lo);
-    let t = rank.fract();
-    let p95 = if t >= 0.5 {
-        hi - (hi - *lo) * (1. - t)
-    } else {
-        *lo + (hi - *lo) * t
-    };
-    (mean as f64, p95 as f64)
+    (mean as f64, p95(&mut samples))
 }
 
 pub(super) fn compare(a: Option<&[u8]>, b: Option<&[u8]>, size: Size, minimum: usize) -> Value {
@@ -268,6 +278,17 @@ pub(super) fn compare(a: Option<&[u8]>, b: Option<&[u8]>, size: Size, minimum: u
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn percentile_uses_double_precision_even_above_float32_integer_range() {
+        // Compare the virtual index directly, without a large sample allocation.
+        let (i, t) = percentile_rank((1 << 24) + 2);
+        assert_eq!(i, 15_938_356);
+        assert!((t - 0.15).abs() < 2e-9);
+        assert_eq!(percentile_rank(200_000_000).0, 189_999_999);
+        assert!((p95(&mut [7., 1., 1.]) - 6.4).abs() < 1e-12);
+        assert_eq!(p95(&mut [5.]), 5.);
+    }
+
     #[test]
     fn edt_agrees_with_all_pairs() {
         for [w, h] in [[1, 9], [9, 1], [7, 8], [23, 19]] {

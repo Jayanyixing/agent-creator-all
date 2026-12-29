@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import socketserver
+import struct
 import subprocess
 import tempfile
 import threading
@@ -49,11 +50,11 @@ def response(request):
     return success(request["params"])
 
 
-def exercise(binary, home, calls, legacy=None, enhanced=True):
+def exercise(binary, home, calls, legacy=None, enhanced=True, *, respond=response, timeout=30):
     with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Peer) as srv:
         host, port = srv.server_address
         assert port != 9876 and port != 0
-        srv.calls, srv.errors, srv.respond = [], [], response
+        srv.calls, srv.errors, srv.respond = [], [], respond
         thread = threading.Thread(target=srv.serve_forever, args=(0.01,), daemon=True)
         thread.start()
         try:
@@ -62,6 +63,8 @@ def exercise(binary, home, calls, legacy=None, enhanced=True):
                        SKETCHUP_MCP_ENHANCED="1" if enhanced else "0")
             if legacy:
                 env.update(SKETCHUP_MCP_NODE=legacy[0], SKETCHUP_MCP_UPSTREAM=legacy[1])
+            else:
+                env["SKETCHUP_MCP_NATIVE_BRIDGE"] = "1"
             req = [{"jsonrpc":"2.0","id":1,"method":"initialize",
                     "params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"fixture","version":"1"},"capabilities":{}}},
                    {"jsonrpc":"2.0","method":"notifications/initialized"},
@@ -69,7 +72,7 @@ def exercise(binary, home, calls, legacy=None, enhanced=True):
             req.extend({"jsonrpc":"2.0","id":i,"method":"tools/call","params":{"name":n,"arguments":a}}
                        for i,(n,a) in enumerate(calls,3))
             proc = subprocess.run([binary], cwd=home, env=env, text=True, input="".join(json.dumps(x)+"\n" for x in req),
-                                  capture_output=True, timeout=30, check=True)
+                                  capture_output=True, timeout=timeout, check=True)
             replies = [json.loads(x) for x in proc.stdout.splitlines()]
             assert not srv.errors and len(replies)==len(calls)+2, (srv.errors,proc.stderr)
             return [item["result"] for item in replies], srv.calls
@@ -88,6 +91,74 @@ class DesktopProcessing(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root=Path(tmp.name).resolve()
+
+    def test_preview_roundoff_and_two_file_output(self):
+        # In elevation 200 mm of ground is added on each side of the chair.
+        for tool, width, vertical, options in (("plan_symbols", 1180, False, {}),
+                                                ("plan_symbols", 1180, True, {}),
+                                                ("elevation_symbols", 780, False, {"look": "north"})):
+            with self.subTest(tool=tool, vertical=vertical):
+                def sized(request):
+                    reply = response(request)
+                    if request["cmd"] == "plan_tree":
+                        reply["result"]["defs"][0]["ob"][3:5] = [600, width] if vertical else [width, 600]
+                    elif request["cmd"] == "plan_geometry":
+                        mesh = reply["result"]["geo"]["46"]
+                        mesh["p"] = [0,0,750,width,0,750,width,600,750,0,600,750,0,0,0,width,0,0]
+                        if vertical:
+                            mesh["p"][::3], mesh["p"][1::3] = mesh["p"][1::3], mesh["p"][::3]
+                        mesh["t"] += [4,5,1,4,1,0]
+                        mesh["f"] += [2]
+                        mesh["e"] += [4,5,1,0,-1,5,1,1,0,-1,0,4,1,0,-1]
+                    return reply
+
+                stem = tool + ("Vertical" if vertical else "")
+                dxf = self.root / "drawings" / (stem + ".dxf")
+                data = self.root / "tables" / (stem + ".json")
+                args = dict(options, json_path=str(data), dxf_path=str(dxf))
+                results, _ = exercise(self.binary, self.root, [(tool, args)], respond=sized)
+                reply = results[-1]
+                self.assertFalse(reply.get("isError"), (reply, data.exists(), dxf.exists()))
+                image = base64.b64decode(reply["content"][1]["data"])
+                self.assertTrue(image.startswith(b"\x89PNG\r\n\x1a\n"))
+                w, h = struct.unpack(">II", image[16:24])
+                self.assertEqual(h if vertical else w, 1400)
+                self.assertTrue(0 < min(w, h) <= max(w, h) <= 1400)
+                self.assertTrue(dxf.read_bytes().rstrip().endswith(b"EOF"))
+                self.assertEqual(len(json.loads(data.read_text())["instances"]), 1)
+
+    def test_symbol_outputs_reject_invalid_parents_before_bridge(self):
+        parent = self.root / "ordinary-file"
+        parent.write_text("original")
+        for first_bad, existing in ((False, False), (False, True), (True, True)):
+            with self.subTest(first_bad=first_bad, existing=existing):
+                target = self.root / f"{existing}.json"
+                if existing:
+                    target.write_text("untouched")
+                args = dict(json_path=str(target), dxf_path=str(parent / "result.dxf"),
+                            overwrite=existing, preview=False)
+                if first_bad:
+                    args["dxf_path"], args["json_path"] = args["json_path"], args["dxf_path"]
+                replies, trace = exercise(self.binary, self.root, [("plan_symbols", args)])
+                self.assertTrue(replies[-1].get("isError"), replies[-1])
+                self.assertEqual(target.read_text() if target.exists() else None, "untouched" if existing else None)
+                self.assertEqual(trace, [])
+                self.assertEqual(parent.read_text(), "original")
+
+    def test_extreme_room_is_bounded_and_next_request_still_works(self):
+        # Each adversarial example runs in its own killable process.
+        shifted = dict(ROOM, points=[[x + 1e9, y - 1e9] for x, y in ROOM["points"]])
+        for length, width in ((1e307, 1e307), (1e10, 1300)):
+            with self.subTest(length=length):
+                extreme = dict(ROOM, points=[[0,0],[length,0],[length,width],[0,width]],
+                               wall_finish=200, dry_run=False)
+                replies, trace = exercise(self.binary, self.root, [
+                    ("furnish_room", extreme), ("furnish_room", shifted)
+                ], timeout=3)
+                self.assertTrue(replies[2].get("isError"), replies[2])
+                self.assertIn("span", text(replies[2]).lower())
+                self.assertTrue(json.loads(text(replies[3]))["dry_run"])
+                self.assertEqual(trace, [])
 
     def test_catalog_and_plain_commands(self):
         raw=json.loads((DATA/"tools.json").read_text())

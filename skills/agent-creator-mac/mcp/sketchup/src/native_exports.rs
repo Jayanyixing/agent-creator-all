@@ -88,6 +88,10 @@ fn publish(
 
 fn render(args: &Value, bridge: &mut Bridge) -> Result<Value, String> {
     let target = folder(args)?;
+    let explicit_name = args["name"]
+        .as_str()
+        .map(validate_export_stem)
+        .transpose()?;
     let scratch = (!bridge.exports.render_staged)
         .then(TempDir::new)
         .transpose()
@@ -96,11 +100,17 @@ fn render(args: &Value, bridge: &mut Bridge) -> Result<Value, String> {
         Some(tmp) => tmp.path().canonicalize().map_err(|e| e.to_string())?,
         None => target.clone(),
     };
-    let mut request = params(args, &["name", "scenes", "current_view", "overwrite"]);
+    let mut request = params(args, &["scenes", "current_view", "overwrite"]);
+    if let Some(name) = &explicit_name {
+        request["name"] = json!(name);
+    }
     request["folder"] = json!(dir);
     let raw = bridge.call("export_for_render", request)?;
     check_folder(&dir, &raw)?;
     let stem = validate_export_stem(raw["name"].as_str().ok_or("Missing render export name")?)?;
+    if explicit_name.as_deref().is_some_and(|name| name != stem) {
+        return Err(format!("Desktop returned an unexpected OBJ name: {stem}"));
+    }
     let obj = dir.join(format!("{stem}.obj"));
     let mtl = dir.join(format!("{stem}.mtl"));
     for (key, file) in [("obj", &obj), ("mtl", &mtl)] {

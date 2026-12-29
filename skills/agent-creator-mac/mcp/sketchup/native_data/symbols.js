@@ -3334,7 +3334,9 @@ function drawPreview(result, { max_size: maxSize = 1400, labels = true, fill = f
   }
   const SS = 2, pad = 14;
   const sc = Math.min((maxSize - 2 * pad) / Math.max(x1 - x0, 1), (maxSize - 2 * pad) / Math.max(y1 - y0, 1));
-  const W = Math.max(64, Math.ceil((x1 - x0) * sc) + 2 * pad), H = Math.max(48, Math.ceil((y1 - y0) * sc) + 2 * pad);
+  // Floating-point multiplication can overshoot the exact fit by one ulp.
+  const W = Math.min(maxSize, Math.max(64, Math.ceil((x1 - x0) * sc) + 2 * pad));
+  const H = Math.min(maxSize, Math.max(48, Math.ceil((y1 - y0) * sc) + 2 * pad));
   const w = W * SS, h = H * SS;
   const big = new Uint8Array(w * h * 3).fill(255);
   const px = (x, y, c) => {

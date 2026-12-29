@@ -23,7 +23,8 @@ const HELP: &str = r#"Usage: ac-tools img-compare --reference IMAGE --candidate 
 
 Compare a reference and a render. Outputs strict JSON to stdout and report.json,
 overlay.png (annotated), and side_by_side.png (raw). Overwrite only replaces
-the three artifacts, never inputs. Use --fit pad to keep pixels at top-left,
+the three artifacts, never inputs. Use --reference=--name.png for a filename
+beginning with option characters. Use --fit pad to keep pixels at top-left,
 or --fit reference to resize the candidate. --align bbox retains raw metrics.
 
 Spec example (mask paths relative to the spec file):
@@ -49,10 +50,13 @@ struct Options {
     overwrite: bool,
 }
 
-fn parse(args: &[String]) -> Result<Options> {
+fn parse(args: &[String]) -> Result<Option<Options>> {
     let mut options = Options::default();
     let mut flags = args.iter();
     while let Some(arg) = flags.next() {
+        if matches!(arg.as_str(), "-h" | "--help") {
+            return Ok(None);
+        }
         let (key, value) = arg
             .split_once('=')
             .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
@@ -61,8 +65,13 @@ fn parse(args: &[String]) -> Result<Options> {
             continue;
         }
         let value = value
-            .or_else(|| flags.next().map(String::as_str))
-            .filter(|s| !s.is_empty() && !s.starts_with("--"))
+            .or_else(|| {
+                flags
+                    .next()
+                    .map(String::as_str)
+                    .filter(|v| *v != "-h" && !v.starts_with("--"))
+            })
+            .filter(|v| !v.is_empty())
             .ok_or_else(|| format!("Expected a value for {key}"))?;
         match key {
             "--reference" => options.paths[0] = expand(value),
@@ -78,7 +87,7 @@ fn parse(args: &[String]) -> Result<Options> {
     {
         return Err("--reference, --candidate and --out are required".into());
     }
-    Ok(options)
+    Ok(Some(options))
 }
 
 fn check_keys(v: &Value, allowed: &[&str], label: &str) -> Result<()> {
@@ -135,12 +144,13 @@ fn extract(
             path.as_str()
                 .ok_or_else(|| format!("{label}.mask must be a file path"))?,
         );
-        let external = raster::read(&path)?;
+        let external = raster::Source::open(&path)?;
         if external.size != img.size {
             return Err(format!(
                 "{label}: mask dimensions must match its source image"
             ));
         }
+        let external = external.decode()?;
         inputs.push(path);
         return Ok(Some(
             external
@@ -293,11 +303,11 @@ fn compare(mut args: Options) -> Result<String> {
         inputs.push(p.clone());
     }
     let (a, b) = rayon::join(
-        || raster::read(&args.paths[0]),
-        || raster::read(&args.paths[1]),
+        || raster::Source::open(&args.paths[0]),
+        || raster::Source::open(&args.paths[1]),
     );
-    let source = [a?, b?];
-    let dimensions = [source[0].size, source[1].size];
+    let (a, b) = (a?, b?);
+    let dimensions = [a.size, b.size];
     let resize = args.fit == "reference";
     if dimensions[0] != dimensions[1] && args.fit.is_empty() {
         return Err(format!("Image dimensions differ ({:?} vs {:?}); explicitly choose --fit pad or --fit reference",dimensions[0],dimensions[1]));
@@ -307,7 +317,10 @@ fn compare(mut args: Options) -> Result<String> {
     } else {
         std::array::from_fn(|i| dimensions[0][i].max(dimensions[1][i]))
     };
-    raster::check_size(size)?;
+    // Validate both final canvases before decoding either pixel buffer.
+    raster::output_sizes(size)?;
+    let (a, b) = rayon::join(|| a.decode(), || b.decode());
+    let source = [a?, b?];
     let mut original: Pair = [None, None];
     for (i, side) in SIDES.iter().enumerate() {
         original[i] = extract(
@@ -415,12 +428,12 @@ fn compare(mut args: Options) -> Result<String> {
 }
 
 pub fn run(args: &[String]) -> u8 {
-    if args.iter().any(|s| matches!(s.as_str(), "-h" | "--help")) {
-        println!("{HELP}");
-        return 0;
-    }
-    match parse(args).and_then(compare) {
-        Ok(report) => {
+    match parse(args).and_then(|options| options.map(compare).transpose()) {
+        Ok(None) => {
+            println!("{HELP}");
+            0
+        }
+        Ok(Some(report)) => {
             println!("{report}");
             0
         }
@@ -428,5 +441,26 @@ pub fn run(args: &[String]) -> u8 {
             eprintln!("{}", json!({"status":"error","error":error}));
             2
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn help_is_an_option_only_outside_values() {
+        let args = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        assert!(parse(&args("--help")).unwrap().is_none());
+        assert!(parse(&args("--reference -h --candidate b --out out")).is_err());
+        assert!(parse(&args("--reference a --candidate b --out --help")).is_err());
+        let options = parse(&args("--reference=--help --candidate=-h --out=--val"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            options.paths,
+            [PathBuf::from("--help"), PathBuf::from("-h")]
+        );
+        assert_eq!(options.out, PathBuf::from("--val"));
     }
 }

@@ -20,13 +20,40 @@ impl Image {
     }
 }
 
-pub(super) fn check_size([w, h]: Size) -> Result<()> {
-    if w == 0 || h == 0 || w.checked_mul(h).is_none_or(|n| n > 100_000_000) {
-        return Err(format!(
-            "Invalid or oversized image canvas: {w}x{h} (limit 100 million pixels)"
-        ));
+const MAX_SIDE: usize = 65_535;
+const MAX_PIXELS: usize = 100_000_000;
+
+fn check_size([w, h]: Size) -> Result<()> {
+    if w == 0
+        || h == 0
+        || w > MAX_SIDE
+        || h > MAX_SIDE
+        || w.checked_mul(h).is_none_or(|n| n > MAX_PIXELS)
+    {
+        return Err(format!("Invalid or oversized image canvas: {w}x{h} (limit {MAX_SIDE} per side and {MAX_PIXELS} pixels)"));
     }
     Ok(())
+}
+
+pub(super) fn output_sizes([w, h]: Size) -> Result<[Size; 2]> {
+    // Check the operands first, so even a size near usize::MAX cannot
+    // overflow the frame/header arithmetic. Check the actual allocations too.
+    check_size([w, h])?;
+    let overlay = [w, h + 24];
+    let side = [2 * w + 8, h + 48];
+    check_size(overlay).map_err(|e| format!("overlay.png: {e}"))?;
+    check_size(side).map_err(|e| format!("side_by_side.png: {e}"))?;
+    Ok([overlay, side])
+}
+
+fn image_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SIDE as u32);
+    limits.max_image_height = Some(MAX_SIDE as u32);
+    // 100 million 16-bit RGBA pixels need 800,000,000 bytes, plus decoder
+    // scratch space. This budget is per decoder, not an eager allocation.
+    limits.max_alloc = Some(1024 * 1024 * 1024);
+    limits
 }
 
 // The decoder may return pixels after an incomplete scan. Check for an
@@ -57,33 +84,59 @@ fn jpeg_complete(bytes: &[u8]) -> bool {
     false
 }
 
-pub(super) fn read(path: &Path) -> Result<Image> {
-    let bytes = read_file(path)?;
-    let err = |e: image::ImageError| format!("{}: {e}", path.display());
-    let format = image::guess_format(&bytes).map_err(err)?;
-    if format == ImageFormat::Png && !bytes.windows(8).rev().any(|w| w == b"IEND\xaeB\x60\x82") {
-        return Err(format!("Truncated PNG: {}", path.display()));
+pub(super) struct Source<'a> {
+    bytes: Vec<u8>,
+    path: &'a Path,
+    format: ImageFormat,
+    pub size: Size,
+}
+
+impl<'a> Source<'a> {
+    pub fn open(path: &'a Path) -> Result<Self> {
+        let bytes = read_file(path)?;
+        let err = |e: image::ImageError| format!("{}: {e}", path.display());
+        let format = image::guess_format(&bytes).map_err(err)?;
+        if format == ImageFormat::Png && !bytes.windows(8).rev().any(|w| w == b"IEND\xaeB\x60\x82")
+        {
+            return Err(format!("Truncated PNG: {}", path.display()));
+        }
+        if format == ImageFormat::Jpeg && !jpeg_complete(&bytes) {
+            return Err(format!("Truncated JPEG: {}", path.display()));
+        }
+        let mut reader = ImageReader::with_format(Cursor::new(bytes.as_slice()), format);
+        // The PNG reader validates these dimensions before allocating scanlines.
+        reader.limits(image_limits());
+        let (w, h) = reader.into_dimensions().map_err(err)?;
+        let size = [w as usize, h as usize];
+        check_size(size)?;
+        Ok(Self {
+            bytes,
+            path,
+            format,
+            size,
+        })
     }
-    if format == ImageFormat::Jpeg && !jpeg_complete(&bytes) {
-        return Err(format!("Truncated JPEG: {}", path.display()));
+
+    pub fn decode(self) -> Result<Image> {
+        let mut reader = ImageReader::with_format(Cursor::new(self.bytes), self.format);
+        reader.limits(image_limits());
+        let img = reader
+            .decode()
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        let size = self.size;
+        let pixels = match img {
+            DynamicImage::ImageLuma16(buf) => buf
+                .as_raw()
+                .iter()
+                .flat_map(|&l| {
+                    let v = l.min(255) as u8;
+                    [v, v, v, 255]
+                })
+                .collect(),
+            other => other.into_rgba8().into_raw(),
+        };
+        Ok(Image { size, pixels })
     }
-    let reader = || ImageReader::with_format(Cursor::new(bytes.as_slice()), format);
-    let (w, h) = reader().into_dimensions().map_err(err)?;
-    let size = [w as usize, h as usize];
-    check_size(size)?;
-    let img = reader().decode().map_err(err)?;
-    let pixels = match img {
-        DynamicImage::ImageLuma16(buf) => buf
-            .as_raw()
-            .iter()
-            .flat_map(|&l| {
-                let v = l.min(255) as u8;
-                [v, v, v, 255]
-            })
-            .collect(),
-        other => other.into_rgba8().into_raw(),
-    };
-    Ok(Image { size, pixels })
 }
 
 // Match OpenCV's 8-bit RGB2HSV fixed-point conversion, including its
@@ -158,10 +211,13 @@ pub(super) fn fit_mask(
 // contributions are transparent black.
 fn affine_axis(len: usize, s: f64, t: f64, linear: bool) -> Vec<i64> {
     let inv = (1. / (s * s)) * s;
-    let offset = (-inv * t * 1024.).round_ties_even() as i64 + if linear { 16 } else { 512 };
+    // An unrepresentable source coordinate is outside the canvas. Saturate
+    // before the fractional-bit shift rather than wrapping into the image.
+    let offset =
+        ((-inv * t * 1024.).round_ties_even() as i64).saturating_add(if linear { 16 } else { 512 });
     (0..len)
         .map(|i| {
-            ((inv * i as f64 * 1024.).round_ties_even() as i64 + offset)
+            ((inv * i as f64 * 1024.).round_ties_even() as i64).saturating_add(offset)
                 >> if linear { 5 } else { 10 }
         })
         .collect()
@@ -322,11 +378,12 @@ impl Drawings {
     ) -> Result<()> {
         let size = self.size;
         let [w, h] = size;
+        let [overlay_size, side_size] = output_sizes(size)?;
         let (a, b) = rayon::join(|| fit(a, size, resize), || fit(b, size, resize));
         let (p, q) = (a.pixels(), b.pixels());
         let (overlay, side) = rayon::join(
             || {
-                let mut canvas = Canvas::new([w, h + 24]);
+                let mut canvas = Canvas::new(overlay_size);
                 let map = matrix.map(|m| {
                     (
                         affine_axis(w, m[0][0], m[0][2], true),
@@ -375,8 +432,8 @@ impl Drawings {
                 save_rgb(&out.join(NAMES[1]), canvas.size, &canvas.bytes)
             },
             || {
-                let stride = 2 * w + 8;
-                let mut canvas = Canvas::new([stride, h + 48]);
+                let stride = side_size[0];
+                let mut canvas = Canvas::new(side_size);
                 canvas.bytes[24 * stride * 3..(24 + h) * stride * 3]
                     .par_chunks_mut(stride * 3)
                     .enumerate()
@@ -545,6 +602,51 @@ fn font(c: char) -> Option<(&'static ttf_parser::Face<'static>, ttf_parser::Glyp
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reject_extreme_canvases_before_allocating_pixels() {
+        for size in [
+            [2_000_000, 1],
+            [1, 2_000_000],
+            [100_000_000, 1],
+            [1, 100_000_000],
+            [usize::MAX, 1],
+            [1, usize::MAX],
+            [usize::MAX, usize::MAX],
+            [0, 1],
+        ] {
+            assert!(output_sizes(size).is_err(), "{size:?}");
+        }
+        assert_eq!(
+            output_sizes([4000, 3000]).unwrap(),
+            [[4000, 3024], [8008, 3048]]
+        );
+        assert!(output_sizes([10000, 10000])
+            .unwrap_err()
+            .contains("overlay.png"));
+        assert!(output_sizes([8000, 7000])
+            .unwrap_err()
+            .contains("side_by_side.png"));
+        assert!(output_sizes([32763, 1]).is_ok());
+        assert!(output_sizes([32764, 1]).is_err());
+        assert!(output_sizes([1, 65487]).is_ok());
+        assert!(output_sizes([1, 65488]).is_err());
+        // A 16-bit RGBA source may be downscaled to a much smaller reference.
+        // Limits::reserve only adjusts a counter. No large buffer is allocated.
+        assert!(check_size([10000, 10000]).is_ok());
+        assert!(check_size([10000, 10001]).is_err());
+        assert!(image_limits().reserve(800_000_000).is_ok());
+    }
+
+    #[test]
+    fn extreme_inverse_coordinates_stay_outside_the_canvas() {
+        for linear in [false, true] {
+            let pos = affine_axis(3, 1e-20, -1e20, linear);
+            let neg = affine_axis(1, 1e-20, 1e20, linear);
+            assert!(pos.iter().all(|x| *x > MAX_SIDE as i64));
+            assert!(neg[0] < 0);
+        }
+    }
+
     #[test]
     fn truncated_jpeg_cannot_use_a_thumbnail_end_marker() {
         let mut data = Vec::new();

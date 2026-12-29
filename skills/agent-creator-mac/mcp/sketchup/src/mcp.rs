@@ -1575,6 +1575,9 @@ impl McpServer {
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "'folder' is required for export_for_render".to_string())?;
                 let real_folder = PathBuf::from(raw_folder);
+                if !real_folder.is_absolute() {
+                    return Err("folder must be an absolute path".into());
+                }
                 if fs::symlink_metadata(&real_folder).is_ok()
                     && !fs::metadata(&real_folder)
                         .map(|m| m.is_dir())
