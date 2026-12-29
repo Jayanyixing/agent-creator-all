@@ -31,21 +31,24 @@ fn walk_resolved(
                 }
                 match fs::symlink_metadata(&*base) {
                     Ok(lm) if lm.file_type().is_symlink() => match fs::metadata(&*base) {
-                        Ok(m) if m.is_dir() => {
-                            if let Ok(canon) = fs::canonicalize(&*base) {
-                                *base = canon;
-                                base.pop();
-                            } else {
+                        Ok(m) if m.is_dir() => match fs::canonicalize(&*base) {
+                            Ok(canon) => match fs::symlink_metadata(canon.join("..")) {
+                                Ok(_) => {
+                                    *base = canon;
+                                    base.pop();
+                                }
+                                Err(e) => {
+                                    *invalid_parent = true;
+                                    invalid_err.get_or_insert(e);
+                                    base.push("..");
+                                }
+                            },
+                            Err(e) => {
                                 *invalid_parent = true;
-                                invalid_err.get_or_insert_with(|| {
-                                    io::Error::new(
-                                        io::ErrorKind::NotFound,
-                                        format!("Cannot resolve symlink '{}'", base.display()),
-                                    )
-                                });
+                                invalid_err.get_or_insert(e);
                                 base.push("..");
                             }
-                        }
+                        },
                         Ok(_) => {
                             *invalid_parent = true;
                             invalid_err.get_or_insert_with(|| {
@@ -66,9 +69,16 @@ fn walk_resolved(
                         });
                         base.push("..");
                     }
-                    Ok(_) => {
-                        base.pop();
-                    }
+                    Ok(_) => match fs::symlink_metadata(base.join("..")) {
+                        Ok(_) => {
+                            base.pop();
+                        }
+                        Err(e) => {
+                            *invalid_parent = true;
+                            invalid_err.get_or_insert(e);
+                            base.push("..");
+                        }
+                    },
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
                         base.pop();
                     }

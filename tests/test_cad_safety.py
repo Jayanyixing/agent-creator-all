@@ -1527,3 +1527,81 @@ raise ValueError('drawing failed')
         self.assertEqual(sum_con["total_entities"], 2, sum_con)
         self.assertEqual(sum_con["layouts"][0]["entity_count"], 0, sum_con)
         self.assertEqual(sum_con["extents"]["max"][:2], [100.0, 100.0], sum_con["extents"])
+
+        # R23 CAD checks:
+        # 1. C1: 1e305 SPLINE array normalizes SVG viewBox (<=10300) and stays bounded (never 319 MB).
+        sp_bomb = self.root / "r23_spline_1e305.dxf"
+        sp_parts = [
+            "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n5\nB1\n2\nS1\n10\n0\n20\n0\n",
+            "0\nSPLINE\n5\nSP1\n8\n0\n70\n8\n71\n1\n72\n45\n73\n43\n74\n0\n",
+            "40\n0\n",
+        ]
+        for i in range(43):
+            sp_parts.append(f"40\n{i}\n")
+        sp_parts.append("40\n42\n")
+        for i in range(43):
+            v = "1e305" if (i % 2) else "0"
+            sp_parts.append(f"10\n{v}\n20\n{v}\n")
+        sp_parts.append(
+            "0\nENDBLK\n5\nB2\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n"
+            "0\nINSERT\n5\nI1\n8\n0\n2\nS1\n10\n0\n20\n0\n70\n40\n71\n25\n44\n0\n45\n0\n"
+            "0\nENDSEC\n0\nEOF\n"
+        )
+        sp_bomb.write_text("".join(sp_parts), encoding="utf-8")
+        sp_bomb_svg = self.root / "r23_spline_1e305.svg"
+        res_spb = json.loads(subprocess.run([str(CAD_DXF_BIN), "preview", str(sp_bomb), str(sp_bomb_svg)], capture_output=True, text=True, check=True, timeout=10).stdout)
+        self.assertTrue(res_spb.get("incomplete"), res_spb)
+        self.assertLess(sp_bomb_svg.stat().st_size, 17 * 1024 * 1024)
+        m_vb = re.search(r'viewBox="0 0 ([\d.]+) ([\d.]+)"', sp_bomb_svg.read_text(encoding="utf-8")[:512])
+        self.assertIsNotNone(m_vb)
+        self.assertLessEqual(float(m_vb.group(1)), 10301.0)
+
+        # 2. C2: 10,000-vertex zig-zag solid HATCH and 200x2000 CJK width_factor=0.001 TEXT trip RasterBudget quickly.
+        zz_dxf = self.root / "r23_zigzag.dxf"
+        zz_parts = ["0\nSECTION\n2\nENTITIES\n0\nHATCH\n5\nH1\n8\n0\n2\nSOLID\n70\n1\n71\n0\n91\n1\n92\n2\n72\n0\n73\n1\n93\n10000\n"]
+        for i in range(10000):
+            zz_parts.append(f"10\n{i * 0.01:.4f}\n20\n{100.0 if (i % 2) else 0.0}\n")
+        zz_parts.append("97\n0\n75\n0\n76\n1\n0\nENDSEC\n0\nEOF\n")
+        zz_dxf.write_text("".join(zz_parts), encoding="utf-8")
+        res_zz = json.loads(subprocess.run([str(CAD_DXF_BIN), "preview", str(zz_dxf), str(self.root / "r23_zz.png")], capture_output=True, text=True, check=True, timeout=5).stdout)
+        self.assertTrue(res_zz.get("incomplete"), res_zz)
+
+        cjk_dxf = self.root / "r23_cjk_glyph_bomb.dxf"
+        cjk_parts = ["0\nSECTION\n2\nENTITIES\n"]
+        big_txt = "鬱" * 2000
+        for i in range(50):
+            cjk_parts.append(f"0\nTEXT\n5\n{i + 100:X}\n8\n0\n10\n0\n20\n{i}\n40\n10\n41\n0.001\n1\n{big_txt}\n")
+        cjk_parts.append("0\nENDSEC\n0\nEOF\n")
+        cjk_dxf.write_text("".join(cjk_parts), encoding="utf-8")
+        res_cjk = json.loads(subprocess.run([str(CAD_DXF_BIN), "preview", str(cjk_dxf), str(self.root / "r23_cjk.png")], capture_output=True, text=True, check=True, timeout=5).stdout)
+        self.assertTrue(res_cjk.get("incomplete"), res_cjk)
+
+        # 3. C3: direct `<chmod000>/../out` and `<symlink_to_chmod000>/../out` rejected by Rust & Python paths.
+        lock_dir2 = self.root / "r23_no_access"
+        lock_dir2.mkdir()
+        sym_lock = self.root / "r23_sym_no_access"
+        sym_lock.symlink_to(lock_dir2)
+        lock_dir2.chmod(0o000)
+        try:
+            for bad_out in (lock_dir2 / ".." / "r23_esc_dir.png", sym_lock / ".." / "r23_esc_sym.png"):
+                p_bad = subprocess.run([str(CAD_DXF_BIN), "preview", str(lay_dxf), str(bad_out)], capture_output=True, text=True)
+                self.assertNotEqual(p_bad.returncode, 0, (bad_out, p_bad.stdout))
+                self.assertFalse((self.root / bad_out.name).exists())
+                with self.assertRaises(Exception):
+                    py_accore.resolve_output_parent(bad_out.parent)
+        finally:
+            lock_dir2.chmod(0o755)
+
+        # 4. C4: DXF with TABLES/BLOCK_RECORD (*Model_Space=1F) and NO OBJECTS/LAYOUT still routes 330=1F+67=1 to Model.
+        no_obj_330 = self.root / "r23_no_objects_330.dxf"
+        no_obj_330.write_text(
+            "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n"
+            "0\nBLOCK_RECORD\n5\n1F\n2\n*Model_Space\n0\nBLOCK_RECORD\n5\n1B\n2\n*Paper_Space\n0\nENDTAB\n0\nENDSEC\n"
+            "0\nSECTION\n2\nENTITIES\n"
+            "0\nLINE\n5\n100\n330\n1F\n67\n1\n8\n0\n10\n0\n20\n0\n11\n100\n21\n0\n"
+            "0\nENDSEC\n0\nEOF\n",
+            encoding="utf-8",
+        )
+        sum_no = json.loads(subprocess.run([str(CAD_DXF_BIN), "summary", str(no_obj_330)], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(sum_no["total_entities"], 1, sum_no)
+        self.assertEqual(sum_no["layouts"], [], sum_no)

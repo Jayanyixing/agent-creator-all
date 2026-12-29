@@ -152,10 +152,19 @@ def _resolve_output_parent(parent: Path) -> Path:
                         raise DrawingError(f"Cannot traverse symlink '{base}': {exc}") from exc
                     if not _stat.S_ISDIR(mst.st_mode):
                         raise DrawingError(f"Not a directory: '{base}'")
-                    base = base.resolve(strict=True).parent
+                    try:
+                        canon = base.resolve(strict=True)
+                        os.lstat(canon / "..")
+                    except OSError as exc:
+                        raise DrawingError(f"Cannot traverse '{base}': {exc}") from exc
+                    base = canon.parent
                 elif not _stat.S_ISDIR(st.st_mode):
                     raise DrawingError(f"Not a directory: '{base}'")
                 else:
+                    try:
+                        os.lstat(base / "..")
+                    except OSError as exc:
+                        raise DrawingError(f"Cannot traverse '{base}': {exc}") from exc
                     base = base.parent
                 continue
             try:

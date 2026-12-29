@@ -470,6 +470,8 @@ pub struct SketchUpApi {
     pub SUSceneGetUseHiddenObjects: unsafe extern "C" fn(SUSceneRef, *mut bool) -> c_int,
     pub SUSceneGetUseHiddenGeometry: Option<unsafe extern "C" fn(SUSceneRef, *mut bool) -> c_int>,
     pub SUSceneGetUseShadowInfo: unsafe extern "C" fn(SUSceneRef, *mut bool) -> c_int,
+    pub SUSceneGetShadowInfo:
+        Option<unsafe extern "C" fn(SUSceneRef, *mut SUShadowInfoRef) -> c_int>,
     pub SUSceneGetUseSectionPlanes: unsafe extern "C" fn(SUSceneRef, *mut bool) -> c_int,
     pub SUSceneGetUseRenderingOptions: unsafe extern "C" fn(SUSceneRef, *mut bool) -> c_int,
     pub SUSceneGetUseAxes: unsafe extern "C" fn(SUSceneRef, *mut bool) -> c_int,
@@ -861,6 +863,7 @@ impl SketchUpApi {
                 SUSceneGetUseHiddenObjects: load_sym!(lib, SUSceneGetUseHiddenObjects),
                 SUSceneGetUseHiddenGeometry: load_opt_sym!(lib, SUSceneGetUseHiddenGeometry),
                 SUSceneGetUseShadowInfo: load_sym!(lib, SUSceneGetUseShadowInfo),
+                SUSceneGetShadowInfo: load_opt_sym!(lib, SUSceneGetShadowInfo),
                 SUSceneGetUseSectionPlanes: load_sym!(lib, SUSceneGetUseSectionPlanes),
                 SUSceneGetUseRenderingOptions: load_sym!(lib, SUSceneGetUseRenderingOptions),
                 SUSceneGetUseAxes: load_sym!(lib, SUSceneGetUseAxes),

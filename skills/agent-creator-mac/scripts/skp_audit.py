@@ -518,7 +518,7 @@ def _run_rust_audit(
     verify_sdk: bool = False,
 ) -> tuple[int, str, str]:
     cmd = [str(rust_bin), "audit", str(path), "--min-bytes", str(min_bytes)]
-    if expected_version:
+    if expected_version is not None:
         cmd.extend(["--expected-version", expected_version])
     if require_thumbnail:
         cmd.append("--require-thumbnail")
@@ -806,7 +806,7 @@ def audit_skp(
         if extract_thumbnail is not None:
             raise ValueError(f"No 2021+ ZIP container found in '{path}' (cannot extract PNG thumbnail)")
 
-    if expected_version:
+    if expected_version is not None:
         ok, detail = _expected_matches(expected_version, header, format_family)
         add("PASS" if ok else "FAIL", "expected_version", detail)
 

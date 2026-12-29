@@ -410,26 +410,37 @@ pub const EXTRA_INSTRUCTIONS: &str = "\nSketchUp Dual-Engine MCP (sketchup-mcp-r
 - export_for_render defaults blender_script=false and writes <name>_sun.json for automatic Blender sky sync.";
 
 pub fn decorate_stock_tools(stock_tools: Vec<Value>) -> Vec<Value> {
+    let has_run_ruby = stock_tools
+        .iter()
+        .any(|t| t.get("name").and_then(|v| v.as_str()) == Some("run_ruby"));
     let mut out: Vec<Value> = stock_tools
         .into_iter()
         .map(|mut t| {
             let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
             if name == "save_model" {
                 if let Some(desc) = t.get("description").and_then(|v| v.as_str()).map(String::from) {
-                    t["description"] = json!(format!(
-                        "{desc} Enhanced: auto-creates parent folder, verifies written size/header, and supports optional SketchUp format version (e.g. '2021', '2020', '2018'). For legacy formats (2020 and earlier), provide a new path or set overwrite=true to convert the current file in place."
-                    ));
+                    if has_run_ruby {
+                        t["description"] = json!(format!(
+                            "{desc} Enhanced: auto-creates parent folder, verifies written size/header, and supports optional SketchUp format version (e.g. '2021', '2020', '2018'). For legacy formats (2020 and earlier), provide a new path or set overwrite=true to convert the current file in place."
+                        ));
+                    } else {
+                        t["description"] = json!(format!(
+                            "{desc} Enhanced: auto-creates parent folder and verifies written size/header."
+                        ));
+                    }
                 }
-                if let Some(props) = t.pointer_mut("/inputSchema/properties").and_then(|v| v.as_object_mut()) {
-                    props.insert(
-                        "version".into(),
-                        json!({
-                            "type": "string",
-                            "description": "Optional SKP format version (e.g. 'current', '2021', '2020', '2018', '2017', '8')"
-                        }),
-                    );
+                if has_run_ruby {
+                    if let Some(props) = t.pointer_mut("/inputSchema/properties").and_then(|v| v.as_object_mut()) {
+                        props.insert(
+                            "version".into(),
+                            json!({
+                                "type": "string",
+                                "description": "Optional SKP format version (e.g. 'current', '2021', '2020', '2018', '2017', '8')"
+                            }),
+                        );
+                    }
                 }
-            } else if name == "screenshot" {
+            } else if name == "screenshot" && has_run_ruby {
                 if let Some(desc) = t.get("description").and_then(|v| v.as_str()).map(String::from) {
                     t["description"] = json!(format!(
                         "{desc} Enhanced: supports format='jpeg' (smaller/faster preview) and quality."
@@ -441,9 +452,15 @@ pub fn decorate_stock_tools(stock_tools: Vec<Value>) -> Vec<Value> {
                 }
             } else if name == "export_for_render" {
                 if let Some(desc) = t.get("description").and_then(|v| v.as_str()).map(String::from) {
-                    t["description"] = json!(format!(
-                        "{desc} Enhanced: defaults blender_script=false (use scripts/blender_render.py), writes <name>_sun.json for sun/shadow sync (export_sun=true), and supports doublesided_faces=true. With overwrite=true, setting export_cameras, export_lights or export_sun to false removes the matching prior JSON in the same transaction."
-                    ));
+                    if has_run_ruby {
+                        t["description"] = json!(format!(
+                            "{desc} Enhanced: defaults blender_script=false (use scripts/blender_render.py), writes <name>_sun.json for sun/shadow sync (export_sun=true), and supports doublesided_faces=true. With overwrite=true, setting export_cameras, export_lights or export_sun to false removes the matching prior JSON in the same transaction."
+                        ));
+                    } else {
+                        t["description"] = json!(format!(
+                            "{desc} Enhanced: defaults blender_script=false (use scripts/blender_render.py). With overwrite=true, setting export_cameras or export_lights to false removes the matching prior JSON in the same transaction."
+                        ));
+                    }
                 }
                 if let Some(props) = t.pointer_mut("/inputSchema/properties").and_then(|v| v.as_object_mut()) {
                     if let Some(bs) = props.get_mut("blender_script").and_then(|v| v.as_object_mut()) {
@@ -453,8 +470,10 @@ pub fn decorate_stock_tools(stock_tools: Vec<Value>) -> Vec<Value> {
                     }
                     props.insert("export_cameras".into(), json!({ "type": "boolean", "default": true, "description": "Publish <name>_cameras.json" }));
                     props.insert("export_lights".into(), json!({ "type": "boolean", "default": true, "description": "Publish <name>_lights.json" }));
-                    props.insert("export_sun".into(), json!({ "type": "boolean", "default": true, "description": "Write <name>_sun.json with SketchUp ShadowInfo & solar elevation/azimuth" }));
-                    props.insert("doublesided_faces".into(), json!({ "type": "boolean", "default": false, "description": "Export both front and back faces to prevent dark/missing reversed faces in Blender" }));
+                    if has_run_ruby {
+                        props.insert("export_sun".into(), json!({ "type": "boolean", "default": true, "description": "Write <name>_sun.json with SketchUp ShadowInfo & solar elevation/azimuth" }));
+                        props.insert("doublesided_faces".into(), json!({ "type": "boolean", "default": false, "description": "Export both front and back faces to prevent dark/missing reversed faces in Blender" }));
+                    }
                 }
             }
             t
@@ -465,7 +484,6 @@ pub fn decorate_stock_tools(stock_tools: Vec<Value>) -> Vec<Value> {
         .iter()
         .filter_map(|t| t.get("name").and_then(|v| v.as_str()).map(String::from))
         .collect();
-    let has_run_ruby = existing.contains("run_ruby");
 
     for extra in desktop_extra_tools() {
         let name = extra["name"].as_str().unwrap_or("");

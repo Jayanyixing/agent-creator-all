@@ -92,6 +92,11 @@ pub fn validate_export_stem(raw: &str) -> Result<String, String> {
             "Export 'name' must not have leading or trailing whitespace: '{raw}'"
         ));
     }
+    if raw.chars().any(|c| c.is_control()) {
+        return Err(format!(
+            "Export 'name' must not contain control characters: {raw:?}"
+        ));
+    }
     if raw.contains('/') || raw.contains('\\') || raw.contains('\0') {
         return Err(format!(
             "Export 'name' must be a single filename without path separators: '{raw}'"
@@ -2233,6 +2238,31 @@ fn read_shadow_info_json(api: &SketchUpApi, model: SUModelRef) -> Value {
             return Value::Null;
         }
     }
+    read_shadow_info_from_ref(api, si)
+}
+
+fn read_scene_or_model_shadow_info_json(
+    api: &SketchUpApi,
+    model: SUModelRef,
+    target_scene: Option<SUSceneRef>,
+) -> Value {
+    if let Some(sc) = target_scene {
+        let mut use_shadow = false;
+        unsafe {
+            if (api.SUSceneGetUseShadowInfo)(sc, &mut use_shadow) == SU_ERROR_NONE && use_shadow {
+                if let Some(get_si) = api.SUSceneGetShadowInfo {
+                    let mut si = SUShadowInfoRef::null();
+                    if get_si(sc, &mut si) == SU_ERROR_NONE && si.is_valid() {
+                        return read_shadow_info_from_ref(api, si);
+                    }
+                }
+            }
+        }
+    }
+    read_shadow_info_json(api, model)
+}
+
+fn read_shadow_info_from_ref(api: &SketchUpApi, si: SUShadowInfoRef) -> Value {
     let read_val = |key: &str| -> Option<Value> {
         let ckey = CString::new(key).ok()?;
         let mut tv = SUTypedValueRef::null();
@@ -4907,7 +4937,7 @@ pub fn headless_export_obj(
 
         let mut sun_summary = Value::Null;
         if export_sun {
-            let sun = read_shadow_info_json(api, model);
+            let sun = read_scene_or_model_shadow_info_json(api, model, target_scene_ref);
             let stg_sun = staging.path().join(format!("{stem}_sun.json"));
             fs::write(
                 &stg_sun,

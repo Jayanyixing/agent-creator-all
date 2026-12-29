@@ -73,7 +73,8 @@ fn build_catalog() -> Vec<Value> {
                     "dpi": { "type": "integer", "default": 150, "description": "Raster resolution for .png output (default 150)." },
                     "width_in": { "type": "number", "default": 16.0, "description": "Figure width in inches for .png output." },
                     "height_in": { "type": "number", "default": 12.0, "description": "Figure height in inches for .png output." },
-                    "stroke_px": { "type": "number", "default": 1.4, "description": "Minimum stroke width in pixels for .svg output." }
+                    "stroke_px": { "type": "number", "default": 1.4, "description": "Minimum stroke width in pixels for .svg output." },
+                    "timeout": { "type": "integer", "default": 60, "description": "Max render seconds before aborting preview (default 60)." }
                 },
                 "required": ["path"]
             }
@@ -374,7 +375,8 @@ pub fn dispatch_tool(name: &str, raw_args: Option<&Value>) -> Value {
                     json!({ "ok": false, "error": "Missing required argument 'path'" }),
                 );
             };
-            let output_path = arg_str(args, "output_path", "");
+            let output_path = arg_str(args, "output_path", "").to_string();
+            let timeout = arg_u64(args, "timeout", 60);
             let opts = PreviewOptions {
                 layout: arg_str(args, "layout", "Model").to_string(),
                 mono: arg_bool(args, "mono", false),
@@ -383,8 +385,24 @@ pub fn dispatch_tool(name: &str, raw_args: Option<&Value>) -> Value {
                 height_in: arg_f64(args, "height_in", 12.0),
                 stroke_px: arg_f64(args, "stroke_px", 1.4),
                 display_px: 800.0,
+                timeout_secs: Some(timeout),
             };
-            preview(path, output_path, &opts)
+            let path = path.to_string();
+            let (tx, rx) = mpsc::sync_channel(1);
+            match std::thread::Builder::new()
+                .name("drawing-preview".into())
+                .spawn(move || {
+                    let _ = tx.send(preview(&path, &output_path, &opts));
+                }) {
+                Err(e) => json!({"ok":false,"error":format!("Cannot start preview: {e}")}),
+                Ok(_) => match rx.recv_timeout(Duration::from_secs(timeout)) {
+                    Ok(report) => report,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        json!({"ok":false,"error":format!("drawing_preview timed out after {timeout}s")})
+                    }
+                    Err(_) => json!({"ok":false,"error":"drawing_preview worker stopped"}),
+                },
+            }
         }
         "autocad_status" => autocad_status(),
         "autocad_accoreconsole_switches" => autocad_accoreconsole_switches(),

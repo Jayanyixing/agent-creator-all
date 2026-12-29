@@ -409,3 +409,44 @@ class NativeBridgeTest(unittest.TestCase):
         results, _ = self.call([("export_for_render", args)], export)
         self.error(results[0], "rolled back cleanly")
         self.assertEqual({p.name: p.read_bytes() for p in out.iterdir()}, previous)
+
+    def test_r23_save_model_cleans_orphan_dirs_and_routes_versionless_without_ruby(self):
+        # 1. Failed save_model must remove newly created empty parent directories.
+        orphan_root = self.home / "r23_orphan_parent"
+        orphan_target = orphan_root / "nested" / "model.skp"
+        results, _ = self.call(
+            [("save_model", {"path": str(orphan_target)})],
+            lambda q: {"ok": False, "error": "disk full in SketchUp"},
+        )
+        self.error(results[0], "disk full")
+        self.assertFalse(orphan_root.exists(), "orphan parent dirs must be cleaned up on save_model failure")
+
+        # 2. With SKETCHUP_MCP_RUN_RUBY=0, versionless aliases ("2026"/"latest") route to upstream save_model,
+        #    while legacy "2020" fails BEFORE creating parent directories.
+        legacy_root = self.home / "r23_legacy_noruby"
+        legacy_target = legacy_root / "old.skp"
+        v26_target = self.home / "r23_v26_noruby" / "new.skp"
+
+        def write_v26(q):
+            p = Path(q["params"]["path"])
+            import io, zipfile
+            header = "\ufeffSketchUp Model\ufeff{26.0.428}\ufeff".encode("utf-16-le")
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr("model.dat", b"x" * 256)
+            p.write_bytes(header + buf.getvalue())
+            return success({"ok": True, "path": str(p)})
+
+        results, calls = self.call(
+            [
+                ("save_model", {"path": str(legacy_target), "version": "2020"}),
+                ("save_model", {"path": str(v26_target), "version": "2026"}),
+            ],
+            write_v26,
+            SKETCHUP_MCP_RUN_RUBY="0",
+        )
+        self.error(results[0], "run_ruby")
+        self.assertFalse(legacy_root.exists())
+        saved = self.ok(results[1])
+        self.assertTrue(saved["version_verified"])
+        self.assertEqual([q["cmd"] for q in calls], ["save_model"])

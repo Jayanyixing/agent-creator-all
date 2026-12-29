@@ -105,6 +105,12 @@ pub(super) fn preview_bounds(scene: &Scene) -> BBox2D {
         return bounds;
     }
     let face = system_font().and_then(|cf| Face::parse(&cf.data, cf.face_index).ok());
+    let upem = face
+        .as_ref()
+        .map(|f| f64::from(f.units_per_em().max(1)))
+        .unwrap_or(1000.0);
+    let mut glyph_cache: std::collections::HashMap<char, (f64, Option<ttf_parser::Rect>)> =
+        std::collections::HashMap::new();
     for t in &scene.texts {
         let (sin, cos) = t.rotation_rad.sin_cos();
         let point =
@@ -128,14 +134,24 @@ pub(super) fn preview_bounds(scene: &Scene) -> BBox2D {
             TextVAlign::Middle => 0.5 * block,
             TextVAlign::Top => 0.0,
         };
+        let unit = h / (0.72 * upem);
         for (i, line) in t.lines.iter().enumerate() {
             let baseline = top - h - i as f64 * step;
             let mut ink = BBox2D::default();
             let mut x = 0.;
             for ch in line.chars() {
                 if let Some(f) = &face {
-                    if let Some(b) = f.glyph_index(ch).and_then(|g| f.glyph_bounding_box(g)) {
-                        let unit = h / (0.72 * f64::from(f.units_per_em().max(1)));
+                    let (adv, rect) = *glyph_cache.entry(ch).or_insert_with(|| {
+                        if let Some(gid) = f.glyph_index(ch) {
+                            let adv_v =
+                                f64::from(f.glyph_hor_advance(gid).unwrap_or((upem * 0.6) as u16))
+                                    / (upem * 0.72);
+                            (adv_v, f.glyph_bounding_box(gid))
+                        } else {
+                            (0.6, None)
+                        }
+                    });
+                    if let Some(b) = rect {
                         let corner = |dx: i16, dy: i16| {
                             Point2::new(
                                 x + f64::from(dx) * unit * t.width_factor,
@@ -145,6 +161,7 @@ pub(super) fn preview_bounds(scene: &Scene) -> BBox2D {
                         ink.expand(corner(b.x_min, b.y_min));
                         ink.expand(corner(b.x_max, b.y_max));
                     }
+                    x += adv * h * t.width_factor;
                 } else {
                     // The built-in strokes extend half a pen beyond their endpoints.
                     ink.expand(Point2::new(x, baseline - 0.06 * h));
@@ -152,8 +169,8 @@ pub(super) fn preview_bounds(scene: &Scene) -> BBox2D {
                         x + 0.62 * h * t.width_factor,
                         baseline + 1.06 * h,
                     ));
+                    x += 0.78 * h * t.width_factor;
                 }
-                x += glyph_advance(face.as_ref(), ch) * h * t.width_factor;
             }
             if ink.has_data {
                 let shift = match t.halign {
@@ -302,6 +319,7 @@ pub fn draw_text_pixmap(
                     offset_x: cursor_x,
                     offset_y: baseline_y,
                 };
+                let mut batch_glyphs = 0usize;
 
                 for ch in line.chars() {
                     builder.offset_x = cursor_x;
@@ -310,6 +328,20 @@ pub fn draw_text_pixmap(
                         cursor_x += face.glyph_hor_advance(gid).unwrap_or((upem * 0.6) as u16)
                             as f32
                             * scale_x;
+                        batch_glyphs += 1;
+                        if batch_glyphs >= 16 {
+                            let pb = std::mem::replace(&mut builder.pb, PathBuilder::new());
+                            if let Some(path) = pb.finish() {
+                                pixmap.fill_path(
+                                    &path,
+                                    &paint,
+                                    FillRule::Winding,
+                                    text_tf,
+                                    clip_mask,
+                                );
+                            }
+                            batch_glyphs = 0;
+                        }
                     } else {
                         cursor_x += clamped_h * 0.6 * width_factor;
                     }

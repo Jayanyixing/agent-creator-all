@@ -9,7 +9,8 @@ set -euo pipefail
 unset CDPATH
 
 export PATH="$HOME/.cargo/bin:$PATH"
-rust_dir="$(cd -- "$(dirname "$0")" >/dev/null && pwd -P)"
+script_dir="$(dirname -- "$0")"
+rust_dir="$(cd -- "$script_dir" >/dev/null && pwd -P)"
 skill_dir="$(cd -- "$rust_dir/.." >/dev/null && pwd -P)"
 
 scripts=(
@@ -22,14 +23,16 @@ scripts=(
 for s in "${scripts[@]}"; do
   [ -f "$s" ] || { echo "Missing build script: $s" >&2; exit 1; }
   echo "==> Running $s"
-  bash "$s"
+  bash -- "$s"
 done
 
 echo ""
 echo "=== Installed Rust binaries (~/.local/bin) ==="
+mkdir -p -- "$HOME/.local/bin"
+local_bin="$(cd -- "$HOME/.local/bin" >/dev/null && pwd -P)"
 bins=(sketchup-mcp-rs ac-tools cad-dxf-rs photoshop-mcp-rs)
 for b in "${bins[@]}"; do
-  p="$HOME/.local/bin/$b"
+  p="$local_bin/$b"
   [ -x "$p" ] || { echo "Expected executable at $p" >&2; exit 1; }
   ver="$("$p" --version)"
   sha="$(shasum -a 256 "$p" | awk '{print $1}')"

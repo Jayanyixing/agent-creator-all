@@ -1154,4 +1154,36 @@ mod tests {
         assert_eq!(info_cached["cache_hit"], json!(true));
         assert_eq!(info_cached["sdk_verified"], json!(true));
     }
+
+    #[test]
+    fn test_r23_export_stem_rejects_control_chars_and_tools_gate_run_ruby() {
+        for bad in ["bad\nname", "bad\rname", "bad\tname", "bad\x07name"] {
+            assert!(
+                validate_export_stem(bad).is_err(),
+                "must reject control char stem {bad:?}"
+            );
+        }
+        assert!(validate_export_stem("good_model-01").is_ok());
+
+        let stock_no_ruby = vec![
+            json!({ "name": "ping", "description": "ping", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "save_model", "description": "save", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" } } } }),
+            json!({ "name": "screenshot", "description": "shot", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "export_for_render", "description": "export", "inputSchema": { "type": "object", "properties": { "blender_script": { "type": "boolean", "default": true } } } }),
+        ];
+        let out = decorate_stock_tools(stock_no_ruby);
+        let save = out.iter().find(|t| t["name"] == "save_model").unwrap();
+        assert!(save["inputSchema"]["properties"].get("version").is_none());
+        let shot = out.iter().find(|t| t["name"] == "screenshot").unwrap();
+        assert!(shot["inputSchema"]["properties"].get("format").is_none());
+        assert!(shot["inputSchema"]["properties"].get("quality").is_none());
+        let efr = out
+            .iter()
+            .find(|t| t["name"] == "export_for_render")
+            .unwrap();
+        assert!(efr["inputSchema"]["properties"].get("export_sun").is_none());
+        assert!(efr["inputSchema"]["properties"]
+            .get("doublesided_faces")
+            .is_none());
+    }
 }

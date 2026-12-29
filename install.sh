@@ -6,7 +6,8 @@ unset CDPATH
 
 skill=agent-creator-mac
 legacy_skill=cad-creator-mac
-repo="$(cd -- "$(dirname "$0")" >/dev/null && pwd -P)"
+script_dir="$(dirname -- "$0")"
+repo="$(cd -- "$script_dir" >/dev/null && pwd -P)"
 src="$repo/skills/$skill"
 all_clients="codex claude antigravity gemini hermes"
 
@@ -44,7 +45,10 @@ while [ $# -gt 0 ]; do
       shift
       [ $# -gt 0 ] || { usage >&2; exit 2; }
       skills_root "$1" >/dev/null || { echo "未知客户端: $1" >&2; exit 2; }
-      requested="$requested $1" ;;
+      case " $requested " in
+        *" $1 "*) ;;
+        *) requested="$requested $1" ;;
+      esac ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
   esac
@@ -75,7 +79,7 @@ rust_crate_fingerprint() {
   local base="$1/$2"
   [ -f "$base/Cargo.toml" ] || { echo ""; return; }
   (
-    cd "$base"
+    cd -- "$base" >/dev/null
     if [ "$2" != "rust/photoshop-mcp-rs" ] && [ -f "$1/rust/paths.rs" ]; then
       cksum < "$1/rust/paths.rs"
     fi
@@ -93,7 +97,9 @@ rust_crate_fingerprint() {
     done
   ) | cksum
 }
-backup_root="${XDG_STATE_HOME:-$HOME/.local/state}/$skill/backups/$(date +%Y%m%d-%H%M%S)-$$"
+backup_stamp="$(date +%Y%m%d-%H%M%S)-$$"
+raw_backup_base="${XDG_STATE_HOME:-$HOME/.local/state}"
+backup_root=""
 
 canonicalize_prefix() {
   local raw="$1" cur="" rest="" part=""
@@ -176,6 +182,7 @@ paths_overlap() {
 }
 
 synced=0
+seen_dsts=""
 for client in ${requested:-$all_clients}; do
   raw_root="$(skills_root "$client")"
   if ! root="$(canonicalize_prefix "$raw_root")"; then
@@ -183,6 +190,16 @@ for client in ${requested:-$all_clients}; do
     exit 1
   fi
   dst="$root/$skill"
+  case "
+$seen_dsts
+" in
+    *"
+$dst
+"*)
+      continue ;;
+  esac
+  seen_dsts="${seen_dsts}
+${dst}"
   legacy="$root/$legacy_skill"
   previous="$dst"
   if [ -f "$legacy/SKILL.md" ]; then
@@ -247,8 +264,15 @@ for client in ${requested:-$all_clients}; do
   old_fp_cad_dxf=""
   old_fp_photoshop=""
   if [ -d "$previous" ]; then
-    backup="$backup_root/$client/$(basename "$previous")"
-    mkdir -p "$backup"
+    if [ -z "$backup_root" ]; then
+      if ! backup_base="$(canonicalize_prefix "$raw_backup_base")"; then
+        echo "[$client] 无法解析备份目录（权限不足或路径无效）：$raw_backup_base" >&2
+        exit 1
+      fi
+      backup_root="$backup_base/$skill/backups/$backup_stamp"
+    fi
+    backup="$backup_root/$client/$(basename -- "$previous")"
+    mkdir -p -- "$backup"
     rsync -a "${excludes[@]}" "$previous/" "$backup/"
     if [ -f "$previous/$lock" ]; then old_lock="$(cksum < "$previous/$lock")"; fi
     if [ -f "$previous/$autocad_req" ]; then old_ac_req="$(cksum < "$previous/$autocad_req")"; fi
@@ -258,8 +282,8 @@ for client in ${requested:-$all_clients}; do
     old_fp_photoshop="$(rust_crate_fingerprint "$previous" "rust/photoshop-mcp-rs")"
   fi
   if [ "$previous" = "$legacy" ]; then
-    mkdir -p "$legacy/$pending"
-    mv "$legacy" "$dst"
+    mkdir -p -- "$legacy/$pending"
+    mv -- "$legacy" "$dst"
   fi
   if [ -d "$dst/$pending" ]; then
     # Resume after an interrupted move without registering a duplicate SKILL.md.
@@ -269,19 +293,19 @@ for client in ${requested:-$all_clients}; do
       echo "[$client] 兼容目录指向其他位置，未覆盖：$legacy/mcp" >&2
       exit 1
     fi
-    mkdir -p "$legacy/mcp"
+    mkdir -p -- "$legacy/mcp"
     if [ -L "$link" ] && [ "$(readlink "$link")" = "$target" ]; then
       :
     elif [ -e "$link" ] || [ -L "$link" ]; then
       echo "[$client] 旧 MCP 路径已有其他内容，未覆盖：$link" >&2
       exit 1
     else
-      ln -s "$target" "$link"
+      ln -s -- "$target" "$link"
     fi
   fi
-  mkdir -p "$dst"
+  mkdir -p -- "$dst"
   rsync -a --checksum --delete "${excludes[@]}" "$src/" "$dst/"
-  if [ -d "$dst/$pending" ]; then rmdir "$dst/$pending"; fi
+  if [ -d "$dst/$pending" ]; then rmdir -- "$dst/$pending"; fi
   echo "[$client] 已同步到 $dst"
   if [ -d "$dst/mcp/photoshop/node_modules" ] && [ "$old_lock" != "$(cksum < "$dst/$lock")" ]; then
     echo "  Photoshop MCP 依赖清单有变化，请在 $dst/mcp/photoshop 运行:"

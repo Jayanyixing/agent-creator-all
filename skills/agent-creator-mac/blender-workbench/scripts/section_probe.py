@@ -65,15 +65,28 @@ def measure(opts):
     obj = resolve_view_layer_object(bpy.context.view_layer, opts.object)
     if not obj or obj.type != "MESH":
         raise ValueError("Specify one mesh in the active view layer")
+    scene_render = bpy.context.scene.render
+    use_simplify = bool(getattr(scene_render, "use_simplify", False))
+    simp_vp = getattr(scene_render, "simplify_subdivision", None)
+    simp_ren = getattr(scene_render, "simplify_subdivision_render", None)
     divergent_modifiers = []
     for modifier in obj.modifiers:
         diff_vis = modifier.show_viewport != modifier.show_render
-        diff_levels = (
-            hasattr(modifier, "levels")
-            and hasattr(modifier, "render_levels")
-            and modifier.levels != modifier.render_levels
-        )
-        if diff_vis or diff_levels:
+        both_active = bool(modifier.show_viewport and modifier.show_render)
+        diff_levels = False
+        diff_steps = False
+        diff_ocean = False
+        eff_vp = None
+        eff_ren = None
+        if both_active and hasattr(modifier, "levels") and hasattr(modifier, "render_levels"):
+            eff_vp = min(modifier.levels, simp_vp) if (use_simplify and simp_vp is not None) else modifier.levels
+            eff_ren = min(modifier.render_levels, simp_ren) if (use_simplify and simp_ren is not None) else modifier.render_levels
+            diff_levels = eff_vp != eff_ren
+        if both_active and hasattr(modifier, "steps") and hasattr(modifier, "render_steps"):
+            diff_steps = modifier.steps != modifier.render_steps
+        if both_active and hasattr(modifier, "viewport_resolution") and hasattr(modifier, "resolution"):
+            diff_ocean = modifier.viewport_resolution != modifier.resolution
+        if diff_vis or diff_levels or diff_steps or diff_ocean:
             item = {
                 "name": modifier.name,
                 "type": modifier.type,
@@ -84,6 +97,17 @@ def measure(opts):
                 item["levels"] = modifier.levels
             if hasattr(modifier, "render_levels"):
                 item["render_levels"] = modifier.render_levels
+            if eff_vp is not None and use_simplify:
+                item["effective_levels"] = eff_vp
+                item["effective_render_levels"] = eff_ren
+            if hasattr(modifier, "steps"):
+                item["steps"] = modifier.steps
+            if hasattr(modifier, "render_steps"):
+                item["render_steps"] = modifier.render_steps
+            if hasattr(modifier, "viewport_resolution"):
+                item["viewport_resolution"] = modifier.viewport_resolution
+            if hasattr(modifier, "resolution"):
+                item["resolution"] = modifier.resolution
             divergent_modifiers.append(item)
     render_geometry_may_differ = bool(divergent_modifiers)
     evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())

@@ -8,6 +8,7 @@ pub mod svg;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
@@ -15,7 +16,7 @@ use crate::dxf::model::DxfLoadError;
 use crate::dxf::summary::load_cached;
 use crate::render::raster::render_scene_png_file_checked;
 use crate::render::scene::build_scene;
-use crate::render::svg::render_scene_svg_file;
+use crate::render::svg::render_scene_svg_file_checked;
 
 fn random_hex8() -> String {
     format!("{:08x}", fastrand::u32(..))
@@ -30,6 +31,7 @@ pub struct PreviewOptions {
     pub height_in: f64,
     pub stroke_px: f64,
     pub display_px: f64,
+    pub timeout_secs: Option<u64>,
 }
 
 impl Default for PreviewOptions {
@@ -42,6 +44,7 @@ impl Default for PreviewOptions {
             height_in: 12.0,
             stroke_px: 1.4,
             display_px: 800.0,
+            timeout_secs: None,
         }
     }
 }
@@ -113,12 +116,38 @@ fn preview_inner(
         )));
     }
 
+    let deadline = opts
+        .timeout_secs
+        .map(|s| Instant::now() + Duration::from_secs(s.max(1)));
     let doc = load_cached(src)?;
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Err(DxfLoadError::simple(
+            "drawing_preview timed out while loading DXF",
+        ));
+    }
     let mut scene = build_scene(&doc, &opts.layout, opts.mono).map_err(DxfLoadError::simple)?;
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Err(DxfLoadError::simple(
+            "drawing_preview timed out while building preview scene",
+        ));
+    }
 
     let written = if ext == "svg" {
-        render_scene_svg_file(&scene, &out_path, opts.stroke_px, opts.display_px)
-            .map_err(DxfLoadError::simple)?
+        let (path, svg_capped) = render_scene_svg_file_checked(
+            &scene,
+            &out_path,
+            opts.stroke_px,
+            opts.display_px,
+            deadline,
+        )
+        .map_err(DxfLoadError::simple)?;
+        if svg_capped {
+            scene.incomplete = true;
+            scene
+                .warnings
+                .push("SVG output size limit reached; remaining primitives omitted".to_string());
+        }
+        path
     } else {
         let (path, raster_capped) = render_scene_png_file_checked(
             &scene,
@@ -126,6 +155,7 @@ fn preview_inner(
             opts.width_in,
             opts.height_in,
             opts.dpi,
+            deadline,
         )
         .map_err(DxfLoadError::simple)?;
         if raster_capped {

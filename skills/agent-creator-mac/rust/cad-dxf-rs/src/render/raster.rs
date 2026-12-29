@@ -2,6 +2,7 @@
 //! `tiny_skia::Mask` PaperSpace viewport clipping.
 
 use std::path::Path;
+use std::time::Instant;
 
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Mask, Paint, PathBuilder, Pixmap, Stroke, Transform,
@@ -15,25 +16,40 @@ struct RasterBudget {
     canvas_w: f32,
     canvas_h: f32,
     fill_pixels_left: u64,
+    fill_edges_left: usize,
+    fill_scan_work_left: u64,
     stroke_segs_left: usize,
     stroke_pixels_left: u64,
     text_pixels_left: u64,
     texts_left: usize,
+    glyphs_left: usize,
     capped: bool,
+    deadline: Option<Instant>,
 }
 
 impl RasterBudget {
-    fn new(w_px: u32, h_px: u32) -> Self {
+    fn new(w_px: u32, h_px: u32, deadline: Option<Instant>) -> Self {
         Self {
             canvas_w: w_px as f32,
             canvas_h: h_px as f32,
             fill_pixels_left: 100_000_000,
+            fill_edges_left: 100_000,
+            fill_scan_work_left: 40_000_000,
             stroke_segs_left: 120_000,
             stroke_pixels_left: 150_000_000,
             text_pixels_left: 80_000_000,
             texts_left: 3_000,
+            glyphs_left: 10_000,
             capped: false,
+            deadline,
         }
+    }
+
+    fn check_deadline(&self) -> Result<(), String> {
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err("drawing_preview timed out during PNG rasterization".into());
+        }
+        Ok(())
     }
 }
 
@@ -50,16 +66,22 @@ fn rasterize_primitives<F>(
     mark_r: f32,
     clip_mask: Option<&Mask>,
     budget: &mut RasterBudget,
-) where
+) -> Result<(), String>
+where
     F: Fn(Point2) -> (f32, f32),
 {
     // 1. Filled polygons (SOLID / HATCH) drawn underneath linework
-    for poly in polygons {
-        let mut pb = PathBuilder::new();
+    for (idx, poly) in polygons.iter().enumerate() {
+        if idx.is_multiple_of(16) {
+            budget.check_deadline()?;
+        }
+        let mut loops_mapped: Vec<Vec<(f32, f32)>> = Vec::with_capacity(poly.loops.len());
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
         let mut max_y = f32::NEG_INFINITY;
+        let mut poly_edges = 0usize;
+        let mut sum_dy = 0.0_f64;
         for lp in &poly.loops {
             let mapped: Vec<(f32, f32)> = lp
                 .iter()
@@ -69,12 +91,54 @@ fn rasterize_primitives<F>(
             if mapped.len() < 3 {
                 continue;
             }
+            poly_edges = poly_edges.saturating_add(mapped.len());
+            if poly_edges > budget.fill_edges_left {
+                budget.capped = true;
+                break;
+            }
             for &(x, y) in &mapped {
                 min_x = min_x.min(x);
                 min_y = min_y.min(y);
                 max_x = max_x.max(x);
                 max_y = max_y.max(y);
             }
+            for i in 0..mapped.len() {
+                let a = mapped[i];
+                let b = mapped[(i + 1) % mapped.len()];
+                let y0 = a.1.clamp(0.0, budget.canvas_h);
+                let y1 = b.1.clamp(0.0, budget.canvas_h);
+                sum_dy += f64::from((y1 - y0).abs()).max(0.5);
+            }
+            loops_mapped.push(mapped);
+        }
+        if poly_edges > budget.fill_edges_left {
+            budget.capped = true;
+            break;
+        }
+        if loops_mapped.is_empty() {
+            continue;
+        }
+        let cx0 = min_x.clamp(0.0, budget.canvas_w);
+        let cx1 = max_x.clamp(0.0, budget.canvas_w);
+        let cy0 = min_y.clamp(0.0, budget.canvas_h);
+        let cy1 = max_y.clamp(0.0, budget.canvas_h);
+        let area = ((((cx1 - cx0).max(1.0) as f64) * ((cy1 - cy0).max(1.0) as f64)) as u64).max(1);
+        let span_y = f64::from((cy1 - cy0).max(1.0));
+        let avg_active = (sum_dy / span_y).max(1.0);
+        let scan_work = ((sum_dy * (1.0 + avg_active)).min(u64::MAX as f64) as u64).max(1);
+        if budget.fill_pixels_left < area
+            || budget.fill_edges_left < poly_edges
+            || budget.fill_scan_work_left < scan_work
+        {
+            budget.capped = true;
+            break;
+        }
+        budget.fill_pixels_left -= area;
+        budget.fill_edges_left -= poly_edges;
+        budget.fill_scan_work_left -= scan_work;
+
+        let mut pb = PathBuilder::new();
+        for mapped in &loops_mapped {
             let (x0, y0) = mapped[0];
             pb.move_to(x0, y0);
             for &(x, y) in &mapped[1..] {
@@ -83,17 +147,6 @@ fn rasterize_primitives<F>(
             pb.close();
         }
         if let Some(path) = pb.finish() {
-            let cx0 = min_x.clamp(0.0, budget.canvas_w);
-            let cx1 = max_x.clamp(0.0, budget.canvas_w);
-            let cy0 = min_y.clamp(0.0, budget.canvas_h);
-            let cy1 = max_y.clamp(0.0, budget.canvas_h);
-            let area = (((cx1 - cx0).max(1.0) as f64) * ((cy1 - cy0).max(1.0) as f64)) as u64;
-            if let Some(rem) = budget.fill_pixels_left.checked_sub(area.max(1)) {
-                budget.fill_pixels_left = rem;
-            } else {
-                budget.capped = true;
-                break;
-            }
             let mut paint = Paint::default();
             paint.set_color_rgba8(poly.color[0], poly.color[1], poly.color[2], poly.alpha);
             paint.anti_alias = true;
@@ -108,7 +161,10 @@ fn rasterize_primitives<F>(
     }
 
     // 2. Linework polylines (LINE, LWPOLYLINE, POLYLINE, CIRCLE, ARC, ELLIPSE, SPLINE, etc.)
-    for pl in polylines {
+    for (idx, pl) in polylines.iter().enumerate() {
+        if idx.is_multiple_of(128) {
+            budget.check_deadline()?;
+        }
         let mapped: Vec<(f32, f32)> = pl
             .points
             .iter()
@@ -199,13 +255,22 @@ fn rasterize_primitives<F>(
     }
 
     // 4. Texts (TEXT / MTEXT / ATTRIB / DIMENSION labels)
-    for txt in texts {
+    for (idx, txt) in texts.iter().enumerate() {
+        if idx.is_multiple_of(32) {
+            budget.check_deadline()?;
+        }
         let (px, py) = map_pt(txt.pos);
         let h_px = (txt.height * scale) as f32;
         if !px.is_finite() || !py.is_finite() || !h_px.is_finite() || h_px <= 0.0 {
             continue;
         }
-        if budget.texts_left == 0 {
+        let glyph_count: usize = txt
+            .lines
+            .iter()
+            .map(|l| l.chars().count())
+            .sum::<usize>()
+            .max(1);
+        if budget.texts_left == 0 || budget.glyphs_left < glyph_count {
             budget.capped = true;
             break;
         }
@@ -221,10 +286,16 @@ fn rasterize_primitives<F>(
         let est_h = ((txt.lines.len().max(1) as f32) * h_px * 1.35)
             .min(budget.canvas_h)
             .max(4.0);
-        let est_area = ((est_w as f64) * (est_h as f64)).max(64.0) as u64;
+        let h_cost = f64::from(h_px.clamp(8.0, 2000.0));
+        let glyph_work =
+            ((glyph_count as f64) * h_cost * (h_cost * 0.5)).min(u64::MAX as f64) as u64;
+        let est_area = (((est_w as f64) * (est_h as f64)) as u64)
+            .max(glyph_work)
+            .max(64);
         if let Some(rem) = budget.text_pixels_left.checked_sub(est_area) {
             budget.text_pixels_left = rem;
             budget.texts_left -= 1;
+            budget.glyphs_left -= glyph_count;
         } else {
             budget.capped = true;
             break;
@@ -243,6 +314,7 @@ fn rasterize_primitives<F>(
             clip_mask,
         );
     }
+    Ok(())
 }
 
 /// Render a `Scene` to a PNG byte buffer with crisp white background, returning `(bytes, raster_capped)`.
@@ -251,6 +323,16 @@ pub fn render_scene_png_bytes_checked(
     width_in: f64,
     height_in: f64,
     dpi: u32,
+) -> Result<(Vec<u8>, bool), String> {
+    render_scene_png_bytes_with_deadline(scene, width_in, height_in, dpi, None)
+}
+
+fn render_scene_png_bytes_with_deadline(
+    scene: &Scene,
+    width_in: f64,
+    height_in: f64,
+    dpi: u32,
+    deadline: Option<Instant>,
 ) -> Result<(Vec<u8>, bool), String> {
     let w_px = ((width_in.max(1.0) * (dpi.max(24) as f64)).round() as u32).clamp(64, 8192);
     let h_px = ((height_in.max(1.0) * (dpi.max(24) as f64)).round() as u32).clamp(64, 8192);
@@ -302,7 +384,7 @@ pub fn render_scene_png_bytes_checked(
 
     let base_px = ((dpi as f32) / 150.0).clamp(0.75, 2.5);
     let mark_r = (2.5 * base_px).max(2.0);
-    let mut raster_budget = RasterBudget::new(w_px, h_px);
+    let mut raster_budget = RasterBudget::new(w_px, h_px, deadline);
 
     // 1. Projected PaperSpace active VIEWPORT contents (strictly clipped via a single reused tiny_skia::Mask)
     let mut reusable_mask: Option<Mask> = None;
@@ -365,7 +447,7 @@ pub fn render_scene_png_bytes_checked(
             mark_r,
             Some(clip_mask),
             &mut raster_budget,
-        );
+        )?;
     }
 
     // 2. Layout foreground geometry (ModelSpace or PaperSpace frames/titleblocks/annotations)
@@ -381,8 +463,9 @@ pub fn render_scene_png_bytes_checked(
         mark_r,
         None,
         &mut raster_budget,
-    );
+    )?;
 
+    raster_budget.check_deadline()?;
     let bytes = pixmap
         .encode_png()
         .map_err(|e| format!("PNG encode failed: {e}"))?;
@@ -407,8 +490,13 @@ pub fn render_scene_png_file_checked(
     width_in: f64,
     height_in: f64,
     dpi: u32,
+    deadline: Option<Instant>,
 ) -> Result<(String, bool), String> {
-    let (bytes, capped) = render_scene_png_bytes_checked(scene, width_in, height_in, dpi)?;
+    let (bytes, capped) =
+        render_scene_png_bytes_with_deadline(scene, width_in, height_in, dpi, deadline)?;
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Err("drawing_preview timed out before writing PNG".into());
+    }
     let path = crate::accore::atomic_write_bytes_raw(out_path, &bytes)?;
     Ok((path, capped))
 }
@@ -422,5 +510,5 @@ pub fn render_scene_png_file(
     height_in: f64,
     dpi: u32,
 ) -> Result<String, String> {
-    render_scene_png_file_checked(scene, out_path, width_in, height_in, dpi).map(|(p, _)| p)
+    render_scene_png_file_checked(scene, out_path, width_in, height_in, dpi, None).map(|(p, _)| p)
 }

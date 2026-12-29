@@ -3,6 +3,8 @@
 
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::OnceLock;
+use std::time::Instant;
 
 use regex::Regex;
 
@@ -11,6 +13,8 @@ use crate::dxf::geom::Point2;
 use crate::render::scene::{
     PointPrim, PolygonPrim, PolylinePrim, Scene, TextHAlign, TextPrim, TextVAlign,
 };
+
+const MAX_SVG_BYTES: usize = 16 * 1024 * 1024;
 
 fn is_valid_xml_char(ch: char) -> bool {
     matches!(
@@ -43,9 +47,12 @@ pub fn apply_display_stroke(svg: &str, stroke_px: f64, display_px: f64) -> Strin
     if stroke_px <= 0.0 || display_px <= 0.0 {
         return svg.to_string();
     }
-    let vb_re = Regex::new(r#"viewBox="0 0 ([\d.]+)"#).unwrap();
-    let style_re = Regex::new(r#"style="([^"]*)""#).unwrap();
-    let sw_re = Regex::new(r"stroke-width:\s*([\d.]+)").unwrap();
+    static VB_RE: OnceLock<Regex> = OnceLock::new();
+    static STYLE_RE: OnceLock<Regex> = OnceLock::new();
+    static SW_RE: OnceLock<Regex> = OnceLock::new();
+    let vb_re = VB_RE.get_or_init(|| Regex::new(r#"viewBox="0 0 ([\d.]+)"#).unwrap());
+    let style_re = STYLE_RE.get_or_init(|| Regex::new(r#"style="([^"]*)""#).unwrap());
+    let sw_re = SW_RE.get_or_init(|| Regex::new(r"stroke-width:\s*([\d.]+)").unwrap());
 
     let Some(vb_cap) = vb_re.captures(svg) else {
         return svg.to_string();
@@ -103,11 +110,27 @@ fn write_svg_primitives<F>(
     pr: f64,
     svg_scale: f64,
     map_pt: &F,
-) where
+    max_bytes: usize,
+    capped: &mut bool,
+    deadline: Option<Instant>,
+) -> Result<(), String>
+where
     F: Fn(Point2) -> (f64, f64),
 {
+    let check_deadline = |ops: usize| -> Result<(), String> {
+        if ops.is_multiple_of(512) && deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err("drawing_preview timed out during SVG generation".into());
+        }
+        Ok(())
+    };
+
     // 1. Filled polygons
-    for poly in polygons {
+    for (idx, poly) in polygons.iter().enumerate() {
+        check_deadline(idx)?;
+        if *capped || svg.len() >= max_bytes {
+            *capped = true;
+            return Ok(());
+        }
         let mut d = String::new();
         for lp in &poly.loops {
             if lp.len() < 3 {
@@ -125,10 +148,18 @@ fn write_svg_primitives<F>(
             let _ = write!(d, "M {x0:.3} {y0:.3} ");
             for &(x, y) in &mapped[1..] {
                 let _ = write!(d, "L {x:.3} {y:.3} ");
+                if svg.len().saturating_add(d.len()).saturating_add(256) > max_bytes {
+                    *capped = true;
+                    return Ok(());
+                }
             }
             d.push_str("Z ");
         }
         if !d.is_empty() {
+            if svg.len().saturating_add(d.len()).saturating_add(256) > max_bytes {
+                *capped = true;
+                return Ok(());
+            }
             let hex = rgb_to_hex(poly.color);
             let opacity = (poly.alpha as f64) / 255.0;
             let _ = writeln!(
@@ -140,7 +171,12 @@ fn write_svg_primitives<F>(
     }
 
     // 2. Polylines
-    for pl in polylines {
+    for (idx, pl) in polylines.iter().enumerate() {
+        check_deadline(idx)?;
+        if *capped || svg.len() >= max_bytes {
+            *capped = true;
+            return Ok(());
+        }
         if pl.points.len() < 2 {
             continue;
         }
@@ -158,9 +194,17 @@ fn write_svg_primitives<F>(
         let _ = write!(d, "M {x0:.3} {y0:.3}");
         for &(x, y) in &mapped[1..] {
             let _ = write!(d, " L {x:.3} {y:.3}");
+            if svg.len().saturating_add(d.len()).saturating_add(256) > max_bytes {
+                *capped = true;
+                return Ok(());
+            }
         }
         if pl.closed {
             d.push_str(" Z");
+        }
+        if svg.len().saturating_add(d.len()).saturating_add(256) > max_bytes {
+            *capped = true;
+            return Ok(());
         }
         let hex = rgb_to_hex(pl.color);
         let sw = (pl.lineweight_mm as f64).max(0.05);
@@ -171,7 +215,12 @@ fn write_svg_primitives<F>(
     }
 
     // 3. Points
-    for pt in points {
+    for (idx, pt) in points.iter().enumerate() {
+        check_deadline(idx)?;
+        if *capped || svg.len() >= max_bytes {
+            *capped = true;
+            return Ok(());
+        }
         let (x, y) = map_pt(pt.pos);
         if !x.is_finite() || !y.is_finite() {
             continue;
@@ -192,7 +241,12 @@ fn write_svg_primitives<F>(
     }
 
     // 4. Texts
-    for txt in texts {
+    for (idx, txt) in texts.iter().enumerate() {
+        check_deadline(idx)?;
+        if *capped || svg.len() >= max_bytes {
+            *capped = true;
+            return Ok(());
+        }
         let (x, y) = map_pt(txt.pos);
         if !x.is_finite() || !y.is_finite() {
             continue;
@@ -265,12 +319,17 @@ fn write_svg_primitives<F>(
                 continue;
             }
             let escaped = xml_escape(line);
+            if svg.len().saturating_add(escaped.len()).saturating_add(512) > max_bytes {
+                *capped = true;
+                return Ok(());
+            }
             let _ = writeln!(
                 svg,
                 r#"{indent}<text x="{x:.3}" y="{ly:.3}" fill="{hex}" font-size="{scaled_h:.3}" font-family="Arial Unicode MS, PingFang SC, Helvetica, sans-serif" text-anchor="{anchor}" dominant-baseline="{baseline}"{length_attr}{tf_attr}>{escaped}</text>"#,
             );
         }
     }
+    Ok(())
 }
 
 fn svg_viewbox_params(scene: &Scene) -> Result<(f64, f64, f64, f64, f64, f64), String> {
@@ -288,6 +347,12 @@ fn svg_viewbox_params(scene: &Scene) -> Result<(f64, f64, f64, f64, f64, f64), S
         let vb_max = (sx + 2.0 * pad).max(sy + 2.0 * pad);
         let scale = if vb_max > 0.0 { 1000.0 / vb_max } else { 1.0 };
         (sx * scale, sy * scale, pad * scale, scale)
+    } else if raw_span > 1e7 && raw_span.is_finite() {
+        let scale = 10_000.0 / raw_span;
+        let sx = (raw_sx * scale).max(1.0);
+        let sy = (raw_sy * scale).max(1.0);
+        let pad = sx.max(sy) * 0.015;
+        (sx, sy, pad, scale)
     } else {
         let sx = raw_sx.max(1.0);
         let sy = raw_sy.max(1.0);
@@ -312,8 +377,12 @@ fn svg_viewbox_params(scene: &Scene) -> Result<(f64, f64, f64, f64, f64, f64), S
     Ok((vb_w, vb_h, bounds.min_x, bounds.max_y, pad, svg_scale))
 }
 
-/// Render a `Scene` into a clean standalone SVG document string.
-pub fn render_scene_svg_string(scene: &Scene, stroke_px: f64, display_px: f64) -> String {
+fn render_scene_svg_string_inner(
+    scene: &Scene,
+    stroke_px: f64,
+    display_px: f64,
+    deadline: Option<Instant>,
+) -> Result<(String, bool), String> {
     let (vb_w, vb_h, min_x, max_y, pad, svg_scale) =
         svg_viewbox_params(scene).unwrap_or((297.0, 210.0, 0.0, 210.0, 10.0, 1.0));
 
@@ -330,11 +399,18 @@ pub fn render_scene_svg_string(scene: &Scene, stroke_px: f64, display_px: f64) -
         .iter()
         .map(|v| v.polylines.len() + v.polygons.len() + v.texts.len())
         .sum();
-    let mut svg = String::with_capacity(
-        1024 + (scene.polylines.len() + vp_prims) * 96
-            + scene.polygons.len() * 128
-            + scene.texts.len() * 128,
-    );
+    let est_cap = 1024usize
+        .saturating_add(
+            scene
+                .polylines
+                .len()
+                .saturating_add(vp_prims)
+                .saturating_mul(96),
+        )
+        .saturating_add(scene.polygons.len().saturating_mul(128))
+        .saturating_add(scene.texts.len().saturating_mul(128))
+        .min(MAX_SVG_BYTES);
+    let mut svg = String::with_capacity(est_cap);
     let _ = writeln!(svg, r#"<?xml version="1.0" encoding="UTF-8"?>"#);
     let _ = writeln!(
         svg,
@@ -362,8 +438,13 @@ pub fn render_scene_svg_string(scene: &Scene, stroke_px: f64, display_px: f64) -
         r#"  <rect x="0" y="0" width="{vb_w:.3}" height="{vb_h:.3}" fill="{PAPER_HEX}" />"#
     );
 
+    let mut svg_capped = false;
+
     // 1. Projected PaperSpace active VIEWPORT contents (strictly clipped via <clipPath>)
     for vp in &scene.viewports {
+        if svg_capped {
+            break;
+        }
         let id = xml_escape(&vp.id_label);
         let _ = writeln!(svg, r#"  <g clip-path="url(#{id})">"#);
         write_svg_primitives(
@@ -376,40 +457,76 @@ pub fn render_scene_svg_string(scene: &Scene, stroke_px: f64, display_px: f64) -
             pr,
             svg_scale,
             &map_pt,
-        );
+            MAX_SVG_BYTES,
+            &mut svg_capped,
+            deadline,
+        )?;
         let _ = writeln!(svg, "  </g>");
     }
 
     // 2. Layout foreground geometry (ModelSpace or PaperSpace frames/titleblocks/annotations)
-    write_svg_primitives(
-        &mut svg,
-        "  ",
-        &scene.polygons,
-        &scene.polylines,
-        &scene.points,
-        &scene.texts,
-        pr,
-        svg_scale,
-        &map_pt,
-    );
+    if !svg_capped {
+        write_svg_primitives(
+            &mut svg,
+            "  ",
+            &scene.polygons,
+            &scene.polylines,
+            &scene.points,
+            &scene.texts,
+            pr,
+            svg_scale,
+            &map_pt,
+            MAX_SVG_BYTES,
+            &mut svg_capped,
+            deadline,
+        )?;
+    }
 
     svg.push_str("</svg>\n");
 
-    if stroke_px > 0.0 {
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Err("drawing_preview timed out during SVG generation".into());
+    }
+
+    let final_svg = if stroke_px > 0.0 {
         apply_display_stroke(&svg, stroke_px, display_px)
     } else {
         svg
+    };
+    Ok((final_svg, svg_capped))
+}
+
+/// Render a `Scene` into a clean standalone SVG document string.
+pub fn render_scene_svg_string(scene: &Scene, stroke_px: f64, display_px: f64) -> String {
+    render_scene_svg_string_inner(scene, stroke_px, display_px, None)
+        .map(|(s, _)| s)
+        .unwrap_or_default()
+}
+
+/// Render and atomically write an SVG file to `out_path`, returning `(written_path, svg_capped)`.
+pub fn render_scene_svg_file_checked(
+    scene: &Scene,
+    out_path: &Path,
+    stroke_px: f64,
+    display_px: f64,
+    deadline: Option<Instant>,
+) -> Result<(String, bool), String> {
+    svg_viewbox_params(scene)?;
+    let (svg, capped) = render_scene_svg_string_inner(scene, stroke_px, display_px, deadline)?;
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Err("drawing_preview timed out before writing SVG".into());
     }
+    let written = crate::accore::atomic_write_bytes_raw(out_path, svg.as_bytes())?;
+    Ok((written, capped))
 }
 
 /// Render and atomically write an SVG file to `out_path`.
+#[allow(dead_code)]
 pub fn render_scene_svg_file(
     scene: &Scene,
     out_path: &Path,
     stroke_px: f64,
     display_px: f64,
 ) -> Result<String, String> {
-    svg_viewbox_params(scene)?;
-    let svg = render_scene_svg_string(scene, stroke_px, display_px);
-    crate::accore::atomic_write_bytes_raw(out_path, svg.as_bytes())
+    render_scene_svg_file_checked(scene, out_path, stroke_px, display_px, None).map(|(p, _)| p)
 }

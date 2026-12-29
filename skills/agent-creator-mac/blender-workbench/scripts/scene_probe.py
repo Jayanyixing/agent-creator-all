@@ -54,10 +54,19 @@ def _check_no_nondir_parent_traversal(path: Path) -> None:
                     raise ValueError(f"Output path traverses through dangling symlink parent: {path}") from exc
                 if not stat.S_ISDIR(target_st.st_mode):
                     raise ValueError(f"Output path traverses through non-directory parent: {path}")
-                cur = Path(os.path.realpath(cur)).parent
+                canon = Path(os.path.realpath(cur))
+                try:
+                    os.lstat(canon / "..")
+                except OSError as exc:
+                    raise ValueError(f"Output path cannot traverse parent '{cur}': {exc}") from exc
+                cur = canon.parent
             else:
                 if not stat.S_ISDIR(st.st_mode):
                     raise ValueError(f"Output path traverses through non-directory parent: {path}")
+                try:
+                    os.lstat(cur / "..")
+                except OSError as exc:
+                    raise ValueError(f"Output path cannot traverse parent '{cur}': {exc}") from exc
                 cur = cur.parent
         else:
             try:
@@ -161,16 +170,37 @@ def object_world_matrix(obj, depsgraph):
 def audit_object(obj, depsgraph):
     evaluated = obj.evaluated_get(depsgraph)
     matrix = object_world_matrix(obj, depsgraph)
+    scene_render = depsgraph.scene.render
+    use_simplify = bool(getattr(scene_render, "use_simplify", False))
+    simp_vp = getattr(scene_render, "simplify_subdivision", None)
+    simp_ren = getattr(scene_render, "simplify_subdivision_render", None)
     modifiers = []
     for modifier in obj.modifiers:
         item = {"name": modifier.name, "type": modifier.type,
                 "show_viewport": modifier.show_viewport, "show_render": modifier.show_render}
-        for key in ("levels", "render_levels", "sculpt_levels"):
+        for key in ("levels", "render_levels", "sculpt_levels", "steps", "render_steps",
+                    "viewport_resolution", "resolution"):
             if hasattr(modifier, key):
                 item[key] = getattr(modifier, key)
+        both_active = bool(modifier.show_viewport and modifier.show_render)
+        diff_levels = False
+        if both_active and "levels" in item and "render_levels" in item:
+            eff_vp = min(item["levels"], simp_vp) if (use_simplify and simp_vp is not None) else item["levels"]
+            eff_ren = min(item["render_levels"], simp_ren) if (use_simplify and simp_ren is not None) else item["render_levels"]
+            if use_simplify:
+                item["effective_levels"] = eff_vp
+                item["effective_render_levels"] = eff_ren
+            diff_levels = eff_vp != eff_ren
+        diff_steps = both_active and "steps" in item and "render_steps" in item and item["steps"] != item["render_steps"]
+        diff_ocean = (
+            both_active
+            and "viewport_resolution" in item
+            and "resolution" in item
+            and item["viewport_resolution"] != item["resolution"]
+        )
         item["viewport_render_divergence"] = (
-            modifier.show_viewport != modifier.show_render or
-            ("levels" in item and "render_levels" in item and item["levels"] != item["render_levels"]))
+            modifier.show_viewport != modifier.show_render or diff_levels or diff_steps or diff_ocean
+        )
         modifiers.append(item)
     result = {
         "name": obj.name_full, "type": obj.type,

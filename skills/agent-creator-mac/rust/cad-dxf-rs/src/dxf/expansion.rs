@@ -176,7 +176,13 @@ fn entity_kind_cost(kind: &EntityKind) -> usize {
             let p = (*degree)
                 .clamp(1, control_points.len().saturating_sub(1).max(1))
                 .min(64);
+            let tess = if control_points.len() >= 2 {
+                control_points.len().saturating_mul(12).clamp(24, 512)
+            } else {
+                fit_points.len()
+            };
             64usize
+                .saturating_add(tess)
                 .saturating_add(control_points.len())
                 .saturating_add(fit_points.len())
                 .saturating_add(p.saturating_mul(p))
@@ -206,7 +212,13 @@ fn entity_kind_cost(kind: &EntityKind) -> usize {
                                 let p = (*degree)
                                     .clamp(1, control_points.len().saturating_sub(1).max(1))
                                     .min(64);
+                                let tess = if control_points.len() >= 2 {
+                                    control_points.len().saturating_mul(12).clamp(24, 512)
+                                } else {
+                                    fit_points.len()
+                                };
                                 64usize
+                                    .saturating_add(tess)
                                     .saturating_add(control_points.len())
                                     .saturating_add(fit_points.len())
                                     .saturating_add(p.saturating_mul(p))

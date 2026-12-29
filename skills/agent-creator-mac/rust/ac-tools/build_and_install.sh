@@ -6,7 +6,8 @@ set -euo pipefail
 unset CDPATH
 
 export PATH="$HOME/.cargo/bin:$PATH"
-dir="$(cd -- "$(dirname "$0")" >/dev/null && pwd -P)"
+script_dir="$(dirname -- "$0")"
+dir="$(cd -- "$script_dir" >/dev/null && pwd -P)"
 bin_name="ac-tools"
 
 if ! command -v cargo >/dev/null 2>&1; then
@@ -36,7 +37,8 @@ while IFS= read -r event; do
 done <<< "$events"
 [ -f "$built" ] && [ -x "$built" ] || { echo "Cargo did not produce an executable for $bin_name" >&2; exit 1; }
 
-mkdir -p "$dir/dist" "$HOME/.local/bin"
+mkdir -p -- "$dir/dist" "$HOME/.local/bin"
+local_bin="$(cd -- "$HOME/.local/bin" >/dev/null && pwd -P)"
 # Stage next to each destination. Running processes keep their old inode.
 publish_binary() (
   set -eu
@@ -44,15 +46,15 @@ publish_binary() (
   [ ! -d "$dest" ] || { echo "Invalid binary destination: $dest" >&2; exit 1; }
   tmp="$(mktemp "$1/.$bin_name.XXXXXXXX")"
   trap 'if [ -f "$tmp" ]; then unlink "$tmp"; fi' EXIT
-  cp "$built" "$tmp"
+  cp -- "$built" "$tmp"
   chmod 755 "$tmp"
   "$tmp" --version >/dev/null
-  mv -f "$tmp" "$dest"
+  mv -f -- "$tmp" "$dest"
 )
 publish_binary "$dir/dist"
-publish_binary "$HOME/.local/bin"
+publish_binary "$local_bin"
 
 echo "Installed:"
 echo "  $dir/dist/$bin_name"
-echo "  $HOME/.local/bin/$bin_name"
-"$HOME/.local/bin/$bin_name" --version
+echo "  $local_bin/$bin_name"
+"$local_bin/$bin_name" --version

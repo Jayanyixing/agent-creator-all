@@ -1377,75 +1377,101 @@ impl McpServer {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(format!("Cannot inspect '{}': {e}", target.display())),
         };
+        let ruby_ver = spec.as_ref().and_then(|s| s.ruby_version_suffix());
+        if ruby_ver.is_some()
+            && (self.upstream_has_run_ruby == Some(false)
+                || self.native.as_ref().is_some_and(|n| !n.bridge.run_ruby))
+        {
+            return Err(
+                "Saving to a legacy SKP format requires run_ruby, which is disabled".into(),
+            );
+        }
+        let mut created_dirs: Vec<PathBuf> = Vec::new();
         if let Some(parent) = target.parent() {
+            let mut cur = parent;
+            while !cur.as_os_str().is_empty() && fs::symlink_metadata(cur).is_err() {
+                created_dirs.push(cur.to_path_buf());
+                match cur.parent() {
+                    Some(p) if p != cur => cur = p,
+                    _ => break,
+                }
+            }
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Cannot create '{}': {e}", parent.display()))?;
         }
         let resolved_explicit = explicit.map(|_| target.to_string_lossy().into_owned());
-        let mut receipt = if let Some(spec) =
-            spec.filter(|_| !version.unwrap_or_default().eq_ignore_ascii_case("current"))
-        {
-            let ruby_ver = spec
-                .ruby_version_suffix()
-                .unwrap_or_else(|| "current".to_string());
-            self.run_ruby_json(
-                build_save_model_versioned(&json!({
-                    "path": resolved_explicit.as_deref().unwrap_or_default(), "version":ruby_ver,
-                    "expected_path": explicit.is_none().then_some(&target),
-                })),
-                false,
-            )?
-        } else {
-            let mut upstream_args = args.clone();
-            upstream_args.as_object_mut().unwrap().remove("version");
-            if let Some(path) = resolved_explicit.as_deref() {
-                upstream_args["path"] = json!(path);
+        let save_result: Result<Value, String> = (|| {
+            let mut receipt = if let Some(rv) = ruby_ver {
+                self.run_ruby_json(
+                    build_save_model_versioned(&json!({
+                        "path": resolved_explicit.as_deref().unwrap_or_default(),
+                        "version": rv,
+                        "expected_path": explicit.is_none().then_some(&target),
+                    })),
+                    false,
+                )?
+            } else {
+                let mut upstream_args = args.clone();
+                upstream_args.as_object_mut().unwrap().remove("version");
+                if let Some(path) = resolved_explicit.as_deref() {
+                    upstream_args["path"] = json!(path);
+                }
+                let res = self.call_upstream_tool("save_model", upstream_args)?;
+                if res["isError"] == true {
+                    return Ok(res);
+                }
+                serde_json::from_str::<Value>(&extract_tool_text(&res))
+                    .map_err(|e| format!("Unverified save_model receipt: {e}"))?
+            };
+            if receipt["ok"] != true {
+                return Err(format!("SketchUp save_model failed: {receipt}"));
             }
-            let res = self.call_upstream_tool("save_model", upstream_args)?;
-            if res["isError"] == true {
-                return Ok(res);
+            let reported = Path::new(receipt["path"].as_str().ok_or("Missing saved file path")?);
+            if !reported.is_absolute()
+                || !target.is_file()
+                || !paths_refer_to_same_file(&target, reported)
+            {
+                return Err(format!(
+                    "Saved path '{}' does not match requested file '{}'",
+                    reported.display(),
+                    target.display()
+                ));
             }
-            serde_json::from_str::<Value>(&extract_tool_text(&res))
-                .map_err(|e| format!("Unverified save_model receipt: {e}"))?
-        };
-        if receipt["ok"] != true {
-            return Err(format!("SketchUp save_model failed: {receipt}"));
-        }
-        let reported = Path::new(receipt["path"].as_str().ok_or("Missing saved file path")?);
-        if !reported.is_absolute()
-            || !target.is_file()
-            || !paths_refer_to_same_file(&target, reported)
+            let after = FileIdentity::from_path(&target)?;
+            if before.as_ref() == Some(&after) {
+                return Err(format!(
+                    "No new write detected at '{}'. Inspect the model before retrying.",
+                    target.display()
+                ));
+            }
+            let audit = audit_skp_container(&target, version, 128, false)?;
+            if audit["ok"] != true || after != FileIdentity::from_path(&target)? {
+                return Err(format!(
+                    "Saved SKP '{}' failed readback verification: {}",
+                    target.display(),
+                    audit["checks"]
+                ));
+            }
+            receipt["path"] = json!(target);
+            receipt["size_bytes"] = json!(after.size);
+            receipt["skp_header_version"] = audit["header"]["version_raw"].clone();
+            receipt["format_family"] = audit["container"]["format_family"].clone();
+            if let Some(ver) = version {
+                receipt["requested_version"] = json!(ver);
+                receipt["version_verified"] = json!(true);
+            }
+            Ok(ok_text(receipt))
+        })();
+        if save_result.is_err()
+            || save_result
+                .as_ref()
+                .is_ok_and(|v| v.get("isError").and_then(|b| b.as_bool()) == Some(true))
         {
-            return Err(format!(
-                "Saved path '{}' does not match requested file '{}'",
-                reported.display(),
-                target.display()
-            ));
+            for dir in &created_dirs {
+                let _ = fs::remove_dir(dir);
+            }
         }
-        let after = FileIdentity::from_path(&target)?;
-        if before.as_ref() == Some(&after) {
-            return Err(format!(
-                "No new write detected at '{}'. Inspect the model before retrying.",
-                target.display()
-            ));
-        }
-        let audit = audit_skp_container(&target, version, 128, false)?;
-        if audit["ok"] != true || after != FileIdentity::from_path(&target)? {
-            return Err(format!(
-                "Saved SKP '{}' failed readback verification: {}",
-                target.display(),
-                audit["checks"]
-            ));
-        }
-        receipt["path"] = json!(target);
-        receipt["size_bytes"] = json!(after.size);
-        receipt["skp_header_version"] = audit["header"]["version_raw"].clone();
-        receipt["format_family"] = audit["container"]["format_family"].clone();
-        if let Some(ver) = version {
-            receipt["requested_version"] = json!(ver);
-            receipt["version_verified"] = json!(true);
-        }
-        Ok(ok_text(receipt))
+        save_result
     }
 
     fn handle_tool_call(&mut self, name: &str, raw_args: Option<Value>) -> Value {

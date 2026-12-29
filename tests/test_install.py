@@ -408,3 +408,68 @@ STUB
             self.assertEqual(p_cdp.returncode, 0, p_cdp.stdout + p_cdp.stderr)
             self.assertNotIn("cdpath_trap", p_cdp.stdout)
             self.assertEqual(len(p_cdp.stdout.strip().splitlines()), 1, p_cdp.stdout)
+
+            # 4. R23 (O1/O2/O3): leading-dash relative script path, duplicate --client backup preservation,
+            #    and relative leading-dash HOME/XDG_STATE_HOME upgrade backup.
+            dash_parent = real_td / "r23_dash_parent"
+            (dash_parent / "skills" / "agent-creator-mac").mkdir(parents=True)
+            (dash_parent / "skills" / "agent-creator-mac" / "SKILL.md").write_text(
+                "---\nname: agent-creator-mac\n---\nWRONG_PARENT\n", encoding="utf-8"
+            )
+            (dash_parent / "-dash_repo" / "skills" / "agent-creator-mac").mkdir(parents=True)
+            (dash_parent / "-dash_repo" / "skills" / "agent-creator-mac" / "SKILL.md").write_text(
+                "---\nname: agent-creator-mac\n---\nRIGHT_DASH_REPO\n", encoding="utf-8"
+            )
+            shutil.copy2(ROOT / "install.sh", dash_parent / "-dash_repo" / "install.sh")
+            (dash_parent / "-dash_home").mkdir(parents=True)
+            p_rel_dash = subprocess.run(
+                ["bash", "--", "-dash_repo/install.sh", "--client", "claude"],
+                cwd=dash_parent,
+                env=dict(os.environ, HOME="-dash_home", XDG_STATE_HOME="-dash_state"),
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p_rel_dash.returncode, 0, p_rel_dash.stdout + p_rel_dash.stderr)
+            installed_md = dash_parent / "-dash_home" / ".claude" / "skills" / "agent-creator-mac" / "SKILL.md"
+            self.assertIn("RIGHT_DASH_REPO", installed_md.read_text(encoding="utf-8"))
+
+            # Upgrade with duplicate --client and relative leading-dash HOME/XDG_STATE_HOME:
+            # must deduplicate to 1 client and preserve OLD_V1 in backup!
+            installed_md.write_text("---\nname: agent-creator-mac\n---\nOLD_V1_CONTENT\n", encoding="utf-8")
+            p_dup = subprocess.run(
+                ["bash", "--", "-dash_repo/install.sh", "--client", "claude", "--client", "claude"],
+                cwd=dash_parent,
+                env=dict(os.environ, HOME="-dash_home", XDG_STATE_HOME="-dash_state"),
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p_dup.returncode, 0, p_dup.stdout + p_dup.stderr)
+            self.assertIn("共同步 1 个客户端", p_dup.stdout)
+            backups = list((dash_parent / "-dash_state" / "agent-creator-mac" / "backups").glob("*/claude/agent-creator-mac/SKILL.md"))
+            self.assertEqual(len(backups), 1, backups)
+            self.assertIn("OLD_V1_CONTENT", backups[0].read_text(encoding="utf-8"))
+
+            # Leading-dash relative build_and_install.sh with relative leading-dash HOME must publish into -dash_crate/dist, not $PWD/dist!
+            dash_crate = dash_parent / "-dash_crate"
+            dash_crate.mkdir()
+            shutil.copy2(ROOT / "skills/agent-creator-mac/rust/ac-tools/build_and_install.sh", dash_crate / "build_and_install.sh")
+            (dash_crate / "Cargo.toml").write_text("[package]\nname='ac-tools'\nversion='1.0.0'\n", encoding="utf-8")
+            stub_bin = dash_parent / "stub_bin"
+            stub_bin.mkdir()
+            fake_exe = dash_parent / "ac-tools"
+            fake_exe.write_text("#!/bin/sh\necho 'ac-tools 1.0.0'\n", encoding="utf-8")
+            fake_exe.chmod(0o755)
+            stub_cargo = stub_bin / "cargo"
+            stub_cargo.write_text(
+                f"#!/bin/sh\nprintf '{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"ac-tools\",\"kind\":[\"bin\"]}},\"executable\":\"{fake_exe}\"}}\\n'\n",
+                encoding="utf-8",
+            )
+            stub_cargo.chmod(0o755)
+            p_build = subprocess.run(
+                ["bash", "--", "-dash_crate/build_and_install.sh"],
+                cwd=dash_parent,
+                env=dict(os.environ, HOME="-dash_home", PATH=f"{stub_bin}:{os.environ['PATH']}"),
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p_build.returncode, 0, p_build.stdout + p_build.stderr)
+            self.assertTrue((dash_crate / "dist" / "ac-tools").is_file())
+            self.assertFalse((dash_parent / "dist" / "ac-tools").exists())
+            self.assertTrue((dash_parent / "-dash_home" / ".local" / "bin" / "ac-tools").is_file())

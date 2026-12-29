@@ -938,6 +938,38 @@ def _in_blender(root):
         with check.assertRaisesRegex(ValueError, "not a directory"):
             addon_mod.sync(reg_scripts_prof / "scripts/addons/blender_mcp.py", "ADDON_PROTOCOL_VERSION = 1\n", do_apply, root / "r22_bk")
 
+    # R23 (M2 P1): camera=None, float32 overflow/collapse (--eye/--target and cameras JSON),
+    # broken auto-detected OBJ sidecar, and self_test=True must fail BEFORE wiping/mutating live session.
+    bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
+    sc_r23 = bpy.context.scene
+    w_r23 = bpy.data.worlds.new("R23ArtistWorld")
+    sc_r23.world = w_r23
+    sc_r23.render.engine = "BLENDER_EEVEE"
+    sc_r23.eevee.taa_render_samples = 11
+    sc_r23.render.resolution_x = 640
+    sc_r23.render.resolution_y = 480
+    o_r23 = bpy.data.objects.new("R23Guard", bpy.data.meshes.new("R23GuardMesh"))
+    sc_r23.collection.objects.link(o_r23)
+    f32_bad_cams = root / "r23_f32_cams.json"
+    f32_bad_cams.write_text(json.dumps([{"name": "BigCam", "eye": [1e42, 0, 0], "target": [0, 0, 0]}]), encoding="utf-8")
+    sidecar_obj = root / "r23_broken_sidecar.obj"
+    shutil.copyfile(tile, sidecar_obj)
+    (root / "r23_broken_sidecar_cameras.json").write_text("{broken json", encoding="utf-8")
+    for src_in, repl, kw in (
+        (tile, True, {"camera": None, "output": root / "r23_c1.png"}),
+        (tile, True, {"eye": "1e39,0,0", "target": "0,0,0", "output": root / "r23_c2.png"}),
+        (tile, True, {"eye": "1e10,0,0", "target": "10000000000.001,0,0", "output": root / "r23_c3.png"}),
+        (tile, True, {"cameras": f32_bad_cams, "output": root / "r23_c4.png"}),
+        (sidecar_obj, False, {}),
+        (tile, False, {"self_test": True}),
+    ):
+        with check.assertRaises((ValueError, json.JSONDecodeError)):
+            br.run(src_in, replace_scene=repl, **kw)
+        check.assertEqual([o.name for o in bpy.context.scene.objects], ["R23Guard"])
+        check.assertEqual(bpy.context.scene.world.name, "R23ArtistWorld")
+        check.assertEqual(bpy.context.scene.render.engine, "BLENDER_EEVEE")
+        check.assertEqual(bpy.context.scene.eevee.taa_render_samples, 11)
+
     print("HANDOFF_OK")
 
 

@@ -151,6 +151,58 @@ def _same_file(a: Path, b: Path) -> bool:
     return False
 
 
+def _to_f32(val: float) -> float:
+    try:
+        f = struct.unpack("<f", struct.pack("<f", float(val)))[0]
+    except OverflowError as exc:
+        raise ValueError("Camera eye, target, or up overflows float32 precision") from exc
+    if not math.isfinite(f):
+        raise ValueError("Camera eye, target, or up overflows float32 precision")
+    return f
+
+
+def _validate_f32_camera_pose(eye, target, up=(0.0, 0.0, 1.0)) -> None:
+    e = tuple(_to_f32(c) for c in eye)
+    t = tuple(_to_f32(c) for c in target)
+    u = tuple(_to_f32(c) for c in up)
+    try:
+        dx = _to_f32(t[0] - e[0])
+        dy = _to_f32(t[1] - e[1])
+        dz = _to_f32(t[2] - e[2])
+        dlen = _to_f32(math.sqrt(dx * dx + dy * dy + dz * dz))
+    except (OverflowError, ValueError) as exc:
+        raise ValueError(
+            "Camera eye and target collapse or overflow in float32 precision; use distinct finite points"
+        ) from exc
+    if not math.isfinite(dlen) or dlen < 1e-6:
+        raise ValueError(
+            "Camera eye and target collapse or overflow in float32 precision; use distinct finite points"
+        )
+    fx, fy, fz = dx / dlen, dy / dlen, dz / dlen
+
+    def _cross(a, b):
+        return (
+            _to_f32(a[1] * b[2] - a[2] * b[1]),
+            _to_f32(a[2] * b[0] - a[0] * b[2]),
+            _to_f32(a[0] * b[1] - a[1] * b[0]),
+        )
+
+    try:
+        rx, ry, rz = _cross((fx, fy, fz), u)
+        rlen = _to_f32(math.sqrt(rx * rx + ry * ry + rz * rz))
+    except (OverflowError, ValueError):
+        rlen = 0.0
+    if not math.isfinite(rlen) or rlen < 1e-6:
+        fallback = (1.0, 0.0, 0.0) if abs(fy) > 0.9 else (0.0, 1.0, 0.0)
+        try:
+            rx, ry, rz = _cross((fx, fy, fz), fallback)
+            rlen = _to_f32(math.sqrt(rx * rx + ry * ry + rz * rz))
+        except (OverflowError, ValueError) as exc:
+            raise ValueError("Camera orientation overflows or collapses in float32 precision") from exc
+    if not math.isfinite(rlen) or rlen < 1e-6:
+        raise ValueError("Camera orientation overflows or collapses in float32 precision")
+
+
 def _validate_cameras_payload(cams_path: Path) -> list:
     cameras = json.loads(cams_path.read_text(encoding="utf-8"), parse_constant=_reject_nonfinite_json)
     if not isinstance(cameras, list):
@@ -175,6 +227,11 @@ def _validate_cameras_payload(cams_path: Path) -> list:
             raise ValueError(f"Camera {name!r} eye and target must be distinct points")
         if math.hypot(up_v[0], up_v[1], up_v[2]) <= 1e-6:
             raise ValueError(f"Camera {name!r} up vector must be non-zero")
+        _validate_f32_camera_pose(
+            (eye_v[0] / 1000.0, eye_v[1] / 1000.0, eye_v[2] / 1000.0),
+            (tgt_v[0] / 1000.0, tgt_v[1] / 1000.0, tgt_v[2] / 1000.0),
+            up_v,
+        )
         persp = c.get("perspective", True)
         if not isinstance(persp, bool):
             raise ValueError(f"Camera {name!r} 'perspective' must be a boolean")
@@ -221,7 +278,7 @@ def _validate_lights_payload(lights_path: Path) -> list:
     return lights
 
 
-def _check_metadata_files(args):
+def _check_metadata_files(args, src: Path | None = None):
     # Only automatically discovered OBJ sidecars are optional.
     for key in ("cameras", "lights", "sun"):
         path = getattr(args, key)
@@ -239,6 +296,19 @@ def _check_metadata_files(args):
                 _validate_lights_payload(path)
             elif key == "sun":
                 _load_sun_angles(path, explicit=True)
+    if src is not None and src.suffix.lower() == ".obj" and not args.info:
+        if args.cameras is None:
+            auto_cams = src.with_name(f"{src.stem}_cameras.json")
+            if auto_cams.is_file():
+                _validate_cameras_payload(auto_cams)
+        if args.lights is None:
+            auto_lights = src.with_name(f"{src.stem}_lights.json")
+            if auto_lights.is_file():
+                _validate_lights_payload(auto_lights)
+        if args.sun is None and not args.no_sky:
+            auto_sun = src.with_name(f"{src.stem}_sun.json")
+            if auto_sun.is_file():
+                _load_sun_angles(auto_sun, explicit=False)
 
 
 def _check_no_nondir_parent_traversal(path: Path) -> Path:
@@ -273,10 +343,18 @@ def _check_no_nondir_parent_traversal(path: Path) -> Path:
                     raise ValueError(f"Cannot resolve symlink parent '{cur}': {exc}") from exc
                 if not canon.is_dir():
                     raise ValueError(f"Parent path is not a directory: {cur}")
+                try:
+                    os.lstat(canon / "..")
+                except OSError as exc:
+                    raise ValueError(f"Cannot traverse parent '{cur}': {exc}") from exc
                 cur = canon.parent
             elif not _stat.S_ISDIR(st.st_mode):
                 raise ValueError(f"Parent path is not a directory: {cur}")
             else:
+                try:
+                    os.lstat(cur / "..")
+                except OSError as exc:
+                    raise ValueError(f"Cannot traverse parent '{cur}': {exc}") from exc
                 cur = cur.parent
             continue
         try:
@@ -335,6 +413,8 @@ def _check_outputs(args, src, live_project):
         raise ValueError("--allow-in-place requires --save-blend")
     if args.engine not in ("CYCLES", "BLENDER_EEVEE"):
         raise ValueError(f"Unsupported render engine {args.engine!r}; expected 'CYCLES' or 'BLENDER_EEVEE'")
+    if not isinstance(args.camera, str) or not args.camera.strip():
+        raise ValueError("Camera option must be a non-empty string")
     if type(args.width) is not int or not (4 <= args.width <= 65536):
         raise ValueError("Render width must be an integer between 4 and 65536")
     if args.height is not None and (type(args.height) is not int or not (4 <= args.height <= 65536)):
@@ -351,11 +431,16 @@ def _check_outputs(args, src, live_project):
         raise ValueError("--sun-elevation must be a finite number")
     if args.sun_rotation is not None and (isinstance(args.sun_rotation, bool) or not isinstance(args.sun_rotation, (int, float)) or not math.isfinite(args.sun_rotation)):
         raise ValueError("--sun-rotation must be a finite number")
+    if args.eye is not None and not isinstance(args.eye, str):
+        raise ValueError("--eye must be a 'x,y,z' coordinate string")
+    if args.target is not None and not isinstance(args.target, str):
+        raise ValueError("--target must be a 'x,y,z' coordinate string")
     if args.eye and args.target:
         eye = parse_vec3(args.eye)
         target = parse_vec3(args.target)
         if math.dist(eye, target) <= 1e-9:
             raise ValueError("Camera --eye and --target must be distinct points")
+        _validate_f32_camera_pose(eye, target)
     if args.output and args.save_blend and _same_file(args.output, args.save_blend):
         raise ValueError("Render and scene outputs must be separate files")
     for dest, suffix in [(args.output, ".png"), (args.save_blend, ".blend")]:
@@ -637,7 +722,7 @@ def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False
         src = None
     if src is not None and not src.is_file():
         raise FileNotFoundError(f"Input file not found: {src}")
-    _check_metadata_files(args)
+    _check_metadata_files(args, src=src)
     active = Path(bpy.data.filepath) if live and bpy.data.filepath else None
     _check_outputs(args, src, active)
     if bool(args.eye) != bool(args.target):
@@ -884,6 +969,11 @@ def _load_cameras(bpy, sc, cams_path: Path, Matrix, Vector):
             raise ValueError(f"Camera {name!r} eye and target must be distinct points")
         if math.hypot(up_v[0], up_v[1], up_v[2]) <= 1e-6:
             raise ValueError(f"Camera {name!r} up vector must be non-zero")
+        _validate_f32_camera_pose(
+            (eye_v[0] / 1000.0, eye_v[1] / 1000.0, eye_v[2] / 1000.0),
+            (tgt_v[0] / 1000.0, tgt_v[1] / 1000.0, tgt_v[2] / 1000.0),
+            up_v,
+        )
         persp = c.get("perspective", True)
         if not isinstance(persp, bool):
             raise ValueError(f"Camera {name!r} 'perspective' must be a boolean")
@@ -1298,8 +1388,11 @@ def run(input_path: str | Path | None = None, *, replace_scene=False, **kwargs) 
             kwargs[path_key] = Path(kwargs[path_key])
     raw_argv = []
     for k, v in kwargs.items():
-        if not hasattr(ns, k):
+        if k == "self_test" or not hasattr(ns, k):
             raise ValueError(f"Unknown option {k!r}")
+        if k == "input":
+            ns.input = Path(v) if v is not None else None
+            continue
         if isinstance(defaults[k], bool) and not isinstance(v, bool):
             raise ValueError(f"Option {k!r} must be a boolean")
         setattr(ns, k, v)

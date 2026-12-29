@@ -429,6 +429,55 @@ def _in_blender(root):
     check.assertFalse(sec_res["pass"], sec_res)
     check.assertIn("divergent_modifiers", sec_res)
 
+    # 12. R23 (M3 P1): SCREW, OCEAN, and scene.render.use_simplify divergence must be caught,
+    #     while completely disabled SUBSURF (show_viewport=False, show_render=False) must NOT falsely fail.
+    bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
+    sc_r23 = bpy.context.scene
+    # (a) Disabled SUBSURF -> identical viewport & render geometry -> pass=True, render_geometry_may_differ=False.
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=4, y_subdivisions=4, size=2.0, location=(0, 0, 0))
+    flat_dis = bpy.context.active_object
+    flat_dis.name = "R23DisabledSubsurf"
+    m_dis = flat_dis.modifiers.new("OffSub", "SUBSURF")
+    m_dis.show_viewport = False
+    m_dis.show_render = False
+    m_dis.levels = 1
+    m_dis.render_levels = 3
+    r_dis = sec_mod["measure"](sec_mod["parse"](["--object", "R23DisabledSubsurf", "--center", "0", "0", "--radii", "0.1", "0.5", "0.9", "--samples", "8", "--max-rise", "0.05"]))
+    check.assertFalse(r_dis["render_geometry_may_differ"], r_dis)
+    check.assertTrue(r_dis["pass"], r_dis)
+    rep_dis = probe["run"](dict(out=root / "r23_dis", render=False, objects=["R23DisabledSubsurf"]))
+    check.assertFalse(rep_dis["objects"][0]["render_geometry_may_differ"], rep_dis)
+
+    # (b) Active SCREW steps != render_steps -> render_geometry_may_differ=True, pass=False.
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=4, y_subdivisions=4, size=2.0, location=(0, 0, 0))
+    screw_obj = bpy.context.active_object
+    screw_obj.name = "R23Screw"
+    m_scr = screw_obj.modifiers.new("Scr", "SCREW")
+    m_scr.steps = 32
+    m_scr.render_steps = 3
+    r_scr = sec_mod["measure"](sec_mod["parse"](["--object", "R23Screw", "--center", "0", "0", "--radii", "0.1", "0.5", "0.9", "--samples", "8", "--max-rise", "5.0"]))
+    check.assertTrue(r_scr["render_geometry_may_differ"], r_scr)
+    check.assertFalse(r_scr["pass"], r_scr)
+    rep_scr = probe["run"](dict(out=root / "r23_scr", render=False, objects=["R23Screw"]))
+    check.assertTrue(rep_scr["objects"][0]["render_geometry_may_differ"], rep_scr)
+
+    # (c) Active SUBSURF with equal levels=render_levels=2, but use_simplify differs (vp=3 vs ren=0) -> divergent!
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=4, y_subdivisions=4, size=2.0, location=(0, 0, 0))
+    simp_obj = bpy.context.active_object
+    simp_obj.name = "R23Simplify"
+    m_simp = simp_obj.modifiers.new("Sub", "SUBSURF")
+    m_simp.levels = 2
+    m_simp.render_levels = 2
+    sc_r23.render.use_simplify = True
+    sc_r23.render.simplify_subdivision = 3
+    sc_r23.render.simplify_subdivision_render = 0
+    r_simp = sec_mod["measure"](sec_mod["parse"](["--object", "R23Simplify", "--center", "0", "0", "--radii", "0.1", "0.5", "0.9", "--samples", "8", "--max-rise", "0.5"]))
+    check.assertTrue(r_simp["render_geometry_may_differ"], r_simp)
+    check.assertFalse(r_simp["pass"], r_simp)
+    rep_simp = probe["run"](dict(out=root / "r23_simp", render=False, objects=["R23Simplify"]))
+    check.assertTrue(rep_simp["objects"][0]["render_geometry_may_differ"], rep_simp)
+    sc_r23.render.use_simplify = False
+
     print("PROBE_OK")
 
 

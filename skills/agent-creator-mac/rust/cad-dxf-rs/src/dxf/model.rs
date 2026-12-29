@@ -566,16 +566,37 @@ impl DxfDocument {
 
         if self.layouts.is_empty() {
             // R12 or minimal DXF without OBJECTS/LAYOUT section
+            let find_br_handle = |target: &str| -> String {
+                self.block_records
+                    .iter()
+                    .find(|br| br.name.eq_ignore_ascii_case(target))
+                    .map(|br| br.handle.clone())
+                    .unwrap_or_default()
+            };
+            let model_handle = find_br_handle("*Model_Space");
+            let paper_handle = find_br_handle("*Paper_Space");
             let mut out = vec![(
                 "Model".to_string(),
-                String::new(),
+                model_handle.clone(),
                 "*Model_Space".to_string(),
                 None,
             )];
-            if self.entities.iter().any(|e| e.common.paperspace) {
+            let has_paperspace = self.entities.iter().any(|e| {
+                if !model_handle.is_empty()
+                    && !e.common.owner_handle.is_empty()
+                    && e.common.owner_handle.eq_ignore_ascii_case(&model_handle)
+                {
+                    return false;
+                }
+                e.common.paperspace
+                    || (!paper_handle.is_empty()
+                        && !e.common.owner_handle.is_empty()
+                        && e.common.owner_handle.eq_ignore_ascii_case(&paper_handle))
+            });
+            if has_paperspace {
                 out.push((
                     "Layout1".to_string(),
-                    String::new(),
+                    paper_handle,
                     "*Paper_Space".to_string(),
                     None,
                 ));

@@ -2541,6 +2541,64 @@ rl.on('close', () => process.exit(0));
             self.assertTrue(r_fifo.get("isError"), f"Scratch symlink FIFO must be rejected without hanging: {r_fifo}")
             th.join(timeout=2.0)
 
+    @unittest.skipUnless(SKETCHUP_FW is not None, "requires SketchUpAPI.framework")
+    def test_r23_scene_export_uses_scene_shadow_info(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            skp = root / "r23_scene_sun.skp"
+            lib = ctypes.CDLL(str(SKETCHUP_FW))
+            lib.SUInitialize()
+            try:
+                model = ctypes.c_void_p(0)
+                self.assertEqual(lib.SUModelCreate(ctypes.byref(model)), 0)
+                try:
+                    # Model ShadowInfo -> 2026-06-21T10:00:00 (1782036000)
+                    msi = ctypes.c_void_p(0)
+                    self.assertEqual(lib.SUModelGetShadowInfo(model, ctypes.byref(msi)), 0)
+                    tv_m = ctypes.c_void_p(0)
+                    self.assertEqual(lib.SUTypedValueCreate(ctypes.byref(tv_m)), 0)
+                    self.assertEqual(lib.SUTypedValueSetTime(tv_m, ctypes.c_int64(1782036000)), 0)
+                    self.assertEqual(lib.SUShadowInfoSetValue(msi, b"ShadowTime", tv_m), 0)
+                    lib.SUTypedValueRelease(ctypes.byref(tv_m))
+
+                    # Scene EveningScene with use_shadow_info=True -> 2026-06-21T17:00:00 (1782061200)
+                    sc = ctypes.c_void_p(0)
+                    self.assertEqual(lib.SUSceneCreate(ctypes.byref(sc)), 0)
+                    self.assertEqual(lib.SUSceneSetName(sc, b"EveningScene"), 0)
+                    scenes_arr = (ctypes.c_void_p * 1)(sc.value)
+                    self.assertEqual(lib.SUModelAddScenes(model, 1, scenes_arr), 0)
+                    nsc = ctypes.c_size_t(0)
+                    lib.SUModelGetNumScenes(model, ctypes.byref(nsc))
+                    got_arr = (ctypes.c_void_p * nsc.value)()
+                    gsc = ctypes.c_size_t(0)
+                    lib.SUModelGetScenes(model, nsc.value, got_arr, ctypes.byref(gsc))
+                    sc_live = ctypes.c_void_p(got_arr[0])
+                    self.assertEqual(lib.SUSceneSetUseShadowInfo(sc_live, ctypes.c_bool(True)), 0)
+                    ssi = ctypes.c_void_p(0)
+                    self.assertEqual(lib.SUSceneGetShadowInfo(sc_live, ctypes.byref(ssi)), 0)
+                    tv_s = ctypes.c_void_p(0)
+                    self.assertEqual(lib.SUTypedValueCreate(ctypes.byref(tv_s)), 0)
+                    self.assertEqual(lib.SUTypedValueSetTime(tv_s, ctypes.c_int64(1782061200)), 0)
+                    self.assertEqual(lib.SUShadowInfoSetValue(ssi, b"ShadowTime", tv_s), 0)
+                    lib.SUTypedValueRelease(ctypes.byref(tv_s))
+                    self.assertEqual(lib.SUModelSaveToFile(model, str(skp).encode("utf-8")), 0)
+                finally:
+                    lib.SUModelRelease(ctypes.byref(model))
+            finally:
+                lib.SUTerminate()
+
+            out_dir = root / "obj_out"
+            out_dir.mkdir()
+            proc = subprocess.run(
+                [str(self.bin_path), "export-obj", str(skp), "--folder", str(out_dir), "--scene", "EveningScene"],
+                capture_output=True, text=True, check=True, timeout=20,
+            )
+            receipt = json.loads(proc.stdout)
+            self.assertTrue(receipt["ok"], receipt)
+            self.assertEqual(receipt["sun"]["time_local_iso"], "2026-06-21T17:00:00", receipt)
+            sun_data = json.loads(Path(receipt["files"]["sun"]).read_text(encoding="utf-8"))
+            self.assertEqual(sun_data["time_local_iso"], "2026-06-21T17:00:00", sun_data)
+
 
 if __name__ == "__main__":
     unittest.main()

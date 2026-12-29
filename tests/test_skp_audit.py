@@ -551,6 +551,16 @@ class SkpAuditTest(unittest.TestCase):
                 self.assertTrue(dleaf.is_file() and not dleaf.is_symlink())
                 self.assertFalse(dleaf_target.exists())
 
+                # 5. R23 (M5 P2): empty --expected-version "" must fail (rc=1, expected_version) in BOTH modes.
+                pr_empty = subprocess.run(
+                    [sys.executable, str(SCRIPT), str(skp), "--min-bytes", "64", "--expected-version", ""],
+                    env=env, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(pr_empty.returncode, 1, (force_py, pr_empty.stdout, pr_empty.stderr))
+                rep_empty = json.loads(pr_empty.stdout)
+                self.assertFalse(rep_empty["ok"], rep_empty)
+                self.assertIn("expected_version", [c["code"] for c in rep_empty["checks"] if c["status"] == "FAIL"])
+
 
 if __name__ == "__main__":
     unittest.main()

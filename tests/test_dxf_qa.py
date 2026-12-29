@@ -775,6 +775,19 @@ class NativeDxfQaTest(unittest.TestCase):
                 with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
                     self.cli("passed", "check", kr_dxf, "--rules", r22_kr_rules)
 
+        # R23 (C5 P2): Unicode full case-folding parity (`Straße` vs `STRASSE`) in Rust & Python.
+        ss_dxf = self.root / "r23_sharp_s.dxf"
+        doc_ss = ezdxf.new("R2018")
+        doc_ss.units = 4
+        doc_ss.layers.add("Straße")
+        doc_ss.modelspace().add_line((0, 0), (100, 0), dxfattribs={"layer": "Straße"})
+        doc_ss.saveas(ss_dxf)
+        ss_rules = self.root / "r23_sharp_s.json"
+        ss_rules.write_text(json.dumps({"units": 4, "checks": [{"kind": "count", "type": "LINE", "layer": "STRASSE", "expected": 1}]}), encoding="utf-8")
+        for disable in ("0", "1"):
+            with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                self.cli("passed", "check", ss_dxf, "--rules", ss_rules)
+
         for disable in ("0", "1"):
             with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
                 self.cli("pending", "check", f"{gb_dxf}/", "--rules", gb_rules)
