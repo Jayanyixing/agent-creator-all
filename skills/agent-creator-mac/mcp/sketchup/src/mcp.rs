@@ -21,8 +21,8 @@ use tempfile::TempDir;
 
 use crate::ffi::FileIdentity;
 use crate::headless::{
-    audit_skp_container, headless_export_obj, headless_extract_thumbnail, headless_find,
-    headless_hierarchy, headless_info, headless_save_version, headless_scenes,
+    audit_skp_container, disabled_metadata, headless_export_obj, headless_extract_thumbnail,
+    headless_find, headless_hierarchy, headless_info, headless_save_version, headless_scenes,
     headless_tags_materials, normalize_path_best_effort, paths_refer_to_same_file,
     publish_staged_files_transactionally, validate_export_stem, validate_jpeg_bytes,
     validate_png_bytes,
@@ -229,6 +229,8 @@ fn normalize_args(name: &str, raw: Option<Value>) -> Result<Value, String> {
         }
         for key in [
             "overwrite",
+            "export_cameras",
+            "export_lights",
             "export_sun",
             "blender_script",
             "doublesided_faces",
@@ -1068,7 +1070,7 @@ impl McpServer {
                 .iter()
                 .map(|s| (s.scratch_path.clone(), out_dir.join(&s.final_name)))
                 .collect();
-            publish_staged_files_transactionally(&staged_pairs, out_dir, None, overwrite)?;
+            publish_staged_files_transactionally(&staged_pairs, &[], out_dir, None, overwrite)?;
             Some(staged_pairs.into_iter().map(|(_, dst)| dst).collect())
         } else {
             None
@@ -1567,10 +1569,9 @@ impl McpServer {
                     .get("overwrite")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let export_sun = args
-                    .get("export_sun")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
+                let export_cameras = args["export_cameras"] != false;
+                let export_lights = args["export_lights"] != false;
+                let export_sun = args["export_sun"] != false;
                 let doublesided = args
                     .get("doublesided_faces")
                     .and_then(|v| v.as_bool())
@@ -1591,6 +1592,10 @@ impl McpServer {
                 let staging_str = staging_canon.to_string_lossy().to_string();
 
                 let mut rest = args.as_object().cloned().unwrap_or_default();
+                // The stock desktop bridge always creates cameras and lights.
+                // These three flags are handled by the publishing layer.
+                rest.remove("export_cameras");
+                rest.remove("export_lights");
                 rest.remove("export_sun");
                 rest.remove("doublesided_faces");
                 rest.insert("blender_script".into(), json!(blender_script));
@@ -1612,8 +1617,10 @@ impl McpServer {
                 if parsed["ok"] == false {
                     return Err(format!("Desktop export failed: {txt}"));
                 }
-                let required = ["obj", "mtl", "cameras", "lights"]
+                let required = ["obj", "mtl"]
                     .into_iter()
+                    .chain(export_cameras.then_some("cameras"))
+                    .chain(export_lights.then_some("lights"))
                     .chain(blender_script.then_some("blender_script"));
                 for key in required {
                     let file = parsed["files"][key]
@@ -1702,6 +1709,46 @@ impl McpServer {
                     }
                 }
 
+                // Derive the obsolete paths from the verified OBJ, never from a glob
+                // or from a path supplied by an optional entry in the receipt.
+                let obj = Path::new(parsed["files"]["obj"].as_str().ok_or("Missing OBJ")?);
+                if !obj
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("obj"))
+                {
+                    return Err("Expected a .obj file in the desktop export".into());
+                }
+                let rel_obj = rel_within_dir(obj, &staging_raw, &staging_canon)
+                    .ok_or("Invalid staged OBJ path")?;
+                let stem = rel_obj
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .ok_or("Invalid OBJ name")?;
+                if explicit_name.as_deref().is_some_and(|name| name != stem) {
+                    return Err(format!("Desktop returned an unexpected OBJ name: {stem}"));
+                }
+                let retire = disabled_metadata(
+                    &real_folder.join(rel_obj.parent().unwrap_or(Path::new(""))),
+                    stem,
+                    export_cameras,
+                    export_lights,
+                    export_sun,
+                );
+                for (key, enabled, empty) in [
+                    ("cameras", export_cameras, json!([])),
+                    ("lights", export_lights, json!(0)),
+                    ("sun", export_sun, Value::Null),
+                ] {
+                    if !enabled {
+                        if let Some(files) = parsed["files"].as_object_mut() {
+                            files.remove(key);
+                        }
+                        if parsed.get(key).is_some() {
+                            parsed[key] = empty;
+                        }
+                    }
+                }
+
                 // Collect ALL files written into staging (obj, mtl, cameras, lights, sun, textures, subdirs).
                 let mut staged_files = Vec::new();
                 collect_staged_files(&staging_canon, &staging_canon, &mut staged_files)?;
@@ -1726,15 +1773,28 @@ impl McpServer {
                         .and_then(|n| n.to_str())
                         .is_some_and(|n| n.ends_with("_blender.py"))
                     {
-                        if let Ok(body) = fs::read_to_string(sf) {
-                            let updated = rewrite_string_prefix(
-                                &body,
-                                &staging_str,
-                                &staging_raw_str,
-                                &real_folder_str,
-                            );
-                            let _ = fs::write(sf, updated);
+                        let body = fs::read_to_string(sf).map_err(|e| e.to_string())?;
+                        let mut updated = rewrite_string_prefix(
+                            &body,
+                            &staging_str,
+                            &staging_raw_str,
+                            &real_folder_str,
+                        );
+                        // The optional stock script loads both JSON files unconditionally.
+                        for (key, enabled) in
+                            [("cameras", export_cameras), ("lights", export_lights)]
+                        {
+                            if !enabled {
+                                let read = format!("with open({}, encoding=\"utf-8\") as fh:\n    {key} = json.load(fh)", key.to_ascii_uppercase());
+                                updated = updated.replace(&read, &format!("{key} = []"));
+                                if updated.contains(&format!("open({}", key.to_ascii_uppercase())) {
+                                    return Err(format!(
+                                        "Blender script still requires disabled {key} metadata"
+                                    ));
+                                }
+                            }
                         }
+                        fs::write(sf, updated).map_err(|e| e.to_string())?;
                     }
                 }
 
@@ -1745,11 +1805,20 @@ impl McpServer {
                         rel_within_dir(&sf, &staging_raw, &staging_canon).ok_or_else(|| {
                             format!("Failed to compute relative path for '{}'", sf.display())
                         })?;
-                    staged_pairs.push((sf, real_folder.join(rel)));
+                    let dst = real_folder.join(rel);
+                    if !retire.contains(&dst) {
+                        staged_pairs.push((sf, dst));
+                    }
                 }
 
                 // Pre-check EVERY target & publish transactionally (zero modifications on conflict/failure).
-                publish_staged_files_transactionally(&staged_pairs, &real_folder, None, overwrite)?;
+                publish_staged_files_transactionally(
+                    &staged_pairs,
+                    &retire,
+                    &real_folder,
+                    None,
+                    overwrite,
+                )?;
 
                 // Rewrite reported staging paths in tool response to published paths in real_folder.
                 rewrite_json_paths(

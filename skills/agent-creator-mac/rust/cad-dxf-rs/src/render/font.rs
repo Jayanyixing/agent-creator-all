@@ -41,6 +41,30 @@ fn system_font() -> Option<&'static CachedFont> {
     .as_ref()
 }
 
+/// Widest line measured in DXF cap heights using the same face as PNG.
+pub(super) fn text_advance(lines: &[String]) -> f64 {
+    let face = system_font().and_then(|cf| Face::parse(&cf.data, cf.face_index).ok());
+    lines
+        .iter()
+        .map(|line| {
+            let Some(face) = &face else {
+                return line.chars().count() as f64 * 0.78;
+            };
+            let upem = f64::from(face.units_per_em().max(1));
+            line.chars()
+                .map(|ch| {
+                    face.glyph_index(ch)
+                        .map(|gid| {
+                            f64::from(face.glyph_hor_advance(gid).unwrap_or((upem * 0.6) as u16))
+                                / (upem * 0.72)
+                        })
+                        .unwrap_or(0.6)
+                })
+                .sum()
+        })
+        .fold(0.0, f64::max)
+}
+
 struct SkiaOutlineBuilder {
     pb: PathBuilder,
     scale_x: f32,

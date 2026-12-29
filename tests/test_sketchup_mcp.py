@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import runpy
 import shutil
 import struct
 import subprocess
@@ -681,6 +682,74 @@ class SketchUpRustMCPTest(unittest.TestCase):
                         for i, (name, args) in enumerate(calls, 2))
         return [reply["result"] for reply in _run_mcp_session(self.bin_path, requests, env=env)[1:]]
 
+    def _check_render_json(self, root, env, skp=None):
+        tool = "skp_headless_export_obj" if skp else "export_for_render"
+        keys = ("cameras", "lights", "sun")
+        for case, disabled in (("all", keys), ("cameras", ("cameras",)), ("lights", ("lights",)),
+                               ("sun", ("sun",)), ("create", keys), ("protected", keys), ("blocked", keys)):
+            with self.subTest(tool=tool, case=case):
+                folder = root / ("render_" + case)
+                folder.mkdir()
+                old = ["villa_notes.json", "villa2_sun.json"]
+                if case != "create":
+                    old.extend(("villa.obj", "villa.mtl"))
+                old.extend("villa_" + key + ".json" for key in keys)
+                if case == "blocked":
+                    old.remove("villa_sun.json")
+                    (folder / "villa_sun.json").mkdir()
+                    old.append("villa_sun.json/keep")
+                for name in old:
+                    (folder / name).write_bytes(b"OLD")
+
+                args = dict(folder=str(folder), name="villa", overwrite=case not in ("create", "protected"))
+                args.update({"export_" + key: False for key in disabled})
+                if skp:
+                    args.update(path=str(skp), scene="Show")
+                else:
+                    args["blender_script"] = case in ("all", "cameras", "lights")
+                reply, = self._tool_calls(env, (tool, args))
+                if case in ("protected", "blocked"):
+                    self.assertTrue(reply.get("isError"), reply)
+                    self.assertEqual({str(p.relative_to(folder)): p.read_bytes()
+                                      for p in folder.rglob("*") if p.is_file()}, dict.fromkeys(old, b"OLD"))
+                    continue
+
+                self.assertFalse(reply.get("isError"), reply)
+                result = json.loads(reply["content"][0]["text"])
+                files = result["files"]
+                for key in ("obj", "mtl"):
+                    self.assertNotEqual(Path(files[key]).read_bytes(), b"OLD")
+                for name in ("villa_notes.json", "villa2_sun.json"):
+                    self.assertEqual((folder / name).read_bytes(), b"OLD")
+                for key in keys:
+                    sidecar = folder / ("villa_" + key + ".json")
+                    if key in disabled:
+                        self.assertNotIn(key, files)
+                        if case == "create":
+                            self.assertEqual(sidecar.read_bytes(), b"OLD")
+                        else:
+                            self.assertFalse(sidecar.exists(), sidecar)
+                        if key != "sun":
+                            self.assertFalse(result.get(key + "_exported" if skp else key))
+                    else:
+                        self.assertEqual(Path(files[key]), sidecar)
+                        json.loads(sidecar.read_text())
+                if args.get("blender_script"):
+                    # The mock script only reads the JSON inputs, without importing Blender.
+                    self.assertEqual(Path(files["blender_script"]).resolve(), folder / "villa_blender.py")
+                    data = runpy.run_path(files["blender_script"])
+                    for key in ("cameras", "lights"):
+                        self.assertEqual(len(data[key]), int(key not in disabled))
+
+    @unittest.skipUnless(SKETCHUP_FW is not None, "requires SketchUpAPI.framework on macOS")
+    def test_headless_overwrite_removes_only_disabled_render_json(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            skp = root / "model.skp"
+            _build_visibility_fixture(skp)
+            env = dict(os.environ, SKETCHUP_MCP_UPSTREAM=str(root / "missing.mjs"), SKETCHUP_MCP_ENHANCED="1")
+            self._check_render_json(root, env, skp)
+
     @unittest.skipUnless(SKETCHUP_FW is not None, "requires SketchUpAPI.framework on macOS")
     def test_material_case_scene_flags_rotated_lights_and_literal_names(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1259,6 +1328,9 @@ rl.on('line', (line) => {{
       const code = args.code || '';
       if (code.includes('Sketchup.undo')) {{
         process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: msg.id, result: {{ content: [{{ type: 'text', text: JSON.stringify({{ stdout: '' }}) }}] }} }}) + '\\n');
+      }} else if (code.includes('__shadow_read') && MODE === 'missing_sun') {{
+        const result = {{ isError: true, content: [{{ type: 'text', text: 'Shadow info unavailable' }}] }};
+        console.log(JSON.stringify({{ jsonrpc: '2.0', id: msg.id, result }}));
       }} else if (code.includes('__shadow_read')) {{
         process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: msg.id, result: {{ content: [{{ type: 'text', text: JSON.stringify({{ stdout: '__SU_ENH_JSON__' + JSON.stringify({{ display: true, sun_elevation_deg: 45, sun_azimuth_deg: 180, time_local_iso: '2026-06-21T12:00:00' }}) }}) }}] }} }}) + '\\n');
       }}
@@ -1279,9 +1351,21 @@ rl.on('line', (line) => {{
       fs.writeFileSync(obj, 'NEW_OBJ');
       fs.writeFileSync(mtl, 'NEW_MTL');
       fs.writeFileSync(cams, '[{{"name":"Scene 1"}}]');
-      fs.writeFileSync(lights, '[]');
+      fs.writeFileSync(lights, '[{{"tag":"LT"}}]');
       fs.writeFileSync(tex, 'TEX');
-      process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: msg.id, result: {{ content: [{{ type: 'text', text: JSON.stringify({{ ok: true, files: {{ obj, mtl, cameras: cams, lights }} }}) }}] }} }}) + '\\n');
+      // The actual upstream always exports both JSON files and knows none of the enhanced flags.
+      const files = {{ obj, mtl, cameras: cams, lights }};
+      if (args.blender_script) {{
+        files.blender_script = path.join(dir, stem + '_blender.py');
+        fs.writeFileSync(files.blender_script, [
+          'import json', 'CAMERAS = ' + JSON.stringify(cams), 'LIGHTS = ' + JSON.stringify(lights),
+          'with open(CAMERAS, encoding="utf-8") as fh:', '    cameras = json.load(fh)',
+          'with open(LIGHTS, encoding="utf-8") as fh:', '    lights = json.load(fh)', ''
+        ].join('\\n'));
+      }}
+      const ok = !['export_cameras', 'export_lights', 'export_sun'].some(key => key in args);
+      const text = JSON.stringify({{ ok, files, cameras: ['Scene 1'], lights: 1 }});
+      process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: msg.id, result: {{ content: [{{ type: 'text', text }}] }} }}) + '\\n');
     }}
   }}
 }});
@@ -1349,6 +1433,16 @@ rl.on('close', () => process.exit(0));
             self.assertFalse((companion_dir / "scene.obj").exists(), ".obj must NOT be created on companion conflict")
             for fp, data in sentinels.items():
                 self.assertEqual(fp.read_bytes(), data, f"{fp.name} was modified despite overwrite=false!")
+
+            self._check_render_json(root, base_env)
+            # A failed optional read is not an explicit request to remove old metadata.
+            sun = clean_dir / "villa_sun.json"
+            sun.write_bytes(b"PREVIOUS_SUN")
+            reply, = self._tool_calls(dict(base_env, MOCK_MODE="missing_sun"),
+                ("export_for_render", dict(folder=str(clean_dir), name="villa", overwrite=True)))
+            self.assertFalse(reply.get("isError"), reply)
+            self.assertNotIn("sun", json.loads(reply["content"][0]["text"])["files"])
+            self.assertEqual(sun.read_bytes(), b"PREVIOUS_SUN")
 
             # B. P2-3: Passthrough mode (SKETCHUP_MCP_ENHANCED=0) sends initialize exactly ONCE
             state_file.write_text(json.dumps({"inits": 0, "undo_calls": 0, "runs": 0}), encoding="utf-8")

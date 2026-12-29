@@ -234,15 +234,7 @@ impl PrimTarget<'_> {
     }
 
     fn push_text(&mut self, txt: TextPrim) {
-        let corners = text_bbox_corners(
-            txt.pos,
-            &txt.lines,
-            txt.height,
-            txt.rotation_rad,
-            txt.width_factor,
-            txt.halign,
-            txt.valign,
-        );
+        let corners = text_bbox_corners(&txt);
         if let Some(clip) = self.clip_cull {
             let margin = txt.height.abs().max(2.0);
             if !clip.overlaps_points(&corners, margin) {
@@ -1277,52 +1269,10 @@ fn emit_entity(
             let (rotation, height, wf) = text_metrics(plane, td.height, ent, expansion);
             emit_text_entity(td, ocs_tf, ocs_z, color, target, (rotation, height, wf));
         }
-        EntityKind::MText {
-            text,
-            insert,
-            x_dir,
-            height,
-            rotation_deg,
-            attachment,
-            ..
-        } => {
-            let lines = clean_mtext(text);
-            if lines.iter().all(|l| l.trim().is_empty()) {
-                return;
+        EntityKind::MText { .. } => {
+            if let Some(txt) = project_mtext(ent, xform, z_vec, color, expansion) {
+                target.push_text(txt);
             }
-            let pos = apply_pt3(xform, z_vec, *insert);
-            if !pos.is_finite() {
-                return;
-            }
-            let plane = match x_dir {
-                Some(xd) if xd.x.hypot(xd.y).hypot(xd.z) > 1e-9 => {
-                    xform.project_plane(z_vec, *xd, ext)
-                }
-                _ => ocs_tf.compose(Transform2D::rotate_deg(*rotation_deg)),
-            };
-            let (rot, h, wf) = text_metrics(plane, *height, ent, expansion);
-            let (halign, valign) = match attachment {
-                1 => (TextHAlign::Left, TextVAlign::Top),
-                2 => (TextHAlign::Center, TextVAlign::Top),
-                3 => (TextHAlign::Right, TextVAlign::Top),
-                4 => (TextHAlign::Left, TextVAlign::Middle),
-                5 => (TextHAlign::Center, TextVAlign::Middle),
-                6 => (TextHAlign::Right, TextVAlign::Middle),
-                7 => (TextHAlign::Left, TextVAlign::Bottom),
-                8 => (TextHAlign::Center, TextVAlign::Bottom),
-                9 => (TextHAlign::Right, TextVAlign::Bottom),
-                _ => (TextHAlign::Left, TextVAlign::Top),
-            };
-            target.push_text(TextPrim {
-                lines,
-                pos,
-                height: h,
-                rotation_rad: rot,
-                width_factor: wf,
-                halign,
-                valign,
-                color,
-            });
         }
         EntityKind::MultiLeader {
             lines,
@@ -1381,6 +1331,86 @@ fn emit_entity(
         EntityKind::Viewport(_) => {}
         EntityKind::Other => expansion.partial(ent, "unsupported entity skipped"),
     }
+}
+
+// Keep ATTRIB bounds and both output backends on the same projected text layout.
+pub(crate) fn project_mtext(
+    ent: &Entity,
+    xform: Transform2D,
+    z_vec: Point2,
+    color: [u8; 3],
+    expansion: &mut Expansion,
+) -> Option<TextPrim> {
+    let EntityKind::MText {
+        text,
+        insert,
+        x_dir,
+        height,
+        rotation_deg,
+        attachment,
+        warning,
+        width_factor,
+        ref_width,
+    } = &ent.kind
+    else {
+        return None;
+    };
+    let ext = ent.common.extrusion;
+    let (ocs_tf, _) = xform.project_ocs(z_vec, ext);
+    if let Some(reason) = warning {
+        expansion.partial(ent, reason);
+    }
+
+    let (lines, unsupported) =
+        crate::dxf::geom::clean_mtext_checked(text, ent.common.dxftype == "ATTRIB");
+    if ent.common.dxftype == "ATTRIB" {
+        if *ref_width > 0.0 && super::font::text_advance(&lines) * height.abs() > *ref_width {
+            expansion.partial(
+                ent,
+                "MTEXT attribute automatic wrapping omitted; explicit line breaks retained",
+            );
+        }
+        if unsupported || text.contains("%<") {
+            expansion.partial(
+                ent,
+                "unsupported MTEXT attribute control or field, shown literally",
+            );
+        }
+    }
+    if lines.iter().all(|l| l.trim().is_empty()) {
+        return None;
+    }
+    let pos = apply_pt3(xform, z_vec, *insert);
+    if !pos.is_finite() {
+        return None;
+    }
+    let plane = match x_dir {
+        Some(xd) if xd.x.hypot(xd.y).hypot(xd.z) > 1e-9 => xform.project_plane(z_vec, *xd, ext),
+        _ => ocs_tf.compose(Transform2D::rotate_deg(*rotation_deg)),
+    };
+    let (rot, h, wf) = text_metrics(plane, *height, ent, expansion);
+    let (halign, valign) = match attachment {
+        1 => (TextHAlign::Left, TextVAlign::Top),
+        2 => (TextHAlign::Center, TextVAlign::Top),
+        3 => (TextHAlign::Right, TextVAlign::Top),
+        4 => (TextHAlign::Left, TextVAlign::Middle),
+        5 => (TextHAlign::Center, TextVAlign::Middle),
+        6 => (TextHAlign::Right, TextVAlign::Middle),
+        7 => (TextHAlign::Left, TextVAlign::Bottom),
+        8 => (TextHAlign::Center, TextVAlign::Bottom),
+        9 => (TextHAlign::Right, TextVAlign::Bottom),
+        _ => (TextHAlign::Left, TextVAlign::Top),
+    };
+    Some(TextPrim {
+        lines,
+        pos,
+        height: h,
+        rotation_rad: rot,
+        width_factor: wf * width_factor,
+        halign,
+        valign,
+        color,
+    })
 }
 
 // Split an orthogonal text basis into rotation, height and signed width.
@@ -1464,16 +1494,17 @@ fn emit_text_entity(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
-fn text_bbox_corners(
-    pos: Point2,
-    lines: &[String],
-    height: f64,
-    rot: f64,
-    width_factor: f64,
-    halign: TextHAlign,
-    valign: TextVAlign,
-) -> [Point2; 4] {
+pub(crate) fn text_bbox_corners(txt: &TextPrim) -> [Point2; 4] {
+    let TextPrim {
+        pos,
+        lines,
+        height,
+        rotation_rad: rot,
+        width_factor,
+        halign,
+        valign,
+        ..
+    } = txt;
     let max_cols = lines
         .iter()
         .map(|l| {
@@ -1482,6 +1513,13 @@ fn text_bbox_corners(
                 .sum::<f64>()
         })
         .fold(0.0f64, f64::max);
+    // Long lines may extend well beyond the average-width estimate. Match
+    // the raster backend's font advances so the final glyph isn't clipped.
+    let max_cols = if lines.len() > 1 || max_cols > 24.0 {
+        max_cols.max(super::font::text_advance(lines))
+    } else {
+        max_cols
+    };
     let total_w = max_cols * height * width_factor;
     let total_h = height * (1.0 + 1.35 * lines.len().saturating_sub(1) as f64);
 

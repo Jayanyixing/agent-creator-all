@@ -116,6 +116,14 @@ def _same_file(a: Path, b: Path) -> bool:
     return a.exists() and b.exists() and a.samefile(b)
 
 
+def _check_metadata_files(args):
+    # Only automatically discovered OBJ sidecars are optional.
+    for key in ("cameras", "lights", "sun"):
+        path = getattr(args, key)
+        if path is not None and not path.is_file():
+            raise FileNotFoundError(f"--{key} requires a regular file: {path}")
+
+
 def _check_outputs(args, src, live_project):
     if args.info and (args.save_blend or args.output):
         raise ValueError("--info is read-only. Request file outputs separately.")
@@ -173,12 +181,11 @@ def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False
     src = args.input.resolve() if args.input else None
     if src is not None and not src.is_file():
         raise FileNotFoundError(f"Input file not found: {src}")
+    _check_metadata_files(args)
     active = Path(bpy.data.filepath) if live and bpy.data.filepath else None
     _check_outputs(args, src, active)
     if bool(args.eye) != bool(args.target):
         raise ValueError("Specify both --eye and --target together")
-    if args.sun and not args.no_sky and not args.sun.is_file():
-        raise FileNotFoundError(f"Sun metadata not found: {args.sun}")
     if src is not None and not live and not args.info and not args.output and not args.save_blend:
         raise ValueError("Specify at least one of --output, --save-blend, or --info")
 
@@ -249,7 +256,6 @@ def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False
         return _scene_summary(bpy, sc, src, args, bounds)
 
     bounds_min, bounds_max = bounds
-    diag = (bounds_max - bounds_min).length if bounds_min is not None else 100.0
     if args.eye and args.target:
         aspect = _set_custom_camera(bpy, sc, parse_vec3(args.eye), parse_vec3(args.target), args.fov, Matrix, Vector)
     else:
@@ -271,7 +277,7 @@ def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False
 
     if need_bird:
         _ensure_birdseye_camera(bpy, sc, bounds_min, bounds_max, Matrix, Vector)
-    _apply_camera_clipping(sc, diag)
+    _apply_camera_clipping(sc, bounds_min, bounds_max, Vector)
     if args.save_blend:
         _save_scene(bpy, args.save_blend)
 
@@ -426,6 +432,11 @@ def _scene_bounds(sc, Vector):
     return Vector((min(xs), min(ys), min(zs))), Vector((max(xs), max(ys), max(zs)))
 
 
+def _bounds_corners(bmin, bmax, Vector):
+    return (Vector((x, y, z)) for x in (bmin.x, bmax.x)
+            for y in (bmin.y, bmax.y) for z in (bmin.z, bmax.z))
+
+
 def _ensure_birdseye_camera(bpy, sc, bmin, bmax, Matrix, Vector) -> None:
     if bmin is None:
         raise ValueError("Bird's-eye framing requires mesh bounds")
@@ -443,8 +454,7 @@ def _ensure_birdseye_camera(bpy, sc, bmin, bmax, Matrix, Vector) -> None:
     tx = max(abs(v.x / v.z) for v in frame) * 0.9
     ty = max(abs(v.y / v.z) for v in frame) * 0.9
     basis = cam.matrix_world.to_3x3().transposed()
-    corners = [basis @ (Vector((x, y, z)) - center)
-               for x in (bmin.x, bmax.x) for y in (bmin.y, bmax.y) for z in (bmin.z, bmax.z)]
+    corners = (basis @ (corner - center) for corner in _bounds_corners(bmin, bmax, Vector))
     dist = max(p.z + max(abs(p.x) / tx, abs(p.y) / ty, 0.1) for p in corners)
     _look_at(cam, center + direction * dist, center, Vector((0.0, 0.0, 1.0)), Matrix, Vector)
     sc.camera = cam
@@ -492,10 +502,20 @@ def _select_camera(sc, requested: str, imported):
     return target.get("_su_aspect")
 
 
-def _apply_camera_clipping(sc, diag: float) -> None:
-    if sc.camera and sc.camera.data:
-        sc.camera.data.clip_start = max(0.05, min(0.5, diag * 0.0005))
-        sc.camera.data.clip_end = max(sc.camera.data.clip_end, 1000.0, diag * 10.0)
+def _apply_camera_clipping(sc, bmin, bmax, Vector) -> None:
+    cam = sc.camera
+    if not cam or not cam.data:
+        return
+    diag = (bmax - bmin).length if bmin is not None else 100.0
+    far = max(cam.data.clip_end, 1000.0, diag * 10.0)
+    if bmin is not None:
+        # Orthographic and perspective cameras both look down local -Z.
+        eye = cam.matrix_world.translation
+        forward = -cam.matrix_world.to_3x3().col[2].normalized()
+        depth = max((corner - eye).dot(forward) for corner in _bounds_corners(bmin, bmax, Vector))
+        far = max(far, depth * 1.01)
+    cam.data.clip_start = max(0.05, min(0.5, diag * 0.0005))
+    cam.data.clip_end = far
 
 
 def _setup_sky_world(bpy, sc, elev_deg: float, rot_deg: float, strength: float) -> None:
@@ -609,6 +629,10 @@ def main() -> None:
             return
         if args.input is None:
             raise SystemExit("error: input file is required when running from CLI")
+        try:
+            _check_metadata_files(args)
+        except FileNotFoundError as exc:
+            raise SystemExit(f"error: {exc}") from exc
         blender = find_blender()
         proc = subprocess.run(_blender_command(blender, sys.argv[1:]))
         sys.exit(proc.returncode)

@@ -15,6 +15,26 @@ BLENDER = os.environ.get("BLENDER_BIN") or shutil.which("blender") or "/Applicat
 
 
 class BlenderHandoffTests(unittest.TestCase):
+    def test_explicit_metadata_must_be_regular_files(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            src = root / "input.obj"
+            src.touch()
+            # Invalid options must fail even before launching Blender.
+            fake = root / "blender"
+            fake.write_text("#!/bin/sh\nexit 0\n")
+            fake.chmod(0o755)
+            for option in ("--cameras", "--lights", "--sun"):
+                for path in (root / "missing.json", root):
+                    with self.subTest(option=option, path=path):
+                        proc = subprocess.run([sys.executable, str(SCRIPTS / "blender_render.py"), str(src),
+                                               option, str(path), "--no-sky", "--info"],
+                                              env=dict(os.environ, BLENDER_BIN=str(fake)), text=True,
+                                              capture_output=True, timeout=10)
+                        self.assertNotEqual(proc.returncode, 0)
+                        self.assertIn(option, proc.stderr)
+                        self.assertIn(str(path), proc.stderr)
+
     @unittest.skipUnless(Path(BLENDER).is_file(), "requires Blender")
     def test_factory_startup(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -77,6 +97,11 @@ def _in_blender(root):
     hard = root / "alias.blend"
     os.link(src, hard)
     initial_meshes = set(bpy.context.scene.objects)
+    for key in ("cameras", "lights", "sun"):
+        for path in (root / "missing.json", root):
+            with check.assertRaisesRegex(FileNotFoundError, "--" + key):
+                br.run(src, replace_scene=True, **{key: path})
+            check.assertEqual(set(bpy.context.scene.objects), initial_meshes)
     for opts in [("--save-blend", src), ("--save-blend", hard), ("--save-blend", hard, "--allow-in-place"),
                  ("-o", src), ("-o", hard)]:
         with check.assertRaises(ValueError):
@@ -116,6 +141,32 @@ def _in_blender(root):
                     "--no-sky", "-o", png)
     check.assertEqual(struct.unpack(">II", png.read_bytes()[16:24]), (320, 192))
     check.assertEqual(result["resolution"], [320, 192])
+
+    # A small object far from the camera used to disappear beyond the 1000 m clip plane.
+    square = root / "square.obj"
+    square.write_text("v -8 0 8\nv 8 0 8\nv 8 0 -8\nv -8 0 -8\nf 1 2 3 4\n")
+    auto = render(square, "--save-blend", root / "auto.blend")
+    check.assertEqual(auto["active_camera"], "Auto_Birdseye")
+    views = [dict(name="Plan", eye=[0, 0, 1270000], perspective=False, height_mm=20000),
+             dict(name="Tele", eye=[762000, 0, 1016000], perspective=True, fov=1.0)]
+    (root / "square_cameras.json").write_text(json.dumps([
+        dict(view, target=[0, 0, 0], up=[0, 1, 0], aspect=1) for view in views
+    ]))
+    for view in views:
+        png = root / (view["name"] + ".png")
+        render(square, "--camera", view["name"], "--samples", 1, "--width", 64, "-o", png)
+        sc = bpy.context.scene
+        check.assertEqual(sc.camera.data.type, "PERSP" if view["perspective"] else "ORTHO")
+        mesh = next(o for o in sc.objects if o.type == "MESH")
+        for corner in mesh.bound_box:
+            depth = world_to_camera_view(sc, sc.camera, mesh.matrix_world @ Vector(corner)).z
+            check.assertGreater(sc.camera.data.clip_end, depth)
+        image = bpy.data.images.load(str(png))
+        pixels = image.pixels[::4]
+        check.assertGreater(abs(pixels[32 * 64 + 32] - pixels[0]), .1, view["name"])
+    sc.camera.data.clip_end = 5000
+    br.run(camera="Tele")
+    check.assertEqual(sc.camera.data.clip_end, 5000)
 
     bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
     sc = bpy.context.scene

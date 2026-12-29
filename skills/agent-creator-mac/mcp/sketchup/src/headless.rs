@@ -297,8 +297,24 @@ fn ensure_dir_tracking(dir: &Path, created: &mut Vec<PathBuf>) -> Result<(), Str
     Ok(())
 }
 
+/// Only retire the exact companions that were switched off for this OBJ.
+pub(crate) fn disabled_metadata(
+    folder: &Path,
+    stem: &str,
+    cameras: bool,
+    lights: bool,
+    sun: bool,
+) -> Vec<PathBuf> {
+    [("cameras", cameras), ("lights", lights), ("sun", sun)]
+        .into_iter()
+        .filter(|(_, enabled)| !enabled)
+        .map(|(key, _)| folder.join(format!("{stem}_{key}.json")))
+        .collect()
+}
+
 /// Pre-validate and transactionally publish a batch of `(staged_src, final_dst)` files into
-/// `dest_root`.
+/// `dest_root`. Entries in `retire` are backed up without replacement on
+/// overwrite and restored with the other destinations on rollback.
 ///
 /// Guarantees:
 /// - Pre-checks EVERY destination path and ancestor BEFORE modifying a single byte in `dest_root`.
@@ -309,15 +325,24 @@ fn ensure_dir_tracking(dir: &Path, created: &mut Vec<PathBuf>) -> Result<(), Str
 ///   files/directories.
 pub fn publish_staged_files_transactionally(
     staged_pairs: &[(PathBuf, PathBuf)],
+    retire: &[PathBuf],
     dest_root: &Path,
     src_guard: Option<&Path>,
     overwrite: bool,
 ) -> Result<(), String> {
-    publish_staged_files_with_hook(staged_pairs, dest_root, src_guard, overwrite, |_| Ok(()))
+    publish_staged_files_with_hook(
+        staged_pairs,
+        retire,
+        dest_root,
+        src_guard,
+        overwrite,
+        |_| Ok(()),
+    )
 }
 
 pub(crate) fn publish_staged_files_with_hook<F>(
     staged_pairs: &[(PathBuf, PathBuf)],
+    retire: &[PathBuf],
     dest_root: &Path,
     src_guard: Option<&Path>,
     overwrite: bool,
@@ -345,7 +370,7 @@ where
     let mut seen_dsts: HashSet<PathBuf> = HashSet::new();
     let mut conflicts: Vec<String> = Vec::new();
 
-    for (src, dst) in staged_pairs {
+    for (src, _) in staged_pairs {
         let src_meta = fs::metadata(src)
             .map_err(|e| format!("Staged file '{}' is missing: {e}", src.display()))?;
         if !src_meta.is_file() {
@@ -354,6 +379,12 @@ where
                 src.display()
             ));
         }
+    }
+    // Removal is a backup without a replacement. Never touch omitted files
+    // on create-only exports, or accept non-files as stale metadata.
+    let retire = if overwrite { retire } else { &[] };
+    let targets = || retire.iter().chain(staged_pairs.iter().map(|(_, dst)| dst));
+    for (idx, dst) in targets().enumerate() {
         let norm_dst = normalize_path_best_effort(dst);
         if !seen_dsts.insert(norm_dst) {
             return Err(format!(
@@ -390,6 +421,12 @@ where
         }
 
         if let Ok(smeta) = fs::symlink_metadata(dst) {
+            if idx < retire.len() && !smeta.is_file() {
+                return Err(format!(
+                    "Cannot retire non-file metadata '{}'",
+                    dst.display()
+                ));
+            }
             if smeta.is_dir() {
                 return Err(format!(
                     "Target path '{}' is an existing directory; refusing to overwrite",
@@ -476,11 +513,13 @@ where
     let mut moved_backups: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut placed_new: Vec<PathBuf> = Vec::new();
     let commit = (|| -> Result<(), String> {
-        for (idx, (_, dst)) in staged_pairs.iter().enumerate() {
+        for (idx, dst) in targets().enumerate() {
             before_commit_idx(idx)?;
-            let same_vol = stage_dir.join(format!("item_{idx}"));
             if overwrite {
                 match fs::symlink_metadata(dst) {
+                    Ok(meta) if idx < retire.len() && !meta.is_file() => {
+                        return Err(format!("Metadata '{}' is no longer a file", dst.display()));
+                    }
                     Ok(_) if dst.is_dir() => {
                         return Err(format!(
                             "Target '{}' became a directory during publish",
@@ -496,6 +535,12 @@ where
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(format!("Cannot inspect '{}': {e}", dst.display())),
                 }
+            }
+            if idx < retire.len() {
+                continue;
+            }
+            let same_vol = stage_dir.join(format!("item_{}", idx - retire.len()));
+            if overwrite {
                 fs::rename(&same_vol, dst)
                     .map_err(|e| format!("Failed to publish '{}': {e}", dst.display()))?;
             } else if fs::hard_link(&same_vol, dst).is_err() {
@@ -4339,7 +4384,8 @@ pub fn headless_export_obj(
         }
 
         // Complete pre-validation + transactional publish (with backup & rollback on overwrite=true)
-        publish_staged_files_transactionally(&staged_pairs, folder, Some(path), overwrite)?;
+        let retire = disabled_metadata(folder, &stem, export_cameras, export_lights, export_sun);
+        publish_staged_files_transactionally(&staged_pairs, &retire, folder, Some(path), overwrite)?;
 
         let obj_bytes = fs::metadata(&final_obj).map(|m| m.len()).unwrap_or(0);
         let mut files = Map::new();
@@ -4372,7 +4418,7 @@ pub fn headless_export_obj(
             "materials_exported": ctx.materials.len(),
             "textures_written": staged_textures.len(),
             "cameras_exported": cameras_count,
-            "lights_exported": ctx.lights.len(),
+            "lights_exported": if export_lights { ctx.lights.len() } else { 0 },
             "obj_size_bytes": obj_bytes,
             "sun": sun_summary,
             "files": Value::Object(files)

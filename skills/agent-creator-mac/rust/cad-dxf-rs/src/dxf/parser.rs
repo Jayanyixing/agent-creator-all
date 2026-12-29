@@ -1290,7 +1290,19 @@ fn parse_entity_sequence(
                         let svt = stag.value.trim().to_ascii_uppercase();
                         if svt == "ATTRIB" {
                             stream.next();
-                            let arec = stream.collect_record();
+                            let mut arec = stream.collect_record();
+                            // Some writers attach MTEXT as a separate record before SEQEND.
+                            if let Some(t) = stream.peek().filter(|t| {
+                                t.code == 0 && t.value.trim().eq_ignore_ascii_case("MTEXT")
+                            }) {
+                                stream.next();
+                                arec.push(Tag {
+                                    code: 101,
+                                    value: "Embedded Object",
+                                    ..t
+                                });
+                                arec.extend(stream.collect_record());
+                            }
                             validate_record_tags(&arec, "ATTRIB", ent_handle.as_deref(), errors);
                             attribs.push(build_entity("ATTRIB", &arec));
                         } else if svt == "SEQEND" {
@@ -1420,6 +1432,18 @@ fn parse_common(etype: &str, rec: &[Tag<'_>]) -> CommonEntity {
 }
 
 fn build_entity(etype: &str, rec: &[Tag<'_>]) -> Entity {
+    // R2018 ATTRIB stores a plain first-line fallback and a separate MTEXT
+    // record. Group 1, positioning, colour and alignment codes can repeat.
+    let (rec, embedded) = if etype == "ATTRIB" {
+        match rec.iter().position(|t| {
+            t.code == 101 || (t.code == 100 && t.value.trim().eq_ignore_ascii_case("AcDbMText"))
+        }) {
+            Some(i) => (&rec[..i], Some(&rec[i..])),
+            None => (rec, None),
+        }
+    } else {
+        (rec, None)
+    };
     let mut common = parse_common(etype, rec);
     let kind = match etype {
         "LINE" => {
@@ -2047,6 +2071,7 @@ fn build_entity(etype: &str, rec: &[Tag<'_>]) -> Entity {
         }
         "TEXT" | "ATTRIB" => {
             let mut text = String::new();
+            let mut chunks = String::new();
             let mut insert = Point3::ZERO;
             let mut align: Option<Point3> = None;
             let mut height = 2.5;
@@ -2054,10 +2079,12 @@ fn build_entity(etype: &str, rec: &[Tag<'_>]) -> Entity {
             let mut width_factor = 1.0;
             let mut halign = 0;
             let mut valign = 0;
-            let mut attrib_tag_hidden = false;
+            let mut multiline = false;
 
             for &tag in rec {
                 match tag.code {
+                    100 if etype == "ATTRIB" && tag.value.trim() == "AcDbXrecord" => break,
+                    3 if etype == "ATTRIB" => chunks.push_str(tag.value),
                     1 => text = tag.value.to_string(),
                     10 => {
                         if let Some(v) = try_f64(tag.value) {
@@ -2106,9 +2133,10 @@ fn build_entity(etype: &str, rec: &[Tag<'_>]) -> Entity {
                     }
                     70 if etype == "ATTRIB" => {
                         if let Some(v) = try_i32(tag.value) {
-                            attrib_tag_hidden = (v & 1) != 0;
+                            common.invisible |= (v & 1) != 0;
                         }
                     }
+                    71 if etype == "ATTRIB" => multiline = try_i32(tag.value) == Some(2),
                     72 => {
                         if let Some(v) = try_i32(tag.value) {
                             halign = v;
@@ -2125,9 +2153,100 @@ fn build_entity(etype: &str, rec: &[Tag<'_>]) -> Entity {
                     _ => {}
                 }
             }
-            if attrib_tag_hidden {
-                common.invisible = true;
+            if common.invisible && etype == "ATTRIB" {
                 EntityKind::Other
+            } else if etype == "ATTRIB"
+                && (embedded.is_some() || multiline || !chunks.is_empty() || text.contains(r"\P"))
+            {
+                if let Some((marker, body)) = embedded.and_then(|tags| tags.split_first()) {
+                    // Only the first embedded object belongs to this text.
+                    let end = body
+                        .iter()
+                        .position(|t| t.code == 101)
+                        .unwrap_or(body.len());
+                    let multiple = end < body.len();
+                    let body = &body[..end];
+                    let mut mtext = build_entity("MTEXT", body);
+                    if body.iter().any(|t| t.code == 210) {
+                        common.extrusion = mtext.common.extrusion;
+                    }
+                    if let EntityKind::MText {
+                        insert: pos,
+                        height: h,
+                        text: content,
+                        attachment,
+                        warning: note,
+                        ..
+                    } = &mut mtext.kind
+                    {
+                        if !body.iter().any(|t| t.code == 10) {
+                            *pos = insert;
+                        }
+                        if !body.iter().any(|t| t.code == 40) {
+                            *h = height;
+                        }
+                        *note = if marker.code == 101
+                            && !marker.value.trim().eq_ignore_ascii_case("Embedded Object")
+                        {
+                            Some("unknown embedded attribute format")
+                        } else if multiple {
+                            Some("multiple embedded attribute objects, only the first rendered")
+                        } else if !body.iter().any(|t| t.code == 1)
+                            || (content.is_empty() && !text.is_empty())
+                        {
+                            Some("incomplete embedded MTEXT attribute data")
+                        } else if !(1..=9).contains(attachment)
+                            || body.iter().any(|t| match t.code {
+                                72 => !matches!(try_i32(t.value), Some(1 | 5)),
+                                75 => try_i32(t.value) != Some(0),
+                                _ => false,
+                            })
+                        {
+                            Some("unsupported embedded MTEXT attachment, flow direction or columns")
+                        } else {
+                            None
+                        };
+                        if content.is_empty() {
+                            *content = text;
+                        }
+                    }
+                    return Entity {
+                        common,
+                        kind: mtext.kind,
+                    };
+                }
+                let warning = if (multiline && chunks.is_empty() && !text.contains(r"\P"))
+                    || !rec.iter().any(|t| t.code == 1)
+                {
+                    Some("multiline attribute missing embedded MTEXT or final text segment")
+                } else {
+                    None
+                };
+                chunks.push_str(&text);
+                let anchor = align
+                    .filter(|_| halign != 0 || valign != 0)
+                    .unwrap_or(insert);
+                let row = match valign {
+                    3 => 0,
+                    2 => 1,
+                    _ => 2,
+                };
+                let col = match halign {
+                    1 | 4 => 1,
+                    2 => 2,
+                    _ => 0,
+                };
+                EntityKind::MText {
+                    text: chunks,
+                    insert: anchor,
+                    x_dir: None,
+                    height,
+                    ref_width: 0.0,
+                    rotation_deg,
+                    attachment: 1 + row * 3 + col,
+                    width_factor,
+                    warning,
+                }
             } else {
                 EntityKind::Text(TextData {
                     text,
@@ -2216,6 +2335,8 @@ fn build_entity(etype: &str, rec: &[Tag<'_>]) -> Entity {
                 ref_width,
                 rotation_deg,
                 attachment,
+                width_factor: 1.0,
+                warning: None,
             }
         }
         "MULTILEADER" | "MLEADER" => parse_multileader(rec),

@@ -488,6 +488,8 @@ pub enum EntityKind {
         ref_width: f64,
         rotation_deg: f64,
         attachment: i32,
+        width_factor: f64,
+        warning: Option<&'static str>,
     },
     Leader {
         vertices: Vec<Point3>,

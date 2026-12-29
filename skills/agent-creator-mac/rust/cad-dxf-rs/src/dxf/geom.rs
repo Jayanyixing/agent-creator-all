@@ -556,6 +556,11 @@ pub(crate) fn decode_unicode_escapes(raw: &str) -> String {
 /// Strip MTEXT inline formatting codes (`\f...;`, `\H...;`, `\C...;`, `{`, `}`, `\P` -> `\n`)
 /// and return clean display lines.
 pub fn clean_mtext(raw: &str) -> Vec<String> {
+    clean_mtext_checked(raw, false).0
+}
+
+pub(crate) fn clean_mtext_checked(raw: &str, preserve_unknown: bool) -> (Vec<String>, bool) {
+    let mut unsupported = false;
     let decoded = decode_dxf_text(raw);
     let mut out = String::with_capacity(decoded.len());
     let chars: Vec<char> = decoded.chars().collect();
@@ -607,15 +612,24 @@ pub fn clean_mtext(raw: &str) -> Vec<String> {
                 'f' | 'F' | 'H' | 'C' | 'W' | 'T' | 'Q' | 'A' | 'p' | 'c' => {
                     // Formatting parameter terminated by ';'
                     i += 2;
+                    let start = i;
                     while i < chars.len() && chars[i] != ';' {
                         i += 1;
                     }
                     if i < chars.len() && chars[i] == ';' {
                         i += 1;
+                    } else if preserve_unknown {
+                        unsupported = true;
+                        out.extend(&chars[start - 2..]);
                     }
                     continue;
                 }
                 _ => {
+                    if preserve_unknown {
+                        unsupported = true;
+                        out.push(ch);
+                        out.push(next);
+                    }
                     i += 2;
                     continue;
                 }
@@ -624,7 +638,10 @@ pub fn clean_mtext(raw: &str) -> Vec<String> {
         out.push(ch);
         i += 1;
     }
-    out.split('\n').map(|s| s.to_string()).collect()
+    (
+        out.split('\n').map(|s| s.to_string()).collect(),
+        unsupported,
+    )
 }
 
 #[cfg(test)]

@@ -692,8 +692,14 @@ mod tests {
         fs::write(&d3, b"OLD_SUN").unwrap();
 
         let pairs = vec![(s1, d1.clone()), (s2, d2.clone()), (s3, d3.clone())];
-        let err = publish_staged_files_with_hook(&pairs, &dest, None, true, |idx| {
-            if idx == 2 {
+        let retire = ["cameras", "lights", "sun"].map(|k| dest.join(format!("a_{k}.json")));
+        for file in &retire {
+            fs::write(file, file.file_name().unwrap().as_encoded_bytes()).unwrap();
+        }
+        let err = publish_staged_files_with_hook(&pairs, &retire, &dest, None, true, |idx| {
+            if idx == retire.len() + 2 {
+                assert!(retire.iter().all(|file| !file.exists()));
+                assert_eq!(fs::read(&d1).unwrap(), b"NEW_OBJ");
                 Err("injected failure on 3rd file".to_string())
             } else {
                 Ok(())
@@ -707,6 +713,12 @@ mod tests {
             "newly placed file must be removed on rollback"
         );
         assert_eq!(fs::read(&d3).unwrap(), b"OLD_SUN");
+        for file in &retire {
+            assert_eq!(
+                fs::read(file).unwrap(),
+                file.file_name().unwrap().as_encoded_bytes()
+            );
+        }
     }
 
     #[test]
@@ -720,7 +732,7 @@ mod tests {
                 (source.clone(), dest.join("images/first")),
                 (source.clone(), dest.join("second")),
             ];
-            let err = publish_staged_files_with_hook(&pairs, &dest, None, overwrite, |idx| {
+            let err = publish_staged_files_with_hook(&pairs, &[], &dest, None, overwrite, |idx| {
                 if idx == 1 {
                     Err("stop".into())
                 } else {

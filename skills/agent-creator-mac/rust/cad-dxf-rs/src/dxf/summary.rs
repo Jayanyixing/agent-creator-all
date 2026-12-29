@@ -696,6 +696,13 @@ fn accumulate_entity_bbox(
             ));
             bbox.expand(p1);
         }
+        EntityKind::MText { .. } if ent.common.dxftype == "ATTRIB" => {
+            if let Some(label) =
+                crate::render::scene::project_mtext(ent, xform, z_vec, [0; 3], expansion)
+            {
+                bbox.expand_iter(crate::render::scene::text_bbox_corners(&label));
+            }
+        }
         EntityKind::MText {
             text,
             insert,

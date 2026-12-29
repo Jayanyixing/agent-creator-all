@@ -54,6 +54,7 @@ python3 "$skill_dir/scripts/blender_render.py" "/path/to/scene.blend" \
   --sun-elevation 24 --sun-rotation 55 -o "/path/to/courtyard.png" --samples 64 --width 1600
 ```
 
+- OBJ 同名的配套文件可以省略。显式传入 `--cameras`、`--lights` 或 `--sun` 时，路径必须指向已有的普通文件。远距正交和透视机位会按场景八个包围盒角点的最大深度扩展远裁切，保留更大的原值。
 - 常用参数：`--info`、`--camera <名称|auto|birdseye>`、`--sun <sun.json>`、`--engine CYCLES|BLENDER_EEVEE`、`--samples`、`--width` / `--height`、`--exposure`、`--sky-strength`、`--no-sky`。显式传入 `--sun-elevation` / `--sun-rotation` 时覆盖 `_sun.json`。
 - 若需桌面人工继续调整，运行 `open -a Blender /path/to/scene.blend`；启动后用 `get_addon_status` 核对协议与端口，再用 `get_scene_info` 确认场景。
 

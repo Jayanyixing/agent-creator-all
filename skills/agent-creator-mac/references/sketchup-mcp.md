@@ -82,7 +82,7 @@ OBJ 导出检测到循环或超出深度上限时停止发布。可先在副本�
 | 模型体检与清理 | `check_model` / `purge_unused` | 交付前必跑，定位未编组裸面、裸面挂标签、反面实体、重叠重复件与超大贴图 |
 | 安全保存与旧版 SKP 交付 | `save_model` / `skp_headless_save_version` | 自动建父目录、校验落盘字节数并回读 `.skp` 头版本；支持 `"2021"` / `"2020"` / `"2018"` 等 |
 | 导出效果图底图 | `capture_views` / `export_png` | 按[渲染路线](pipeline-handoff.md#渲染路线)选择图生图或三维流程，定稿先锁定机位和方案几何。 |
-| 导出三维渲染包 | `skp_headless_export_obj` / `export_for_render` | 磁盘定稿用无头导出，未保存修改走桌面。核对 OBJ、材质、相机、灯光和日光文件。 |
+| 导出三维渲染包 | `skp_headless_export_obj` / `export_for_render` | 磁盘定稿用无头导出，未保存修改走桌面。核对 OBJ、材质、相机、灯光和日光文件。两种导出在 `overwrite=true` 时会同步移除明确设为 `false` 的 `export_cameras`、`export_lights`、`export_sun` 对应的同名 JSON。发布失败时一起回滚。 |
 
 ---
 

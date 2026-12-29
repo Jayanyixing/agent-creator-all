@@ -142,7 +142,7 @@ pub fn headless_tools() -> Vec<Value> {
                     "export_cameras": { "type": "boolean", "default": true },
                     "export_sun": { "type": "boolean", "default": true },
                     "export_lights": { "type": "boolean", "default": true },
-                    "overwrite": { "type": "boolean", "default": false }
+                    "overwrite": { "type": "boolean", "default": false, "description": "Replace this export and remove its previous JSON companions only for explicitly disabled export options." }
                 }
             }
         }),
@@ -442,7 +442,7 @@ pub fn decorate_stock_tools(stock_tools: Vec<Value>) -> Vec<Value> {
             } else if name == "export_for_render" {
                 if let Some(desc) = t.get("description").and_then(|v| v.as_str()).map(String::from) {
                     t["description"] = json!(format!(
-                        "{desc} Enhanced: defaults blender_script=false (use scripts/blender_render.py), writes <name>_sun.json for sun/shadow sync (export_sun=true), and supports doublesided_faces=true."
+                        "{desc} Enhanced: defaults blender_script=false (use scripts/blender_render.py), writes <name>_sun.json for sun/shadow sync (export_sun=true), and supports doublesided_faces=true. With overwrite=true, setting export_cameras, export_lights or export_sun to false removes the matching prior JSON in the same transaction."
                     ));
                 }
                 if let Some(props) = t.pointer_mut("/inputSchema/properties").and_then(|v| v.as_object_mut()) {
@@ -451,6 +451,8 @@ pub fn decorate_stock_tools(stock_tools: Vec<Value>) -> Vec<Value> {
                     } else {
                         props.insert("blender_script".into(), json!({ "type": "boolean", "default": false }));
                     }
+                    props.insert("export_cameras".into(), json!({ "type": "boolean", "default": true, "description": "Publish <name>_cameras.json" }));
+                    props.insert("export_lights".into(), json!({ "type": "boolean", "default": true, "description": "Publish <name>_lights.json" }));
                     props.insert("export_sun".into(), json!({ "type": "boolean", "default": true, "description": "Write <name>_sun.json with SketchUp ShadowInfo & solar elevation/azimuth" }));
                     props.insert("doublesided_faces".into(), json!({ "type": "boolean", "default": false, "description": "Export both front and back faces to prevent dark/missing reversed faces in Blender" }));
                 }
