@@ -1,8 +1,28 @@
 //! Runtime configuration and binary/upstream discovery for `photoshop-mcp-rs`.
 
 use std::env;
-use std::path::PathBuf;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+fn is_executable_file(path: &Path) -> bool {
+    path.metadata()
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+        .unwrap_or(false)
+}
+
+fn expand_tilde(raw: &str) -> PathBuf {
+    if raw == "~" {
+        if let Ok(home) = env::var("HOME") {
+            return PathBuf::from(home);
+        }
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        if let Ok(home) = env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(raw)
+}
 
 pub const FULL_VERSION: &str = env!("PHOTOSHOP_MCP_FULL_VERSION");
 pub const GIT_SHA: &str = env!("PHOTOSHOP_MCP_GIT_SHA");
@@ -33,7 +53,7 @@ impl McpConfig {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
+            .map(|s| expand_tilde(&s));
 
         let (upstream_path, upstream_explicit) = if let Some(p) = upstream_override.or(env_upstream)
         {
@@ -46,7 +66,7 @@ impl McpConfig {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .map(|s| absolutize_explicit_path(PathBuf::from(s)));
+            .map(|s| absolutize_explicit_path(expand_tilde(&s)));
 
         let visual_enabled = env::var("PSMCP_VISUAL")
             .map(|v| v.trim() != "0")
@@ -138,7 +158,7 @@ pub fn discover_upstream_script() -> Option<PathBuf> {
 pub fn find_node_binary(override_path: Option<&PathBuf>) -> Option<PathBuf> {
     if let Some(p) = override_path {
         let abs = absolutize_explicit_path(p.clone());
-        if abs.is_file() {
+        if is_executable_file(&abs) {
             return Some(abs);
         }
         return None;
@@ -147,15 +167,19 @@ pub fn find_node_binary(override_path: Option<&PathBuf>) -> Option<PathBuf> {
     if let Ok(explicit) = env::var("PHOTOSHOP_MCP_NODE") {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
-            let abs = absolutize_explicit_path(PathBuf::from(trimmed));
-            return if abs.is_file() { Some(abs) } else { None };
+            let abs = absolutize_explicit_path(expand_tilde(trimmed));
+            return if is_executable_file(&abs) {
+                Some(abs)
+            } else {
+                None
+            };
         }
     }
 
     if let Ok(path_var) = env::var("PATH") {
         for dir in env::split_paths(&path_var) {
             let cand = dir.join("node");
-            if cand.is_file() {
+            if is_executable_file(&cand) {
                 return Some(cand);
             }
         }
@@ -171,7 +195,7 @@ pub fn find_node_binary(override_path: Option<&PathBuf>) -> Option<PathBuf> {
     ];
     for f in fallbacks {
         let p = PathBuf::from(f);
-        if p.is_file() {
+        if is_executable_file(&p) {
             return Some(p);
         }
     }
@@ -196,14 +220,16 @@ pub fn find_ac_tools_binary() -> Result<PathBuf, String> {
                 "AC_TOOLS_BIN is set to an invalid path: '{explicit}'"
             ));
         }
-        let p = PathBuf::from(trimmed);
-        if p.is_file() {
-            let abs = if p.is_absolute() {
-                p
-            } else {
-                env::current_dir().map(|cwd| cwd.join(&p)).unwrap_or(p)
-            };
+        let p = expand_tilde(trimmed);
+        if is_executable_file(&p) {
+            let abs = absolutize_explicit_path(p);
             return Ok(abs.canonicalize().unwrap_or(abs));
+        }
+        if p.is_file() {
+            return Err(format!(
+                "AC_TOOLS_BIN is set to '{}' but the file is not executable",
+                p.display()
+            ));
         }
         return Err(format!(
             "AC_TOOLS_BIN is set to '{}' but the file does not exist",
@@ -218,7 +244,7 @@ pub fn find_ac_tools_binary() -> Result<PathBuf, String> {
             let Some(dir) = cur else { break };
             for rel in ["ac-tools/dist/ac-tools", "rust/ac-tools/dist/ac-tools"] {
                 let cand = dir.join(rel);
-                if cand.is_file() {
+                if is_executable_file(&cand) {
                     return Ok(cand);
                 }
             }
@@ -228,7 +254,7 @@ pub fn find_ac_tools_binary() -> Result<PathBuf, String> {
 
     if let Ok(home) = env::var("HOME") {
         let cand = PathBuf::from(home).join(".local/bin/ac-tools");
-        if cand.is_file() {
+        if is_executable_file(&cand) {
             return Ok(cand);
         }
     }
@@ -239,7 +265,7 @@ pub fn find_ac_tools_binary() -> Result<PathBuf, String> {
             "rust/ac-tools/dist/ac-tools",
         ] {
             let cand = cwd.join(rel);
-            if cand.is_file() {
+            if is_executable_file(&cand) {
                 return Ok(cand);
             }
         }
@@ -248,7 +274,7 @@ pub fn find_ac_tools_binary() -> Result<PathBuf, String> {
     if let Ok(path_var) = env::var("PATH") {
         for dir in env::split_paths(&path_var) {
             let cand = dir.join("ac-tools");
-            if cand.is_file() {
+            if is_executable_file(&cand) {
                 return Ok(cand);
             }
         }

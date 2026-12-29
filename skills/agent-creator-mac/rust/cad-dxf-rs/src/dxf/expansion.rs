@@ -135,21 +135,37 @@ impl Expansion {
     }
 }
 
+fn bulge_vertex_cost(bulge: f64) -> usize {
+    if bulge.abs() >= 1e-9 {
+        48
+    } else {
+        1
+    }
+}
+
 fn entity_kind_cost(kind: &EntityKind) -> usize {
     match kind {
-        EntityKind::Circle { .. } | EntityKind::Arc { .. } | EntityKind::Ellipse { .. } => 6,
-        EntityKind::LwPolyline { vertices, .. } => vertices.len(),
+        EntityKind::Circle { .. } | EntityKind::Arc { .. } | EntityKind::Ellipse { .. } => 48,
+        EntityKind::Solid { .. } => 64,
+        EntityKind::LwPolyline { vertices, .. } => vertices
+            .iter()
+            .map(|v| bulge_vertex_cost(v.bulge))
+            .sum::<usize>()
+            .max(1),
         EntityKind::Polyline { vertices, mesh, .. } => {
-            vertices.len()
-                + match mesh {
-                    Some(MeshTopology::Polyface(faces)) => faces.len() * 4,
-                    Some(MeshTopology::Grid { .. }) => vertices.len(),
-                    None => 0,
-                }
+            let vcost: usize = vertices
+                .iter()
+                .map(|(_, b)| bulge_vertex_cost(*b))
+                .sum::<usize>();
+            vcost.saturating_add(match mesh {
+                Some(MeshTopology::Polyface(faces)) => faces.len().saturating_mul(4),
+                Some(MeshTopology::Grid { .. }) => vertices.len(),
+                None => 0,
+            })
         }
-        EntityKind::MultiLeader { lines, text, .. } => {
-            text.len() + lines.iter().map(Vec::len).sum::<usize>()
-        }
+        EntityKind::MultiLeader { lines, text, .. } => 32usize
+            .saturating_add(text.len().saturating_mul(4))
+            .saturating_add(lines.iter().map(Vec::len).sum::<usize>()),
         EntityKind::Leader { vertices } => vertices.len(),
         EntityKind::Spline {
             degree,
@@ -165,44 +181,60 @@ fn entity_kind_cost(kind: &EntityKind) -> usize {
                 .saturating_add(fit_points.len())
                 .saturating_add(p.saturating_mul(p))
         }
-        EntityKind::Hatch { boundaries, .. } => boundaries
-            .iter()
-            .map(|b| match b {
-                HatchBoundary::Polyline { vertices, .. } => vertices.len().max(1),
-                HatchBoundary::Edges(edges) => edges
-                    .iter()
-                    .map(|e| match e {
-                        HatchEdge::Spline {
-                            degree,
-                            control_points,
-                            fit_points,
-                            ..
-                        } => {
-                            let p = (*degree)
-                                .clamp(1, control_points.len().saturating_sub(1).max(1))
-                                .min(64);
-                            64usize
-                                .saturating_add(control_points.len())
-                                .saturating_add(fit_points.len())
-                                .saturating_add(p.saturating_mul(p))
-                        }
-                        _ => 8,
-                    })
-                    .sum::<usize>()
-                    .max(1),
-            })
-            .sum(),
-        EntityKind::Dimension { text_override, .. } => 8usize.saturating_add(text_override.len()),
-        EntityKind::Text(td) => td.text.len(),
+        EntityKind::Hatch {
+            solid_fill,
+            boundaries,
+            ..
+        } => {
+            let base: usize = boundaries
+                .iter()
+                .map(|b| match b {
+                    HatchBoundary::Polyline { vertices, .. } => vertices
+                        .iter()
+                        .map(|v| bulge_vertex_cost(v.bulge))
+                        .sum::<usize>()
+                        .max(1),
+                    HatchBoundary::Edges(edges) => edges
+                        .iter()
+                        .map(|e| match e {
+                            HatchEdge::Spline {
+                                degree,
+                                control_points,
+                                fit_points,
+                                ..
+                            } => {
+                                let p = (*degree)
+                                    .clamp(1, control_points.len().saturating_sub(1).max(1))
+                                    .min(64);
+                                64usize
+                                    .saturating_add(control_points.len())
+                                    .saturating_add(fit_points.len())
+                                    .saturating_add(p.saturating_mul(p))
+                            }
+                            HatchEdge::Arc { .. } | HatchEdge::Ellipse { .. } => 48,
+                            HatchEdge::Line { .. } => 8,
+                        })
+                        .sum::<usize>()
+                        .max(1),
+                })
+                .sum();
+            let mult = if *solid_fill { 1 } else { 2 };
+            64usize.saturating_add(base.saturating_mul(mult))
+        }
+        EntityKind::Dimension { text_override, .. } => {
+            64usize.saturating_add(text_override.len().saturating_mul(4))
+        }
+        EntityKind::Text(td) => 64usize.saturating_add(td.text.len().saturating_mul(4)),
         EntityKind::AttDef { content, .. } => entity_kind_cost(content),
         EntityKind::MText {
             text, ref_width, ..
         } => {
-            if *ref_width > 0.0 {
+            let body = if *ref_width > 0.0 {
                 text.len().saturating_mul(16)
             } else {
-                text.len()
-            }
+                text.len().saturating_mul(4)
+            };
+            64usize.saturating_add(body)
         }
         EntityKind::Insert { attribs, .. } => 1usize.saturating_add(
             attribs
@@ -230,9 +262,26 @@ impl Grid {
     }
 
     pub fn offset(&self, col: i32, row: i32) -> Point2 {
-        Point2::new(
-            self.col.x * f64::from(col) + self.row.x * f64::from(row),
-            self.col.y * f64::from(col) + self.row.y * f64::from(row),
-        )
+        let cx = if col == 0 {
+            0.0
+        } else {
+            self.col.x * f64::from(col)
+        };
+        let cy = if col == 0 {
+            0.0
+        } else {
+            self.col.y * f64::from(col)
+        };
+        let rx = if row == 0 {
+            0.0
+        } else {
+            self.row.x * f64::from(row)
+        };
+        let ry = if row == 0 {
+            0.0
+        } else {
+            self.row.y * f64::from(row)
+        };
+        Point2::new(cx + rx, cy + ry)
     }
 }

@@ -2,10 +2,11 @@
 # Sync agent-creator-mac into each selected local skill directory.
 # Written for the bash 3.2 that ships with macOS.
 set -euo pipefail
+unset CDPATH
 
 skill=agent-creator-mac
 legacy_skill=cad-creator-mac
-repo="$(cd "$(dirname "$0")" && pwd -P)"
+repo="$(cd -- "$(dirname "$0")" >/dev/null && pwd -P)"
 src="$repo/skills/$skill"
 all_clients="codex claude antigravity gemini hermes"
 
@@ -95,27 +96,92 @@ rust_crate_fingerprint() {
 backup_root="${XDG_STATE_HOME:-$HOME/.local/state}/$skill/backups/$(date +%Y%m%d-%H%M%S)-$$"
 
 canonicalize_prefix() {
-  local p="$1" tail="" base=""
-  while [ "$p" != "/" ] && [ "${p%/}" != "$p" ]; do p="${p%/}"; done
-  while [ ! -d "$p" ]; do
-    base="${p##*/}"
-    if [ -z "$tail" ]; then tail="$base"; else tail="$base/$tail"; fi
-    case "$p" in
-      */*) p="${p%/*}"; [ -n "$p" ] || p="/" ;;
-      *) p="."; break ;;
+  local raw="$1" cur="" rest="" part=""
+  [ -n "$raw" ] || return 1
+  case "$raw" in
+    /*) cur="/"; rest="${raw#/}" ;;
+    *) cur="$(pwd -P)" || return 1; rest="$raw" ;;
+  esac
+  while [ -n "$rest" ]; do
+    case "$rest" in
+      */*) part="${rest%%/*}"; rest="${rest#*/}" ;;
+      *) part="$rest"; rest="" ;;
+    esac
+    case "$part" in
+      ""|".") continue ;;
+      "..")
+        if [ -L "$cur" ]; then
+          [ -d "$cur" ] || return 1
+          cur="$(cd -- "$cur" >/dev/null && pwd -P)" || return 1
+        elif [ -e "$cur" ]; then
+          [ -d "$cur" ] || return 1
+          cur="$(cd -- "$cur" >/dev/null && pwd -P)" || return 1
+        fi
+        if [ "$cur" != "/" ]; then
+          cur="${cur%/*}"
+          [ -n "$cur" ] || cur="/"
+        fi
+        ;;
+      *)
+        if [ -e "$cur" ] || [ -L "$cur" ]; then
+          [ -d "$cur" ] || return 1
+          cur="$(cd -- "$cur" >/dev/null && pwd -P)" || return 1
+        fi
+        if [ "$cur" = "/" ]; then cur="/$part"; else cur="$cur/$part"; fi
+        if [ -d "$cur" ]; then
+          cur="$(cd -- "$cur" >/dev/null && pwd -P)" || return 1
+        elif [ -L "$cur" ]; then
+          # Dangling symlink in skills root directory cannot be traversed safely.
+          return 1
+        fi
+        ;;
     esac
   done
-  p="$(cd "$p" && pwd -P)"
-  if [ -n "$tail" ]; then
-    if [ "$p" = "/" ]; then printf '/%s\n' "$tail"; else printf '%s/%s\n' "$p" "$tail"; fi
-  else
-    printf '%s\n' "$p"
+  printf '%s\n' "$cur"
+}
+
+inode_key() {
+  stat -L -f '%d:%i' "$1" 2>/dev/null || return 1
+}
+
+paths_overlap() {
+  local a="$1" b="$2" key_a="" key_b="" cur="" cur_key=""
+  case "$a/" in "$b/"*) return 0 ;; esac
+  case "$b/" in "$a/"*) return 0 ;; esac
+  # Compare physical (dev, ino) across existing ancestors to catch APFS case
+  # and Unicode NFD/NFC aliases that differ as raw byte strings.
+  key_a="$(inode_key "$a" || true)"
+  key_b="$(inode_key "$b" || true)"
+  if [ -n "$key_b" ]; then
+    cur="$a"
+    while :; do
+      cur_key="$(inode_key "$cur" || true)"
+      if [ -n "$cur_key" ] && [ "$cur_key" = "$key_b" ]; then return 0; fi
+      [ "$cur" != "/" ] || break
+      cur="${cur%/*}"
+      [ -n "$cur" ] || cur="/"
+    done
   fi
+  if [ -n "$key_a" ]; then
+    cur="$b"
+    while :; do
+      cur_key="$(inode_key "$cur" || true)"
+      if [ -n "$cur_key" ] && [ "$cur_key" = "$key_a" ]; then return 0; fi
+      [ "$cur" != "/" ] || break
+      cur="${cur%/*}"
+      [ -n "$cur" ] || cur="/"
+    done
+  fi
+  return 1
 }
 
 synced=0
 for client in ${requested:-$all_clients}; do
-  root="$(canonicalize_prefix "$(skills_root "$client")")"
+  raw_root="$(skills_root "$client")"
+  if ! root="$(canonicalize_prefix "$raw_root")"; then
+    echo "[$client] 无法解析安装目录（权限不足或路径无效）：$raw_root" >&2
+    exit 1
+  fi
   dst="$root/$skill"
   legacy="$root/$legacy_skill"
   previous="$dst"
@@ -133,8 +199,10 @@ for client in ${requested:-$all_clients}; do
     continue
   fi
   for target in "$dst" "$previous"; do
-    case "$src/" in "$target/"*) echo "[$client] 源目录与目标重叠，未覆盖：$target" >&2; exit 1 ;; esac
-    case "$target/" in "$src/"*) echo "[$client] 源目录与目标重叠，未覆盖：$target" >&2; exit 1 ;; esac
+    if paths_overlap "$src" "$target"; then
+      echo "[$client] 源目录与目标重叠，未覆盖：$target" >&2
+      exit 1
+    fi
   done
   if [ -e "$previous" ]; then
     expected="${previous##*/}"

@@ -151,6 +151,76 @@ def _same_file(a: Path, b: Path) -> bool:
     return False
 
 
+def _validate_cameras_payload(cams_path: Path) -> list:
+    cameras = json.loads(cams_path.read_text(encoding="utf-8"), parse_constant=_reject_nonfinite_json)
+    if not isinstance(cameras, list):
+        raise ValueError(f"Camera JSON must be a list of camera objects: {cams_path}")
+    for idx, c in enumerate(cameras):
+        if not isinstance(c, dict):
+            raise ValueError(f"Camera entry #{idx} must be a JSON object")
+        name = c.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"Camera entry #{idx} must have a non-empty string 'name'")
+        if "eye" not in c or "target" not in c:
+            raise ValueError(f"Camera {name!r} requires 'eye' and 'target' vectors")
+        eye_v = c["eye"]
+        tgt_v = c["target"]
+        up_v = c.get("up") if c.get("up") is not None else (0.0, 0.0, 1.0)
+        for label, vec in (("eye", eye_v), ("target", tgt_v), ("up", up_v)):
+            if not isinstance(vec, (list, tuple)) or len(vec) != 3 or not all(
+                isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in vec
+            ):
+                raise ValueError(f"Camera {name!r} has invalid {label} vector")
+        if math.dist(eye_v, tgt_v) <= 1e-6:
+            raise ValueError(f"Camera {name!r} eye and target must be distinct points")
+        if math.hypot(up_v[0], up_v[1], up_v[2]) <= 1e-6:
+            raise ValueError(f"Camera {name!r} up vector must be non-zero")
+        persp = c.get("perspective", True)
+        if not isinstance(persp, bool):
+            raise ValueError(f"Camera {name!r} 'perspective' must be a boolean")
+        if persp:
+            fov = c.get("fov")
+            if fov is not None and not (isinstance(fov, (int, float)) and not isinstance(fov, bool) and math.isfinite(fov) and 0.0 < fov < 180.0):
+                raise ValueError(f"Camera {name!r} FOV must be finite and in (0, 180)")
+        else:
+            hm = c.get("height_mm")
+            if hm is not None and not (isinstance(hm, (int, float)) and not isinstance(hm, bool) and math.isfinite(hm) and hm > 0.0):
+                raise ValueError(f"Camera {name!r} height_mm must be finite and positive")
+        aspect = c.get("aspect")
+        if aspect is not None and not (isinstance(aspect, (int, float)) and not isinstance(aspect, bool) and math.isfinite(aspect) and aspect > 0.0):
+            raise ValueError(f"Camera {name!r} aspect must be finite and positive")
+    return cameras
+
+
+def _validate_lights_payload(lights_path: Path) -> list:
+    lights = json.loads(lights_path.read_text(encoding="utf-8"), parse_constant=_reject_nonfinite_json)
+    if not isinstance(lights, list):
+        raise ValueError("Lights JSON must be a list of light objects")
+    for i, lt in enumerate(lights):
+        if not isinstance(lt, dict):
+            raise ValueError(f"Light entry {i} must be an object")
+        tag = lt.get("tag")
+        if not isinstance(tag, str) or not tag.strip():
+            raise ValueError(f"Light entry {i} requires a non-empty string 'tag'")
+        ps = lt.get("plan_size")
+        ctr = lt.get("center")
+        bottom = lt.get("bottom")
+        yaw = lt.get("yaw", 0.0)
+        if not (isinstance(ps, (list, tuple)) and len(ps) == 2 and all(
+            isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) and x >= 0 for x in ps
+        )):
+            raise ValueError(f"Light entry {i} has invalid plan_size")
+        if not (isinstance(ctr, (list, tuple)) and len(ctr) >= 2 and all(
+            isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in ctr[:3]
+        )):
+            raise ValueError(f"Light entry {i} has invalid center")
+        if not (isinstance(bottom, (int, float)) and not isinstance(bottom, bool) and math.isfinite(bottom)):
+            raise ValueError(f"Light entry {i} has invalid bottom")
+        if not (isinstance(yaw, (int, float)) and not isinstance(yaw, bool) and math.isfinite(yaw)):
+            raise ValueError(f"Light entry {i} has invalid yaw")
+    return lights
+
+
 def _check_metadata_files(args):
     # Only automatically discovered OBJ sidecars are optional.
     for key in ("cameras", "lights", "sun"):
@@ -163,6 +233,12 @@ def _check_metadata_files(args):
                 raise FileNotFoundError(f"--{key} requires a regular file: {path}") from exc
             if not path.is_file():
                 raise FileNotFoundError(f"--{key} requires a regular file: {path}")
+            if key == "cameras":
+                _validate_cameras_payload(path)
+            elif key == "lights":
+                _validate_lights_payload(path)
+            elif key == "sun":
+                _load_sun_angles(path, explicit=True)
 
 
 def _check_no_nondir_parent_traversal(path: Path) -> Path:
@@ -257,19 +333,23 @@ def _check_outputs(args, src, live_project):
         raise ValueError("--info is read-only. Request file outputs separately.")
     if args.allow_in_place and not args.save_blend:
         raise ValueError("--allow-in-place requires --save-blend")
-    if args.width <= 0 or (args.height is not None and args.height <= 0):
-        raise ValueError("Render dimensions must be positive")
-    if args.samples <= 0:
-        raise ValueError("Render samples must be positive")
-    if not math.isfinite(args.fov) or not (0.0 < args.fov < 180.0):
+    if args.engine not in ("CYCLES", "BLENDER_EEVEE"):
+        raise ValueError(f"Unsupported render engine {args.engine!r}; expected 'CYCLES' or 'BLENDER_EEVEE'")
+    if type(args.width) is not int or not (4 <= args.width <= 65536):
+        raise ValueError("Render width must be an integer between 4 and 65536")
+    if args.height is not None and (type(args.height) is not int or not (4 <= args.height <= 65536)):
+        raise ValueError("Render height must be an integer between 4 and 65536")
+    if type(args.samples) is not int or args.samples <= 0:
+        raise ValueError("Render samples must be a positive integer")
+    if isinstance(args.fov, bool) or not isinstance(args.fov, (int, float)) or not math.isfinite(args.fov) or not (0.0 < args.fov < 180.0):
         raise ValueError("Camera FOV must be strictly between 0 and 180 degrees")
-    if not math.isfinite(args.sky_strength) or args.sky_strength < 0.0:
+    if isinstance(args.sky_strength, bool) or not isinstance(args.sky_strength, (int, float)) or not math.isfinite(args.sky_strength) or args.sky_strength < 0.0:
         raise ValueError("--sky-strength must be a non-negative finite number")
-    if not math.isfinite(args.exposure):
+    if isinstance(args.exposure, bool) or not isinstance(args.exposure, (int, float)) or not math.isfinite(args.exposure):
         raise ValueError("--exposure must be a finite number")
-    if args.sun_elevation is not None and not math.isfinite(args.sun_elevation):
+    if args.sun_elevation is not None and (isinstance(args.sun_elevation, bool) or not isinstance(args.sun_elevation, (int, float)) or not math.isfinite(args.sun_elevation)):
         raise ValueError("--sun-elevation must be a finite number")
-    if args.sun_rotation is not None and not math.isfinite(args.sun_rotation):
+    if args.sun_rotation is not None and (isinstance(args.sun_rotation, bool) or not isinstance(args.sun_rotation, (int, float)) or not math.isfinite(args.sun_rotation)):
         raise ValueError("--sun-rotation must be a finite number")
     if args.eye and args.target:
         eye = parse_vec3(args.eye)
@@ -1208,6 +1288,7 @@ def _configure_render(bpy, sc, engine: str, samples: int, width: int, height: in
 def run(input_path: str | Path | None = None, *, replace_scene=False, **kwargs) -> dict:
     """In-Blender entry point (for live blender-mcp execute_blender_code calls)."""
     ns = parse_args([])
+    defaults = vars(parse_args([]))
     ns.input = Path(input_path) if input_path else None
     for path_key in ("output", "save_blend"):
         if kwargs.get(path_key) is not None:
@@ -1219,7 +1300,15 @@ def run(input_path: str | Path | None = None, *, replace_scene=False, **kwargs) 
     for k, v in kwargs.items():
         if not hasattr(ns, k):
             raise ValueError(f"Unknown option {k!r}")
+        if isinstance(defaults[k], bool) and not isinstance(v, bool):
+            raise ValueError(f"Option {k!r} must be a boolean")
         setattr(ns, k, v)
+        # Do not synthesize explicit CLI flags for unset `None` or false-default bool kwargs;
+        # otherwise live replace_scene=False calls would clobber the artist's world/render settings.
+        if v is None and defaults[k] is None:
+            continue
+        if isinstance(defaults[k], bool) and v is False and defaults[k] is False:
+            continue
         raw_argv.append(f"--{k.replace('_', '-')}")
     return _run_in_blender(ns, raw_argv, live=True, replace_scene=replace_scene)
 

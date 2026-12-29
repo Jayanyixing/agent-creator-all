@@ -415,6 +415,20 @@ def _in_blender(root):
         with check.assertRaisesRegex(ValueError, "4 and 65536"):
             probe["run"](dict(out=root / "bad_dims_out", render=False, **bad_dims))
 
+    # 11. R22 (M4 P2): section_probe.py must NOT emit false pass=True when render-active modifier is viewport-disabled.
+    sec_mod = runpy.run_path(str(Path(__file__).resolve().parents[1] / "skills/agent-creator-mac/blender-workbench/scripts/section_probe.py"))
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=8, y_subdivisions=8, size=2.0, location=(0, 0, 0))
+    bowl = bpy.context.active_object
+    bowl.name = "R22Bowl"
+    disp = bowl.modifiers.new("HiddenDisp", "DISPLACE")
+    disp.strength = -0.5
+    disp.show_render = True
+    disp.show_viewport = False
+    sec_res = sec_mod["measure"](sec_mod["parse"](["--object", "R22Bowl", "--center", "0", "0", "--radii", "0.1", "0.5", "0.9", "--samples", "8", "--max-rise", "0.05"]))
+    check.assertTrue(sec_res["render_geometry_may_differ"], sec_res)
+    check.assertFalse(sec_res["pass"], sec_res)
+    check.assertIn("divergent_modifiers", sec_res)
+
     print("PROBE_OK")
 
 

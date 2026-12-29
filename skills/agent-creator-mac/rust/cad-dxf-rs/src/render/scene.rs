@@ -188,6 +188,22 @@ pub struct Scene {
     pub warnings: Vec<String>,
 }
 
+const MAX_SCENE_POLYLINES: usize = 100_000;
+const MAX_SCENE_POLYGONS: usize = 6_000;
+const MAX_SCENE_POINTS: usize = 100_000;
+const MAX_SCENE_TEXTS: usize = 6_000;
+const MAX_SCENE_VERTICES: usize = 1_500_000;
+
+#[derive(Default)]
+struct SceneBudget {
+    polylines: usize,
+    polygons: usize,
+    points: usize,
+    texts: usize,
+    vertices: usize,
+    capped: bool,
+}
+
 struct PrimTarget<'a> {
     polylines: &'a mut Vec<PolylinePrim>,
     polygons: &'a mut Vec<PolygonPrim>,
@@ -195,6 +211,7 @@ struct PrimTarget<'a> {
     texts: &'a mut Vec<TextPrim>,
     bbox: Option<&'a mut BBox2D>,
     clip_cull: Option<ClipRect>,
+    budget: &'a mut SceneBudget,
 }
 
 /// Midpoint-parameterized linear interpolation along segment `a..b` at `axis == bound`.
@@ -478,6 +495,14 @@ impl PrimTarget<'_> {
                 let n = pl.points.len();
                 for i in 0..(n - 1 + usize::from(pl.closed)) {
                     if let Some(seg) = outer.trim_segment(pl.points[i], pl.points[(i + 1) % n]) {
+                        if self.budget.polylines >= MAX_SCENE_POLYLINES
+                            || self.budget.vertices.saturating_add(2) > MAX_SCENE_VERTICES
+                        {
+                            self.budget.capped = true;
+                            return;
+                        }
+                        self.budget.polylines += 1;
+                        self.budget.vertices += 2;
                         self.polylines.push(PolylinePrim {
                             points: seg.to_vec(),
                             closed: false,
@@ -489,9 +514,17 @@ impl PrimTarget<'_> {
                 return;
             }
         }
+        if self.budget.polylines >= MAX_SCENE_POLYLINES
+            || self.budget.vertices.saturating_add(pl.points.len()) > MAX_SCENE_VERTICES
+        {
+            self.budget.capped = true;
+            return;
+        }
         if let Some(ref mut bb) = self.bbox {
             bb.expand_iter(pl.points.iter().copied());
         }
+        self.budget.polylines += 1;
+        self.budget.vertices += pl.points.len();
         self.polylines.push(pl);
     }
 
@@ -523,11 +556,20 @@ impl PrimTarget<'_> {
                 }
             }
         }
+        let vcount: usize = poly.loops.iter().map(Vec::len).sum();
+        if self.budget.polygons >= MAX_SCENE_POLYGONS
+            || self.budget.vertices.saturating_add(vcount) > MAX_SCENE_VERTICES
+        {
+            self.budget.capped = true;
+            return;
+        }
         if let Some(ref mut bb) = self.bbox {
             for lp in &poly.loops {
                 bb.expand_iter(lp.iter().copied());
             }
         }
+        self.budget.polygons += 1;
+        self.budget.vertices += vcount;
         self.polygons.push(poly);
     }
 
@@ -541,9 +583,14 @@ impl PrimTarget<'_> {
                 return;
             }
         }
+        if self.budget.points >= MAX_SCENE_POINTS {
+            self.budget.capped = true;
+            return;
+        }
         if let Some(ref mut bb) = self.bbox {
             bb.expand(pt.pos);
         }
+        self.budget.points += 1;
         self.points.push(pt);
     }
 
@@ -575,9 +622,14 @@ impl PrimTarget<'_> {
                 return true;
             }
         }
+        if self.budget.texts >= MAX_SCENE_TEXTS {
+            self.budget.capped = true;
+            return true;
+        }
         if let Some(ref mut bb) = self.bbox {
             bb.expand_iter(corners);
         }
+        self.budget.texts += 1;
         self.texts.push(txt);
         true
     }
@@ -746,6 +798,7 @@ pub fn build_scene(doc: &DxfDocument, layout_name: &str, mono: bool) -> Result<S
         warnings: Vec::new(),
     };
     let mut expansion = Expansion::new(PREVIEW_WORK);
+    let mut budget = SceneBudget::default();
     let inherited = InheritedProps::default();
     let mut ps_viewports: Vec<&Entity> = Vec::new();
 
@@ -757,6 +810,7 @@ pub fn build_scene(doc: &DxfDocument, layout_name: &str, mono: bool) -> Result<S
             texts: &mut scene.texts,
             bbox: Some(&mut scene.bbox),
             clip_cull: None,
+            budget: &mut budget,
         };
         for ent in entities {
             if !is_model && matches!(ent.kind, EntityKind::Viewport(_)) {
@@ -929,9 +983,10 @@ pub fn build_scene(doc: &DxfDocument, layout_name: &str, mono: bool) -> Result<S
                     texts: &mut vp_layer_out.texts,
                     bbox: None, // Never let clipped ModelSpace entities expand PaperSpace sheet bbox
                     clip_cull: Some(clip_rect),
+                    budget: &mut budget,
                 };
                 for msp_ent in &msp_entities {
-                    if !expansion.take(msp_ent) {
+                    if vp_target.budget.capped || !expansion.take(msp_ent) {
                         scene.incomplete = true;
                         break;
                     }
@@ -959,6 +1014,13 @@ pub fn build_scene(doc: &DxfDocument, layout_name: &str, mono: bool) -> Result<S
         }
     }
 
+    if budget.capped {
+        scene.incomplete = true;
+        scene.warnings.push(
+            "Preview output primitive or vertex limit reached; remaining geometry omitted"
+                .to_string(),
+        );
+    }
     if !expansion.warnings.is_empty() {
         scene.incomplete = true;
         scene.warnings.extend(expansion.warnings);
@@ -2033,63 +2095,78 @@ fn emit_entity(
                                 continue;
                             }
                             used[start_idx] = true;
-                            let mut cur = raw_segs[start_idx].clone();
+                            let mut cur: std::collections::VecDeque<Point2> =
+                                raw_segs[start_idx].iter().copied().collect();
                             // Repeatedly attach matching unused edges to tail (or head) of `cur`
-                            // via O(1) 3x3 spatial-grid neighborhood queries.
+                            // via O(1) 3x3 spatial-grid neighborhood queries with lazy bucket
+                            // pruning (amortized O(N)) and VecDeque O(seg.len()) head attachment.
                             while !chain_capped {
-                                let cur_start = cur[0];
-                                let cur_end = *cur.last().unwrap();
+                                let cur_start = *cur.front().unwrap();
+                                let cur_end = *cur.back().unwrap();
                                 if cur.len() >= 3 && pt_dist(cur_start, cur_end) <= join_tol {
                                     break;
                                 }
                                 let mut best: Option<(usize, bool, bool, f64)> = None;
                                 // (seg_idx, attach_to_head, reverse_seg, dist)
-                                let mut check_cand = |cand_idx: usize| -> bool {
-                                    if used[cand_idx] {
-                                        return false;
-                                    }
-                                    probes += 1;
-                                    if probes > MAX_CHAIN_PROBES {
-                                        chain_capped = true;
-                                        return true;
-                                    }
-                                    let cand = &raw_segs[cand_idx];
-                                    let cf = cand[0];
-                                    let cl = *cand.last().unwrap();
-                                    let d_tf = pt_dist(cur_end, cf);
-                                    if d_tf <= join_tol && best.is_none_or(|b| d_tf < b.3) {
-                                        best = Some((cand_idx, false, false, d_tf));
-                                    }
-                                    let d_tl = pt_dist(cur_end, cl);
-                                    if d_tl <= join_tol && best.is_none_or(|b| d_tl < b.3) {
-                                        best = Some((cand_idx, false, true, d_tl));
-                                    }
-                                    let d_hl = pt_dist(cur_start, cl);
-                                    if d_hl <= join_tol && best.is_none_or(|b| d_hl < b.3) {
-                                        best = Some((cand_idx, true, false, d_hl));
-                                    }
-                                    let d_hf = pt_dist(cur_start, cf);
-                                    if d_hf <= join_tol && best.is_none_or(|b| d_hf < b.3) {
-                                        best = Some((cand_idx, true, true, d_hf));
-                                    }
-                                    best.is_some_and(|b| b.3 <= dedup_tol)
-                                };
-
+                                let mut keys = [None, None];
+                                keys[0] = cell_of(cur_end);
+                                let ks = cell_of(cur_start);
+                                if ks != keys[0] {
+                                    keys[1] = ks;
+                                }
                                 'search: {
-                                    let mut keys = [None, None];
-                                    keys[0] = cell_of(cur_end);
-                                    let ks = cell_of(cur_start);
-                                    if ks != keys[0] {
-                                        keys[1] = ks;
-                                    }
                                     for key in keys.into_iter().flatten() {
                                         for dx in -1..=1 {
                                             for dy in -1..=1 {
                                                 if let Some(bucket) =
-                                                    grid.get(&(key.0 + dx, key.1 + dy))
+                                                    grid.get_mut(&(key.0 + dx, key.1 + dy))
                                                 {
-                                                    for &cand_idx in bucket {
-                                                        if check_cand(cand_idx) {
+                                                    let mut bi = 0;
+                                                    while bi < bucket.len() {
+                                                        probes += 1;
+                                                        if probes > MAX_CHAIN_PROBES {
+                                                            chain_capped = true;
+                                                            break 'search;
+                                                        }
+                                                        let cand_idx = bucket[bi];
+                                                        if used[cand_idx] {
+                                                            bucket.swap_remove(bi);
+                                                            continue;
+                                                        }
+                                                        bi += 1;
+                                                        let cand = &raw_segs[cand_idx];
+                                                        let cf = cand[0];
+                                                        let cl = *cand.last().unwrap();
+                                                        let d_tf = pt_dist(cur_end, cf);
+                                                        if d_tf <= join_tol
+                                                            && best.is_none_or(|b| d_tf < b.3)
+                                                        {
+                                                            best = Some((
+                                                                cand_idx, false, false, d_tf,
+                                                            ));
+                                                        }
+                                                        let d_tl = pt_dist(cur_end, cl);
+                                                        if d_tl <= join_tol
+                                                            && best.is_none_or(|b| d_tl < b.3)
+                                                        {
+                                                            best =
+                                                                Some((cand_idx, false, true, d_tl));
+                                                        }
+                                                        let d_hl = pt_dist(cur_start, cl);
+                                                        if d_hl <= join_tol
+                                                            && best.is_none_or(|b| d_hl < b.3)
+                                                        {
+                                                            best =
+                                                                Some((cand_idx, true, false, d_hl));
+                                                        }
+                                                        let d_hf = pt_dist(cur_start, cf);
+                                                        if d_hf <= join_tol
+                                                            && best.is_none_or(|b| d_hf < b.3)
+                                                        {
+                                                            best =
+                                                                Some((cand_idx, true, true, d_hf));
+                                                        }
+                                                        if best.is_some_and(|b| b.3 <= dedup_tol) {
                                                             break 'search;
                                                         }
                                                     }
@@ -2097,8 +2174,39 @@ fn emit_entity(
                                             }
                                         }
                                     }
-                                    for &cand_idx in &overflow_bucket {
-                                        if check_cand(cand_idx) {
+                                    let mut bi = 0;
+                                    while bi < overflow_bucket.len() {
+                                        probes += 1;
+                                        if probes > MAX_CHAIN_PROBES {
+                                            chain_capped = true;
+                                            break 'search;
+                                        }
+                                        let cand_idx = overflow_bucket[bi];
+                                        if used[cand_idx] {
+                                            overflow_bucket.swap_remove(bi);
+                                            continue;
+                                        }
+                                        bi += 1;
+                                        let cand = &raw_segs[cand_idx];
+                                        let cf = cand[0];
+                                        let cl = *cand.last().unwrap();
+                                        let d_tf = pt_dist(cur_end, cf);
+                                        if d_tf <= join_tol && best.is_none_or(|b| d_tf < b.3) {
+                                            best = Some((cand_idx, false, false, d_tf));
+                                        }
+                                        let d_tl = pt_dist(cur_end, cl);
+                                        if d_tl <= join_tol && best.is_none_or(|b| d_tl < b.3) {
+                                            best = Some((cand_idx, false, true, d_tl));
+                                        }
+                                        let d_hl = pt_dist(cur_start, cl);
+                                        if d_hl <= join_tol && best.is_none_or(|b| d_hl < b.3) {
+                                            best = Some((cand_idx, true, false, d_hl));
+                                        }
+                                        let d_hf = pt_dist(cur_start, cf);
+                                        if d_hf <= join_tol && best.is_none_or(|b| d_hf < b.3) {
+                                            best = Some((cand_idx, true, true, d_hf));
+                                        }
+                                        if best.is_some_and(|b| b.3 <= dedup_tol) {
                                             break 'search;
                                         }
                                     }
@@ -2108,27 +2216,47 @@ fn emit_entity(
                                     break;
                                 };
                                 used[cand_idx] = true;
-                                let mut seg = raw_segs[cand_idx].clone();
-                                if reverse_seg {
-                                    seg.reverse();
-                                }
+                                let seg = &raw_segs[cand_idx];
                                 if attach_head {
+                                    let seg_last = if reverse_seg {
+                                        seg[0]
+                                    } else {
+                                        *seg.last().unwrap()
+                                    };
                                     let drop_last = usize::from(
-                                        pt_dist(*seg.last().unwrap(), cur[0]) <= join_tol,
+                                        pt_dist(seg_last, *cur.front().unwrap()) <= join_tol,
                                     );
-                                    let mut merged = Vec::with_capacity(seg.len() + cur.len());
-                                    merged.extend_from_slice(&seg[..seg.len() - drop_last]);
-                                    merged.extend_from_slice(&cur);
-                                    cur = merged;
+                                    if reverse_seg {
+                                        for &p in seg.iter().skip(drop_last) {
+                                            cur.push_front(p);
+                                        }
+                                    } else {
+                                        for &p in seg[..seg.len() - drop_last].iter().rev() {
+                                            cur.push_front(p);
+                                        }
+                                    }
                                 } else {
+                                    let seg_first = if reverse_seg {
+                                        *seg.last().unwrap()
+                                    } else {
+                                        seg[0]
+                                    };
                                     let drop_first = usize::from(
-                                        pt_dist(*cur.last().unwrap(), seg[0]) <= join_tol,
+                                        pt_dist(*cur.back().unwrap(), seg_first) <= join_tol,
                                     );
-                                    cur.extend_from_slice(&seg[drop_first..]);
+                                    if reverse_seg {
+                                        for &p in seg[..seg.len() - drop_first].iter().rev() {
+                                            cur.push_back(p);
+                                        }
+                                    } else {
+                                        for &p in seg.iter().skip(drop_first) {
+                                            cur.push_back(p);
+                                        }
+                                    }
                                 }
                             }
                             if cur.len() >= 2 {
-                                raw_loops.push(cur);
+                                raw_loops.push(cur.into_iter().collect());
                             }
                         }
                         if chain_capped {

@@ -758,6 +758,23 @@ class NativeDxfQaTest(unittest.TestCase):
             with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
                 self.cli("passed", "diff", v1, v2, "--policy", pol)
 
+        # R22 (C7 P2): Korean CP949 parity across KS_C_5601 and EUC_KR in both Rust & Python.
+        r22_kr_rules = self.root / "r22_kr.json"
+        r22_kr_rules.write_text(json.dumps({"units": 4, "checks": [{"kind": "text", "handle": "A9", "expected": "한글"}]}), encoding="utf-8")
+        for cp_name in ("KS_C_5601", "EUC_KR"):
+            kr_dxf = self.root / f"r22_{cp_name}.dxf"
+            kr_dxf.write_bytes(
+                (
+                    f"  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1015\n  9\n$DWGCODEPAGE\n  3\n{cp_name}\n  9\n$INSUNITS\n 70\n4\n  0\nENDSEC\n"
+                    "  0\nSECTION\n  2\nENTITIES\n"
+                    "  0\nTEXT\n  5\nA9\n  8\n0\n 10\n0\n 20\n0\n 40\n10\n  1\n한글\n"
+                    "  0\nENDSEC\n  0\nEOF\n"
+                ).encode("cp949")
+            )
+            for disable in ("0", "1"):
+                with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                    self.cli("passed", "check", kr_dxf, "--rules", r22_kr_rules)
+
         for disable in ("0", "1"):
             with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
                 self.cli("pending", "check", f"{gb_dxf}/", "--rules", gb_rules)

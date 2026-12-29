@@ -3,9 +3,10 @@
 #   1. <crate>/dist/photoshop-mcp-rs
 #   2. ~/.local/bin/photoshop-mcp-rs
 set -euo pipefail
+unset CDPATH
 
 export PATH="$HOME/.cargo/bin:$PATH"
-dir="$(cd "$(dirname "$0")" && pwd -P)"
+dir="$(cd -- "$(dirname "$0")" >/dev/null && pwd -P)"
 bin_name="photoshop-mcp-rs"
 
 if ! command -v cargo >/dev/null 2>&1; then

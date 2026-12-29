@@ -482,19 +482,40 @@ pub fn validate_png_bytes(bytes: &[u8]) -> Result<(u32, u32), String> {
     Ok((frame.width, frame.height))
 }
 
-/// Validate JPEG bytes strictly by checking SOI magic and performing a full entropy/frame decode.
+/// Validate JPEG bytes strictly by checking SOI magic, bounding decoded pixel buffer size
+/// before allocation (128 MiB cap), and performing a full entropy/frame decode.
 pub fn validate_jpeg_bytes(bytes: &[u8]) -> Result<(u16, u16), String> {
+    const MAX_JPEG_DECODED_BYTES: usize = 128 * 1024 * 1024;
     if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
         return Err("Missing JPEG SOI signature".to_string());
     }
     let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(bytes));
-    let pixels = decoder
-        .decode()
-        .map_err(|e| format!("Corrupt JPEG image data: {e}"))?;
+    decoder
+        .read_info()
+        .map_err(|e| format!("Invalid JPEG header/metadata: {e}"))?;
     let info = decoder
         .info()
         .ok_or_else(|| "JPEG missing frame metadata".to_string())?;
-    if info.width == 0 || info.height == 0 || pixels.is_empty() {
+    if info.width == 0 || info.height == 0 {
+        return Err("JPEG has zero width or height".to_string());
+    }
+    let bpp = info.pixel_format.pixel_bytes();
+    let decoded_bytes = usize::from(info.width)
+        .checked_mul(usize::from(info.height))
+        .and_then(|px| px.checked_mul(bpp))
+        .ok_or_else(|| "JPEG decoded pixel buffer size overflow".to_string())?;
+    if decoded_bytes == 0 || decoded_bytes > MAX_JPEG_DECODED_BYTES {
+        return Err(format!(
+            "Unsupported JPEG decoded buffer size: {}x{} ({decoded_bytes} bytes exceeds {} MiB limit)",
+            info.width,
+            info.height,
+            MAX_JPEG_DECODED_BYTES / (1024 * 1024)
+        ));
+    }
+    let pixels = decoder
+        .decode()
+        .map_err(|e| format!("Corrupt JPEG image data: {e}"))?;
+    if pixels.is_empty() {
         return Err("Decoded JPEG frame is empty".to_string());
     }
     Ok((info.width, info.height))

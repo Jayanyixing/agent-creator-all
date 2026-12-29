@@ -6,10 +6,11 @@
 #   4. photoshop-mcp-rs  (rust/photoshop-mcp-rs)
 # Written for the bash 3.2 that ships with macOS.
 set -euo pipefail
+unset CDPATH
 
 export PATH="$HOME/.cargo/bin:$PATH"
-rust_dir="$(cd "$(dirname "$0")" && pwd -P)"
-skill_dir="$(cd "$rust_dir/.." && pwd -P)"
+rust_dir="$(cd -- "$(dirname "$0")" >/dev/null && pwd -P)"
+skill_dir="$(cd -- "$rust_dir/.." >/dev/null && pwd -P)"
 
 scripts=(
   "$skill_dir/mcp/sketchup/build_and_install.sh"

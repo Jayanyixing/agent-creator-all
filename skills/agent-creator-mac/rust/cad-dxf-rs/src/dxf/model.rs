@@ -697,10 +697,10 @@ impl DxfDocument {
 
         // 2. Entities in ENTITIES section matching this layout's block_record handle (or active *Paper_Space)
         let is_active_ps = block_name.eq_ignore_ascii_case("*Paper_Space");
-        // Collect other PaperSpace layout block_record handles so we don't steal their entities
-        let other_ps_handles: Vec<&str> = layouts
+        // Collect other layout block_record handles (including Model!) so we don't steal their entities
+        let other_handles: Vec<&str> = layouts
             .iter()
-            .filter(|(n, _, _, _)| !n.eq_ignore_ascii_case("Model") && n != resolved_name)
+            .filter(|(n, _, _, _)| n != resolved_name)
             .map(|(_, h, _, _)| h.as_str())
             .filter(|h| !h.is_empty())
             .collect();
@@ -711,7 +711,7 @@ impl DxfDocument {
                 && e.common.owner_handle.eq_ignore_ascii_case(br_handle);
             let matches_active_ps = is_active_ps
                 && e.common.paperspace
-                && !other_ps_handles
+                && !other_handles
                     .iter()
                     .any(|oh| e.common.owner_handle.eq_ignore_ascii_case(oh));
 

@@ -66,8 +66,16 @@ fn walk_resolved(
                         });
                         base.push("..");
                     }
-                    Ok(_) | Err(_) => {
+                    Ok(_) => {
                         base.pop();
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        base.pop();
+                    }
+                    Err(e) => {
+                        *invalid_parent = true;
+                        invalid_err.get_or_insert(e);
+                        base.push("..");
                     }
                 }
             }
@@ -76,92 +84,109 @@ fn walk_resolved(
                     base.push(part);
                     continue;
                 }
-                if let Ok(lm) = fs::symlink_metadata(&*base) {
-                    if lm.file_type().is_symlink() {
-                        if !follow_dangling {
-                            match fs::metadata(&*base) {
-                                Ok(m) if m.is_dir() => {}
-                                Ok(_) => {
-                                    *invalid_parent = true;
-                                    invalid_err.get_or_insert_with(|| {
-                                        io::Error::other(format!(
-                                            "Not a directory: '{}'",
-                                            base.display()
-                                        ))
-                                    });
-                                    base.push(part);
-                                    continue;
-                                }
-                                Err(e) => {
-                                    *invalid_parent = true;
-                                    invalid_err.get_or_insert(e);
-                                    base.push(part);
-                                    continue;
+                match fs::symlink_metadata(&*base) {
+                    Ok(lm) => {
+                        if lm.file_type().is_symlink() {
+                            if !follow_dangling {
+                                match fs::metadata(&*base) {
+                                    Ok(m) if m.is_dir() => {}
+                                    Ok(_) => {
+                                        *invalid_parent = true;
+                                        invalid_err.get_or_insert_with(|| {
+                                            io::Error::other(format!(
+                                                "Not a directory: '{}'",
+                                                base.display()
+                                            ))
+                                        });
+                                        base.push(part);
+                                        continue;
+                                    }
+                                    Err(e) => {
+                                        *invalid_parent = true;
+                                        invalid_err.get_or_insert(e);
+                                        base.push(part);
+                                        continue;
+                                    }
                                 }
                             }
+                        } else if !lm.is_dir() {
+                            *invalid_parent = true;
+                            invalid_err.get_or_insert_with(|| {
+                                io::Error::other(format!("Not a directory: '{}'", base.display()))
+                            });
+                            base.push(part);
+                            continue;
                         }
-                    } else if !lm.is_dir() {
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => {
                         *invalid_parent = true;
-                        invalid_err.get_or_insert_with(|| {
-                            io::Error::other(format!("Not a directory: '{}'", base.display()))
-                        });
+                        invalid_err.get_or_insert(e);
                         base.push(part);
                         continue;
                     }
                 }
                 base.push(part);
-                if let Ok(lm) = fs::symlink_metadata(&*base) {
-                    if lm.file_type().is_symlink() {
-                        if *links == 0 {
-                            *invalid_parent = true;
-                            invalid_err.get_or_insert_with(|| {
-                                io::Error::other(format!(
-                                    "Too many symlink levels in '{}'",
-                                    path.display()
-                                ))
-                            });
-                            continue;
-                        }
-                        if follow_dangling {
-                            if let Ok(target) = fs::read_link(&*base) {
-                                *links -= 1;
-                                base.pop();
-                                walk_resolved(
-                                    base,
-                                    &target,
-                                    links,
-                                    invalid_parent,
-                                    invalid_err,
-                                    true,
-                                );
+                match fs::symlink_metadata(&*base) {
+                    Ok(lm) => {
+                        if lm.file_type().is_symlink() {
+                            if *links == 0 {
+                                *invalid_parent = true;
+                                invalid_err.get_or_insert_with(|| {
+                                    io::Error::other(format!(
+                                        "Too many symlink levels in '{}'",
+                                        path.display()
+                                    ))
+                                });
                                 continue;
                             }
-                        } else {
-                            // Never dereference a dangling or looped symlink for output paths so
-                            // downstream `create_dir_all` or `..` cannot materialize or escape.
-                            match fs::metadata(&*base) {
-                                Ok(_) => {
-                                    if let Ok(target) = fs::read_link(&*base) {
-                                        *links -= 1;
-                                        base.pop();
-                                        walk_resolved(
-                                            base,
-                                            &target,
-                                            links,
-                                            invalid_parent,
-                                            invalid_err,
-                                            false,
-                                        );
+                            if follow_dangling {
+                                if let Ok(target) = fs::read_link(&*base) {
+                                    *links -= 1;
+                                    base.pop();
+                                    walk_resolved(
+                                        base,
+                                        &target,
+                                        links,
+                                        invalid_parent,
+                                        invalid_err,
+                                        true,
+                                    );
+                                    continue;
+                                }
+                            } else {
+                                // Never dereference a dangling or looped symlink for output paths so
+                                // downstream `create_dir_all` or `..` cannot materialize or escape.
+                                match fs::metadata(&*base) {
+                                    Ok(_) => {
+                                        if let Ok(target) = fs::read_link(&*base) {
+                                            *links -= 1;
+                                            base.pop();
+                                            walk_resolved(
+                                                base,
+                                                &target,
+                                                links,
+                                                invalid_parent,
+                                                invalid_err,
+                                                false,
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        *invalid_parent = true;
+                                        invalid_err.get_or_insert(e);
                                         continue;
                                     }
                                 }
-                                Err(e) => {
-                                    *invalid_parent = true;
-                                    invalid_err.get_or_insert(e);
-                                    continue;
-                                }
                             }
                         }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        *invalid_parent = true;
+                        invalid_err.get_or_insert(e);
+                        continue;
                     }
                 }
                 // Canonicalize existing non-symlink ancestors so APFS case and

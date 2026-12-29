@@ -3,9 +3,10 @@
 #   1. <crate>/dist/ac-tools
 #   2. ~/.local/bin/ac-tools
 set -euo pipefail
+unset CDPATH
 
 export PATH="$HOME/.cargo/bin:$PATH"
-dir="$(cd "$(dirname "$0")" && pwd -P)"
+dir="$(cd -- "$(dirname "$0")" >/dev/null && pwd -P)"
 bin_name="ac-tools"
 
 if ! command -v cargo >/dev/null 2>&1; then

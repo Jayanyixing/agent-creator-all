@@ -1495,4 +1495,53 @@ rl.on('line', (line) => {
         "cancelled lazy initialize should abort promptly, took {:?}",
         t0.elapsed()
     );
+
+    // 5. R22 (O4): non-executable 0644 `node` on PATH must be skipped rather than shadowing real `node`,
+    // and `AC_TOOLS_BIN="~/..."` must expand `~` to `$HOME`.
+    let fake_path_dir = td.path().join("nonexec_path");
+    fs::create_dir_all(&fake_path_dir).unwrap();
+    let nonexec_node = fake_path_dir.join("node");
+    fs::write(&nonexec_node, "#!/bin/sh\nexit 99\n").unwrap();
+    fs::set_permissions(&nonexec_node, fs::Permissions::from_mode(0o644)).unwrap();
+    let shadowed_path = format!(
+        "{}:{}",
+        fake_path_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut h_path = McpHarness::spawn(&[
+        ("PATH", &shadowed_path),
+        ("PHOTOSHOP_MCP_UPSTREAM", noisy_up.to_str().unwrap()),
+    ]);
+    h_path.init();
+    let r_path = h_path.call_tool("photoshop_ping", json!({}));
+    assert!(
+        r_path.get("isError").is_none(),
+        "non-executable node earlier on PATH must not shadow valid node: {r_path}"
+    );
+    drop(h_path);
+
+    let fake_home = td.path().join("tilde_home");
+    fs::create_dir_all(&fake_home).unwrap();
+    let fake_ac = fake_home.join("my_ac_tools");
+    fs::write(
+        &fake_ac,
+        "#!/bin/sh\necho '{\"ok\":true,\"passed\":true,\"warnings\":[],\"errors\":[]}'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_ac, fs::Permissions::from_mode(0o755)).unwrap();
+    let dummy_psd = td.path().join("dummy.psd");
+    fs::write(&dummy_psd, b"8BPS").unwrap();
+    let mut h_tilde = McpHarness::spawn(&[
+        ("HOME", fake_home.to_str().unwrap()),
+        ("AC_TOOLS_BIN", "~/my_ac_tools"),
+    ]);
+    h_tilde.init();
+    let r_tilde = h_tilde.call_tool(
+        "photoshop_audit_psd",
+        json!({ "psd_path": dummy_psd.to_str().unwrap() }),
+    );
+    assert!(
+        !all_text(&r_tilde).contains("does not exist"),
+        "AC_TOOLS_BIN='~/...' must expand tilde: {r_tilde}"
+    );
 }

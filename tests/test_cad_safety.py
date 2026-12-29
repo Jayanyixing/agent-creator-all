@@ -1451,3 +1451,79 @@ raise ValueError('drawing failed')
         hp.append("97\n0\n75\n0\n76\n1\n0\nENDSEC\n0\nEOF\n")
         hatch_15k.write_text("".join(hp), encoding="utf-8")
         subprocess.run([str(CAD_DXF_BIN), "preview", str(hatch_15k), str(self.root / "r21_hatch_15k.svg")], capture_output=True, text=True, check=True, timeout=5)
+
+        # R22 CAD checks:
+        # 1. C1/C2: 500x500 SOLID / TEXT / 200x200 CIRCLE arrays & bulge=100 HATCH polyline cap cleanly & fast.
+        solid_bomb = self.root / "r22_solid_bomb.dxf"
+        solid_bomb.write_text(
+            "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n5\nB1\n2\nSB\n10\n0\n20\n0\n"
+            "0\nSOLID\n5\nS1\n8\n0\n10\n0\n20\n0\n11\n100\n21\n0\n12\n0\n22\n100\n13\n100\n23\n100\n"
+            "0\nENDBLK\n5\nB2\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n"
+            "0\nINSERT\n5\nI1\n8\n0\n2\nSB\n10\n0\n20\n0\n70\n500\n71\n500\n44\n0.0001\n45\n0.0001\n"
+            "0\nENDSEC\n0\nEOF\n",
+            encoding="utf-8",
+        )
+        res_sb = json.loads(subprocess.run([str(CAD_DXF_BIN), "preview", str(solid_bomb), str(self.root / "r22_sb.png")], capture_output=True, text=True, check=True, timeout=10).stdout)
+        self.assertTrue(res_sb.get("incomplete"), res_sb)
+
+        hbulge = self.root / "r22_hbulge.dxf"
+        hb_parts = [
+            "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n5\nB1\n2\nHB\n10\n0\n20\n0\n",
+            "0\nHATCH\n5\nH1\n8\n0\n2\nANSI31\n70\n0\n71\n0\n91\n1\n92\n2\n72\n1\n73\n1\n93\n500\n",
+        ]
+        for i in range(500):
+            hb_parts.append(f"10\n{i}\n20\n{i % 2}\n42\n100.0\n")
+        hb_parts.append("97\n0\n75\n0\n76\n1\n0\nENDBLK\n5\nB2\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n")
+        hb_parts.append("0\nINSERT\n5\nI1\n8\n0\n2\nHB\n10\n0\n20\n0\n70\n240\n71\n1\n44\n1\n45\n1\n0\nENDSEC\n0\nEOF\n")
+        hbulge.write_text("".join(hb_parts), encoding="utf-8")
+        hb_svg = self.root / "r22_hbulge.svg"
+        res_hb = json.loads(subprocess.run([str(CAD_DXF_BIN), "preview", str(hbulge), str(hb_svg)], capture_output=True, text=True, check=True, timeout=10).stdout)
+        self.assertTrue(res_hb.get("incomplete"), res_hb)
+        self.assertLess(hb_svg.stat().st_size, 15 * 1024 * 1024)
+
+        # 2. C3: stacked same-cell connected edges & reversed open chain run in O(N).
+        samecell = self.root / "r22_samecell.dxf"
+        sc_p = ["0\nSECTION\n2\nENTITIES\n0\nHATCH\n5\nH1\n8\n0\n2\nSOLID\n70\n1\n71\n0\n91\n1\n92\n0\n93\n20001\n72\n1\n10\n0\n20\n0\n11\n1000\n21\n0\n"]
+        for i in range(20000):
+            x0 = 0.0 if (i % 2 == 0) else 1e-5
+            x1 = 1e-5 if (i % 2 == 0) else 0.0
+            sc_p.append(f"72\n1\n10\n{x0}\n20\n{i * 1e-9}\n11\n{x1}\n21\n{(i + 1) * 1e-9}\n")
+        sc_p.append("97\n0\n75\n0\n76\n1\n0\nENDSEC\n0\nEOF\n")
+        samecell.write_text("".join(sc_p), encoding="utf-8")
+        subprocess.run([str(CAD_DXF_BIN), "preview", str(samecell), str(self.root / "r22_sc.svg")], capture_output=True, text=True, check=True, timeout=5)
+
+        # 3. C4: chmod 000 locked directory cannot collapse `..` across unreadable files.
+        lock_d = self.root / "r22_locked"
+        lock_d.mkdir()
+        (lock_d / "secret.txt").write_text("x", encoding="utf-8")
+        lock_d.chmod(0o000)
+        try:
+            p_lprev = subprocess.run([str(CAD_DXF_BIN), "preview", str(lay_dxf), str(lock_d / "secret.txt" / ".." / ".." / "r22_esc.png")], capture_output=True, text=True)
+            self.assertNotEqual(p_lprev.returncode, 0)
+            self.assertFalse((self.root / "r22_esc.png").exists())
+            p_ldwg = subprocess.run([str(ac_tools_bin), "dxf-to-dwg", str(lay_dxf), str(lock_d / "secret.txt" / ".." / ".." / "r22_esc.dwg")], capture_output=True, text=True)
+            self.assertEqual(p_ldwg.returncode, 2)
+        finally:
+            lock_d.chmod(0o755)
+
+        # 4. C5 & C6: `330=<*Model_Space> + 67=1` not double-counted in Layout1; 1x1 INSERT with 44=1e308 keeps finite extents.
+        contradict = self.root / "r22_m6_contradict.dxf"
+        contradict.write_text(
+            "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n"
+            "0\nBLOCK_RECORD\n5\n1F\n2\n*Model_Space\n0\nBLOCK_RECORD\n5\n1B\n2\n*Paper_Space\n0\nENDTAB\n0\nENDSEC\n"
+            "0\nSECTION\n2\nBLOCKS\n"
+            "0\nBLOCK\n5\nB1\n2\nINNER\n10\n0\n20\n0\n0\nLINE\n5\nIL1\n8\n0\n10\n0\n20\n0\n11\n10\n21\n10\n0\nENDBLK\n5\nB2\n"
+            "0\nBLOCK\n5\nB3\n2\nOUTER\n10\n0\n20\n0\n0\nINSERT\n5\nII1\n8\n0\n2\nINNER\n10\n0\n20\n0\n70\n1\n71\n1\n44\n1e308\n45\n0\n0\nENDBLK\n5\nB4\n"
+            "0\nENDSEC\n0\nSECTION\n2\nENTITIES\n"
+            "0\nLINE\n5\nML1\n330\n1F\n67\n1\n8\n0\n10\n0\n20\n0\n11\n5\n21\n0\n"
+            "0\nINSERT\n5\nOI1\n330\n1F\n8\n0\n2\nOUTER\n10\n0\n20\n0\n41\n10\n42\n10\n"
+            "0\nENDSEC\n0\nSECTION\n2\nOBJECTS\n"
+            "0\nLAYOUT\n5\n20\n100\nAcDbLayout\n1\nModel\n71\n0\n330\n1F\n"
+            "0\nLAYOUT\n5\n21\n100\nAcDbLayout\n1\nLayout1\n71\n1\n330\n1B\n"
+            "0\nENDSEC\n0\nEOF\n",
+            encoding="utf-8",
+        )
+        sum_con = json.loads(subprocess.run([str(CAD_DXF_BIN), "summary", str(contradict)], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(sum_con["total_entities"], 2, sum_con)
+        self.assertEqual(sum_con["layouts"][0]["entity_count"], 0, sum_con)
+        self.assertEqual(sum_con["extents"]["max"][:2], [100.0, 100.0], sum_con["extents"])

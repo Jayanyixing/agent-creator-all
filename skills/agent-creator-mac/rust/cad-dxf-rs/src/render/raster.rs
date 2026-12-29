@@ -11,6 +11,32 @@ use crate::dxf::geom::Point2;
 use crate::render::font::draw_text_pixmap;
 use crate::render::scene::{PointPrim, PolygonPrim, PolylinePrim, Scene, TextPrim};
 
+struct RasterBudget {
+    canvas_w: f32,
+    canvas_h: f32,
+    fill_pixels_left: u64,
+    stroke_segs_left: usize,
+    stroke_pixels_left: u64,
+    text_pixels_left: u64,
+    texts_left: usize,
+    capped: bool,
+}
+
+impl RasterBudget {
+    fn new(w_px: u32, h_px: u32) -> Self {
+        Self {
+            canvas_w: w_px as f32,
+            canvas_h: h_px as f32,
+            fill_pixels_left: 100_000_000,
+            stroke_segs_left: 120_000,
+            stroke_pixels_left: 150_000_000,
+            text_pixels_left: 80_000_000,
+            texts_left: 3_000,
+            capped: false,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rasterize_primitives<F>(
     pixmap: &mut Pixmap,
@@ -23,12 +49,17 @@ fn rasterize_primitives<F>(
     base_px: f32,
     mark_r: f32,
     clip_mask: Option<&Mask>,
+    budget: &mut RasterBudget,
 ) where
     F: Fn(Point2) -> (f32, f32),
 {
     // 1. Filled polygons (SOLID / HATCH) drawn underneath linework
     for poly in polygons {
         let mut pb = PathBuilder::new();
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
         for lp in &poly.loops {
             let mapped: Vec<(f32, f32)> = lp
                 .iter()
@@ -38,6 +69,12 @@ fn rasterize_primitives<F>(
             if mapped.len() < 3 {
                 continue;
             }
+            for &(x, y) in &mapped {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
             let (x0, y0) = mapped[0];
             pb.move_to(x0, y0);
             for &(x, y) in &mapped[1..] {
@@ -46,6 +83,17 @@ fn rasterize_primitives<F>(
             pb.close();
         }
         if let Some(path) = pb.finish() {
+            let cx0 = min_x.clamp(0.0, budget.canvas_w);
+            let cx1 = max_x.clamp(0.0, budget.canvas_w);
+            let cy0 = min_y.clamp(0.0, budget.canvas_h);
+            let cy1 = max_y.clamp(0.0, budget.canvas_h);
+            let area = (((cx1 - cx0).max(1.0) as f64) * ((cy1 - cy0).max(1.0) as f64)) as u64;
+            if let Some(rem) = budget.fill_pixels_left.checked_sub(area.max(1)) {
+                budget.fill_pixels_left = rem;
+            } else {
+                budget.capped = true;
+                break;
+            }
             let mut paint = Paint::default();
             paint.set_color_rgba8(poly.color[0], poly.color[1], poly.color[2], poly.alpha);
             paint.anti_alias = true;
@@ -70,6 +118,35 @@ fn rasterize_primitives<F>(
         if mapped.len() < 2 {
             continue;
         }
+        let segs = mapped.len() - 1 + usize::from(pl.closed);
+        if budget.stroke_segs_left < segs {
+            budget.capped = true;
+            break;
+        }
+        let sw = (base_px * (0.9 + pl.lineweight_mm * 2.6)).clamp(1.0, 5.0);
+        let mut total_len = 0.0_f64;
+        for i in 0..mapped.len() - 1 {
+            let dx = f64::from(mapped[i + 1].0 - mapped[i].0);
+            let dy = f64::from(mapped[i + 1].1 - mapped[i].1);
+            total_len += dx
+                .hypot(dy)
+                .min(f64::from(budget.canvas_w + budget.canvas_h));
+        }
+        if pl.closed {
+            let last = mapped[mapped.len() - 1];
+            let first = mapped[0];
+            total_len += f64::from(first.0 - last.0)
+                .hypot(f64::from(first.1 - last.1))
+                .min(f64::from(budget.canvas_w + budget.canvas_h));
+        }
+        let stroke_px = (total_len * f64::from(sw)).max(segs as f64) as u64;
+        if let Some(rem) = budget.stroke_pixels_left.checked_sub(stroke_px.max(1)) {
+            budget.stroke_pixels_left = rem;
+            budget.stroke_segs_left -= segs;
+        } else {
+            budget.capped = true;
+            break;
+        }
         let mut pb = PathBuilder::new();
         let (x0, y0) = mapped[0];
         pb.move_to(x0, y0);
@@ -83,8 +160,6 @@ fn rasterize_primitives<F>(
             let mut paint = Paint::default();
             paint.set_color_rgba8(pl.color[0], pl.color[1], pl.color[2], 255);
             paint.anti_alias = true;
-            // Scale stroke width subtly by DXF lineweight while keeping fine lines crisp (~1.1-3.2px)
-            let sw = (base_px * (0.9 + pl.lineweight_mm * 2.6)).clamp(1.0, 5.0);
             let stroke = Stroke {
                 width: sw,
                 line_cap: LineCap::Round,
@@ -101,6 +176,11 @@ fn rasterize_primitives<F>(
         if !x.is_finite() || !y.is_finite() {
             continue;
         }
+        if budget.stroke_segs_left < 2 {
+            budget.capped = true;
+            break;
+        }
+        budget.stroke_segs_left -= 2;
         let mut pb = PathBuilder::new();
         pb.move_to(x - mark_r, y);
         pb.line_to(x + mark_r, y);
@@ -125,6 +205,30 @@ fn rasterize_primitives<F>(
         if !px.is_finite() || !py.is_finite() || !h_px.is_finite() || h_px <= 0.0 {
             continue;
         }
+        if budget.texts_left == 0 {
+            budget.capped = true;
+            break;
+        }
+        let max_chars = txt
+            .lines
+            .iter()
+            .map(|l| l.chars().count())
+            .max()
+            .unwrap_or(1)
+            .max(1) as f32;
+        let wf = (txt.width_factor as f32).abs().clamp(0.1, 10.0);
+        let est_w = (max_chars * h_px * wf * 0.7).min(budget.canvas_w).max(4.0);
+        let est_h = ((txt.lines.len().max(1) as f32) * h_px * 1.35)
+            .min(budget.canvas_h)
+            .max(4.0);
+        let est_area = ((est_w as f64) * (est_h as f64)).max(64.0) as u64;
+        if let Some(rem) = budget.text_pixels_left.checked_sub(est_area) {
+            budget.text_pixels_left = rem;
+            budget.texts_left -= 1;
+        } else {
+            budget.capped = true;
+            break;
+        }
         draw_text_pixmap(
             pixmap,
             &txt.lines,
@@ -141,13 +245,13 @@ fn rasterize_primitives<F>(
     }
 }
 
-/// Render a `Scene` to a PNG byte buffer with crisp white background.
-pub fn render_scene_png_bytes(
+/// Render a `Scene` to a PNG byte buffer with crisp white background, returning `(bytes, raster_capped)`.
+pub fn render_scene_png_bytes_checked(
     scene: &Scene,
     width_in: f64,
     height_in: f64,
     dpi: u32,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, bool), String> {
     let w_px = ((width_in.max(1.0) * (dpi.max(24) as f64)).round() as u32).clamp(64, 8192);
     let h_px = ((height_in.max(1.0) * (dpi.max(24) as f64)).round() as u32).clamp(64, 8192);
 
@@ -158,6 +262,7 @@ pub fn render_scene_png_bytes(
     if !scene.bbox.has_data {
         return pixmap
             .encode_png()
+            .map(|b| (b, false))
             .map_err(|e| format!("PNG encode failed: {e}"));
     }
 
@@ -197,6 +302,7 @@ pub fn render_scene_png_bytes(
 
     let base_px = ((dpi as f32) / 150.0).clamp(0.75, 2.5);
     let mark_r = (2.5 * base_px).max(2.0);
+    let mut raster_budget = RasterBudget::new(w_px, h_px);
 
     // 1. Projected PaperSpace active VIEWPORT contents (strictly clipped via a single reused tiny_skia::Mask)
     let mut reusable_mask: Option<Mask> = None;
@@ -258,6 +364,7 @@ pub fn render_scene_png_bytes(
             base_px,
             mark_r,
             Some(clip_mask),
+            &mut raster_budget,
         );
     }
 
@@ -273,14 +380,41 @@ pub fn render_scene_png_bytes(
         base_px,
         mark_r,
         None,
+        &mut raster_budget,
     );
 
-    pixmap
+    let bytes = pixmap
         .encode_png()
-        .map_err(|e| format!("PNG encode failed: {e}"))
+        .map_err(|e| format!("PNG encode failed: {e}"))?;
+    Ok((bytes, raster_budget.capped))
+}
+
+/// Render a `Scene` to a PNG byte buffer with crisp white background.
+#[allow(dead_code)]
+pub fn render_scene_png_bytes(
+    scene: &Scene,
+    width_in: f64,
+    height_in: f64,
+    dpi: u32,
+) -> Result<Vec<u8>, String> {
+    render_scene_png_bytes_checked(scene, width_in, height_in, dpi).map(|(b, _)| b)
+}
+
+/// Render and atomically write a PNG file to `out_path`, returning `(written_path, raster_capped)`.
+pub fn render_scene_png_file_checked(
+    scene: &Scene,
+    out_path: &Path,
+    width_in: f64,
+    height_in: f64,
+    dpi: u32,
+) -> Result<(String, bool), String> {
+    let (bytes, capped) = render_scene_png_bytes_checked(scene, width_in, height_in, dpi)?;
+    let path = crate::accore::atomic_write_bytes_raw(out_path, &bytes)?;
+    Ok((path, capped))
 }
 
 /// Render and atomically write a PNG file to `out_path`.
+#[allow(dead_code)]
 pub fn render_scene_png_file(
     scene: &Scene,
     out_path: &Path,
@@ -288,6 +422,5 @@ pub fn render_scene_png_file(
     height_in: f64,
     dpi: u32,
 ) -> Result<String, String> {
-    let bytes = render_scene_png_bytes(scene, width_in, height_in, dpi)?;
-    crate::accore::atomic_write_bytes_raw(out_path, &bytes)
+    render_scene_png_file_checked(scene, out_path, width_in, height_in, dpi).map(|(p, _)| p)
 }

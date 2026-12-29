@@ -3,9 +3,10 @@
 #   1. <crate>/dist/cad-dxf-rs
 #   2. ~/.local/bin/cad-dxf-rs
 set -euo pipefail
+unset CDPATH
 
 export PATH="$HOME/.cargo/bin:$PATH"
-dir="$(cd "$(dirname "$0")" && pwd -P)"
+dir="$(cd -- "$(dirname "$0")" >/dev/null && pwd -P)"
 bin_name="cad-dxf-rs"
 
 if ! command -v cargo >/dev/null 2>&1; then

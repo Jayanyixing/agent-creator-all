@@ -65,6 +65,27 @@ def measure(opts):
     obj = resolve_view_layer_object(bpy.context.view_layer, opts.object)
     if not obj or obj.type != "MESH":
         raise ValueError("Specify one mesh in the active view layer")
+    divergent_modifiers = []
+    for modifier in obj.modifiers:
+        diff_vis = modifier.show_viewport != modifier.show_render
+        diff_levels = (
+            hasattr(modifier, "levels")
+            and hasattr(modifier, "render_levels")
+            and modifier.levels != modifier.render_levels
+        )
+        if diff_vis or diff_levels:
+            item = {
+                "name": modifier.name,
+                "type": modifier.type,
+                "show_viewport": modifier.show_viewport,
+                "show_render": modifier.show_render,
+            }
+            if hasattr(modifier, "levels"):
+                item["levels"] = modifier.levels
+            if hasattr(modifier, "render_levels"):
+                item["render_levels"] = modifier.render_levels
+            divergent_modifiers.append(item)
+    render_geometry_may_differ = bool(divergent_modifiers)
     evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
     if not evaluated.data.polygons:
         raise ValueError("Empty evaluated mesh")
@@ -90,11 +111,33 @@ def measure(opts):
     failures = {k: [row["angle_deg"] for row in valid if row["metrics"][k] > v]
                 for k, v in opts.limits.items()}
     missing = [row["angle_deg"] for row in rows if row["metrics"] is None]
-    accepted = (not missing and not any(failures.values())) if opts.limits else None
-    return {"ok": True, "pass": accepted, "object": opts.object, "space": "object_local",
-            "frame": bpy.context.scene.frame_current, "center": opts.center, "radii": opts.radii,
-            "limits": opts.limits, "peaks": peaks, "missing_deg": missing,
-            "exceeded_deg": failures, "sections": rows}
+    accepted = (
+        (not render_geometry_may_differ and not missing and not any(failures.values()))
+        if opts.limits
+        else None
+    )
+    out = {
+        "ok": True,
+        "pass": accepted,
+        "object": opts.object,
+        "space": "object_local",
+        "frame": bpy.context.scene.frame_current,
+        "center": opts.center,
+        "radii": opts.radii,
+        "limits": opts.limits,
+        "peaks": peaks,
+        "missing_deg": missing,
+        "exceeded_deg": failures,
+        "render_geometry_may_differ": render_geometry_may_differ,
+        "sections": rows,
+    }
+    if divergent_modifiers:
+        out["divergent_modifiers"] = divergent_modifiers
+        out["warning"] = (
+            "Viewport and render modifier settings differ; section pass withheld "
+            "because viewport evaluation may not match rendered geometry."
+        )
+    return out
 
 
 if __name__ == "__main__":

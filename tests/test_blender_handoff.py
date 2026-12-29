@@ -888,6 +888,56 @@ def _in_blender(root):
     with check.assertRaisesRegex(ValueError, "regular file"):
         addon_mod.sync(dir_addon, "ADDON_PROTOCOL_VERSION = 1\n", False, root / "r21_bk")
 
+    # R22 (M2/M3/M5):
+    # 1. M2: br.run(replace_scene=False, sun=None, info=False, output=None, save_blend=...) preserves artist settings!
+    bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
+    sc_live = bpy.context.scene
+    w_art = bpy.data.worlds.new("ArtistCustomWorld")
+    sc_live.world = w_art
+    sc_live.render.engine = "BLENDER_EEVEE"
+    sc_live.render.resolution_x = 1234
+    sc_live.render.resolution_y = 777
+    sc_live.eevee.taa_render_samples = 19
+    cam_d = bpy.data.cameras.new("ArtistCam")
+    cam_o = bpy.data.objects.new("ArtistCam", cam_d)
+    sc_live.collection.objects.link(cam_o)
+    sc_live.camera = cam_o
+    m_art = bpy.data.meshes.new("ArtistMesh")
+    o_art = bpy.data.objects.new("ArtistKeep", m_art)
+    sc_live.collection.objects.link(o_art)
+    r22_saved = root / "r22_preserved.blend"
+    br.run(tile, replace_scene=False, sun=None, info=False, output=None, save_blend=r22_saved)
+    check.assertEqual(sc_live.world.name, "ArtistCustomWorld")
+    check.assertEqual(sc_live.render.engine, "BLENDER_EEVEE")
+    check.assertEqual((sc_live.render.resolution_x, sc_live.render.resolution_y), (1234, 777))
+    check.assertEqual(sc_live.eevee.taa_render_samples, 19)
+    check.assertEqual(sc_live.camera.name, "ArtistCam")
+
+    # 2. M3: invalid width/bool/engine/malformed lights JSON fail BEFORE wiping or mutating artist live scene.
+    bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
+    o_guard = bpy.data.objects.new("ArtistGuard", bpy.data.meshes.new("ArtistGuardMesh"))
+    bpy.context.scene.collection.objects.link(o_guard)
+    bad_json_lights = root / "r22_bad_lights.json"
+    bad_json_lights.write_text("{not_valid_json", encoding="utf-8")
+    for kwargs in (
+        {"width": 1, "height": 32, "samples": 1, "output": root / "b1.png"},
+        {"width": 70000, "height": 32, "samples": 1, "output": root / "b2.png"},
+        {"width": True, "height": 32, "samples": 1, "output": root / "b3.png"},
+        {"engine": "INVALID", "width": 32, "height": 32, "samples": 1, "output": root / "b4.png"},
+        {"lights": bad_json_lights, "width": 32, "height": 32, "samples": 1, "output": root / "b5.png"},
+    ):
+        with check.assertRaises((ValueError, json.JSONDecodeError)):
+            br.run(tile, replace_scene=True, **kwargs)
+        check.assertEqual([o.name for o in bpy.context.scene.objects], ["ArtistGuard"])
+
+    # 3. M5: regular file at `<profile>/scripts` raises ValueError in both apply=False and apply=True.
+    reg_scripts_prof = prof_root / "5.3"
+    reg_scripts_prof.mkdir(parents=True)
+    (reg_scripts_prof / "scripts").write_text("NOT_A_DIR", encoding="utf-8")
+    for do_apply in (False, True):
+        with check.assertRaisesRegex(ValueError, "not a directory"):
+            addon_mod.sync(reg_scripts_prof / "scripts/addons/blender_mcp.py", "ADDON_PROTOCOL_VERSION = 1\n", do_apply, root / "r22_bk")
+
     print("HANDOFF_OK")
 
 

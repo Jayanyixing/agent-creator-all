@@ -341,3 +341,70 @@ STUB
             )
             self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn('源目录与目标重叠', proc.stderr)
+
+    def test_r22_apfs_case_nfd_ghost_dotdot_locked_parent_dash_and_cdpath(self):
+        import unicodedata
+        with tempfile.TemporaryDirectory() as td:
+            real_td = Path(td).resolve()
+            # 1. APFS case mismatch + NFD/NFC + nonexistent ghost/.. overlap must be refused without deleting repo!
+            for label, dir_name, env_name in [
+                ("case", "CodexCase", "codexcase"),
+                ("nfd", unicodedata.normalize("NFC", "café_codex"), unicodedata.normalize("NFD", "café_codex")),
+                ("ghost", "codex_ghost", "codex_ghost/ghost/.."),
+            ]:
+                base = real_td / label
+                repo_root = base / dir_name / "skills" / "agent-creator-mac"
+                inner_src = repo_root / "skills" / "agent-creator-mac"
+                inner_src.mkdir(parents=True, exist_ok=True)
+                (repo_root / ".git").mkdir(parents=True, exist_ok=True)
+                (repo_root / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+                shutil.copy2(ROOT / "install.sh", repo_root / "install.sh")
+                (repo_root / "SKILL.md").write_text("---\nname: agent-creator-mac\n---\n", encoding="utf-8")
+                (inner_src / "SKILL.md").write_text("---\nname: agent-creator-mac\n---\n", encoding="utf-8")
+                env = dict(os.environ, HOME=str(base / "home"), CODEX_HOME=str(base / env_name))
+                proc = subprocess.run(
+                    ["bash", str(repo_root / "install.sh"), "--client", "codex"],
+                    env=env, capture_output=True, text=True,
+                )
+                self.assertNotEqual(proc.returncode, 0, (label, proc.stdout, proc.stderr))
+                self.assertIn("源目录与目标重叠", proc.stderr, (label, proc.stderr))
+                self.assertTrue((repo_root / ".git" / "HEAD").is_file(), label)
+                self.assertTrue((repo_root / "install.sh").is_file(), label)
+
+            # 2. Locked parent (chmod 000) must fail closed (never rewrite to /sub/skills/...).
+            locked = real_td / "locked_parent"
+            (locked / "sub").mkdir(parents=True)
+            locked.chmod(0o000)
+            try:
+                env_lock = dict(os.environ, HOME=str(real_td / "h_lock"), CODEX_HOME=str(locked / "sub"))
+                p_lock = subprocess.run(
+                    ["bash", str(ROOT / "install.sh"), "--dry-run", "--client", "codex"],
+                    env=env_lock, capture_output=True, text=True,
+                )
+                self.assertNotEqual(p_lock.returncode, 0, p_lock.stdout + p_lock.stderr)
+                self.assertNotIn("/sub/skills", p_lock.stdout)
+            finally:
+                locked.chmod(0o755)
+
+            # 3. Leading-dash relative CODEX_HOME and exported CDPATH must not break or inject newlines.
+            work_c = real_td / "cwd_test"
+            (work_c / "-dash_home").mkdir(parents=True)
+            trap_cd = real_td / "cdpath_trap"
+            (trap_cd / "rel_codex").mkdir(parents=True)
+            env_dash = dict(os.environ, HOME=str(real_td / "h_dash"), CODEX_HOME="-dash_home", CDPATH=str(trap_cd))
+            p_dash = subprocess.run(
+                ["bash", str(ROOT / "install.sh"), "--dry-run", "--client", "codex"],
+                cwd=work_c, env=env_dash, capture_output=True, text=True,
+            )
+            self.assertEqual(p_dash.returncode, 0, p_dash.stdout + p_dash.stderr)
+            self.assertIn("-dash_home/skills/agent-creator-mac", p_dash.stdout)
+            self.assertNotIn("cdpath_trap", p_dash.stdout)
+
+            env_cdp = dict(os.environ, HOME=str(real_td / "h_cdp"), CODEX_HOME="rel_codex", CDPATH=str(trap_cd))
+            p_cdp = subprocess.run(
+                ["bash", str(ROOT / "install.sh"), "--dry-run", "--client", "codex"],
+                cwd=work_c, env=env_cdp, capture_output=True, text=True,
+            )
+            self.assertEqual(p_cdp.returncode, 0, p_cdp.stdout + p_cdp.stderr)
+            self.assertNotIn("cdpath_trap", p_cdp.stdout)
+            self.assertEqual(len(p_cdp.stdout.strip().splitlines()), 1, p_cdp.stdout)

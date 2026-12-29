@@ -324,7 +324,7 @@ def read_dxf(path):
             "ANSI_874": "cp874", "CP874": "cp874", "WINDOWS_874": "cp874", "TIS_620": "cp874",
             "ANSI_932": "cp932", "SHIFT_JIS": "cp932", "SJIS": "cp932", "CP932": "cp932",
             "ANSI_936": "gb18030", "GBK": "gb18030", "GB2312": "gb18030", "GB18030": "gb18030", "CP936": "gb18030",
-            "ANSI_949": "cp949", "CP949": "cp949", "KS_C_5601": "cp949",
+            "ANSI_949": "cp949", "CP949": "cp949", "KS_C_5601": "cp949", "EUC_KR": "cp949", "EUC-KR": "cp949",
             "ANSI_950": "big5", "BIG5": "big5", "CP950": "big5",
             "ANSI_1250": "cp1250", "ANSI_1251": "cp1251", "ANSI_1252": "cp1252",
             "ANSI_1253": "cp1253", "ANSI_1254": "cp1254", "ANSI_1255": "cp1255",

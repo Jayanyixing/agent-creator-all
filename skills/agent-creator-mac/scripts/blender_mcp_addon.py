@@ -40,6 +40,17 @@ def bundle():
 
 def destination(path):
     """Resolve links in the selected profile and find other profiles using this file."""
+    # Reject non-directory intermediate ancestors (e.g. `<profile>/scripts` is a regular file)
+    # before `Path.resolve()` / `exists()` swallow ENOTDIR.
+    for anc in reversed(path.parents):
+        try:
+            st = os.stat(anc)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise ValueError(f"Invalid add-on ancestor '{anc}': {exc}") from exc
+        if not os.path.isdir(anc):
+            raise ValueError(f"Add-on parent ancestor is not a directory: '{anc}'")
     try:
         resolved = path.resolve()
     except (OSError, RuntimeError) as exc:

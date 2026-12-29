@@ -600,6 +600,18 @@ mod tests {
         assert!(validate_png_bytes(&bad_crc).is_err());
         assert!(validate_png_bytes(&valid_png[..valid_png.len() - 12]).is_err());
         assert!(validate_jpeg_bytes(b"\xFF\xD8\xFF\xE0corrupt").is_err());
+        // R22 (M1 P1): 16384x16384 RGB JPEG header bomb (768 MiB decoded) must fail at read_info() before decode!
+        let sof0_bomb: &[u8] = &[
+            0xFF, 0xD8, // SOI
+            0xFF, 0xC0, 0x00, 0x11, // SOF0, length=17
+            0x08, // 8-bit precision
+            0x40, 0x00, // height = 16384
+            0x40, 0x00, // width = 16384
+            0x03, // 3 components (RGB/YCbCr)
+            0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00, 0xFF, 0xD9, // EOI
+        ];
+        let jb_err = validate_jpeg_bytes(sof0_bomb).unwrap_err();
+        assert!(jb_err.contains("128 MiB"), "{jb_err}");
     }
 
     #[test]

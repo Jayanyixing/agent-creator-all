@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 
 use crate::dxf::model::DxfLoadError;
 use crate::dxf::summary::load_cached;
-use crate::render::raster::render_scene_png_file;
+use crate::render::raster::render_scene_png_file_checked;
 use crate::render::scene::build_scene;
 use crate::render::svg::render_scene_svg_file;
 
@@ -114,14 +114,28 @@ fn preview_inner(
     }
 
     let doc = load_cached(src)?;
-    let scene = build_scene(&doc, &opts.layout, opts.mono).map_err(DxfLoadError::simple)?;
+    let mut scene = build_scene(&doc, &opts.layout, opts.mono).map_err(DxfLoadError::simple)?;
 
     let written = if ext == "svg" {
         render_scene_svg_file(&scene, &out_path, opts.stroke_px, opts.display_px)
             .map_err(DxfLoadError::simple)?
     } else {
-        render_scene_png_file(&scene, &out_path, opts.width_in, opts.height_in, opts.dpi)
-            .map_err(DxfLoadError::simple)?
+        let (path, raster_capped) = render_scene_png_file_checked(
+            &scene,
+            &out_path,
+            opts.width_in,
+            opts.height_in,
+            opts.dpi,
+        )
+        .map_err(DxfLoadError::simple)?;
+        if raster_capped {
+            scene.incomplete = true;
+            scene.warnings.push(
+                "PNG rasterization work/overdraw limit reached; remaining primitives omitted"
+                    .to_string(),
+            );
+        }
+        path
     };
 
     let bytes = fs::metadata(&written).map(|m| m.len()).map_err(|e| {

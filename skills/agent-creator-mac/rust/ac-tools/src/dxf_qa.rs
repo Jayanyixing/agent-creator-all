@@ -401,7 +401,7 @@ fn encoding_for_codepage(cp: &str) -> &'static Encoding {
         "ANSI_936" | "GBK" | "GB2312" | "GB18030" | "CP936" => encoding_rs::GB18030,
         "ANSI_950" | "BIG5" | "CP950" => encoding_rs::BIG5,
         "ANSI_932" | "SHIFT_JIS" | "SJIS" | "CP932" => encoding_rs::SHIFT_JIS,
-        "ANSI_949" | "CP949" | "KS_C_5601" => encoding_rs::EUC_KR,
+        "ANSI_949" | "CP949" | "KS_C_5601" | "EUC_KR" | "EUC-KR" => encoding_rs::EUC_KR,
         "ANSI_874" | "CP874" | "WINDOWS_874" | "TIS_620" => encoding_rs::WINDOWS_874,
         "ANSI_1250" | "CP1250" => encoding_rs::WINDOWS_1250,
         "ANSI_1251" | "CP1251" => encoding_rs::WINDOWS_1251,

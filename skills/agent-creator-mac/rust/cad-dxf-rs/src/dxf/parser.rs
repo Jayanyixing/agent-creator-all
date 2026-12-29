@@ -112,7 +112,7 @@ fn decode_dxf_bytes(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>, DxfLoadEr
             "ANSI_936" | "GB2312" | "GBK" | "GB18030" | "CP936" => encoding_rs::GB18030,
             "ANSI_950" | "BIG5" | "CP950" => encoding_rs::BIG5,
             "ANSI_932" | "SHIFT_JIS" | "CP932" => encoding_rs::SHIFT_JIS,
-            "ANSI_949" | "CP949" | "EUC_KR" => encoding_rs::EUC_KR,
+            "ANSI_949" | "CP949" | "EUC_KR" | "EUC-KR" | "KS_C_5601" => encoding_rs::EUC_KR,
             "ANSI_874" | "CP874" | "WINDOWS_874" | "TIS_620" => encoding_rs::WINDOWS_874,
             "" if std::str::from_utf8(raw).is_ok() => encoding_rs::UTF_8,
             _ => encoding_rs::Encoding::for_label(cp.replace("ANSI_", "windows-").as_bytes())
