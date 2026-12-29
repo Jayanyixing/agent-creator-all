@@ -536,3 +536,36 @@ STUB
                 capture_output=True, text=True,
             )
             self.assertEqual(p_td.returncode, 0, p_td.stdout + p_td.stderr)
+
+            # R25 (O1/O2):
+            # 1. Legacy migration with nonexistent APFS case-aliased backup_root vs $dst fails closed & preserves node_modules.
+            leg_home = real_td / "r25_leg_home"
+            leg_mod = leg_home / ".claude" / "skills" / "cad-creator-mac" / "mcp" / "photoshop" / "node_modules" / "pkg"
+            leg_mod.mkdir(parents=True)
+            (leg_home / ".claude" / "skills" / "cad-creator-mac" / "SKILL.md").write_text("---\nname: cad-creator-mac\n---\nOLD_LEG\n", encoding="utf-8")
+            (leg_mod / "index.js").write_text("ok\n", encoding="utf-8")
+            p_leg = subprocess.run(
+                ["bash", str(dash_parent / "-dash_repo" / "install.sh"), "--client", "claude"],
+                env=dict(os.environ, HOME=str(leg_home), XDG_STATE_HOME=str(leg_home / ".CLAUDE" / "skills")),
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(p_leg.returncode, 0, p_leg.stdout + p_leg.stderr)
+            self.assertIn("备份目录与源目录或目标目录重叠", p_leg.stderr)
+            self.assertTrue((leg_mod / "index.js").is_file())
+            self.assertFalse((leg_home / ".claude" / "skills" / "agent-creator-mac").exists())
+
+            # 2. Multi-client update with XDG_STATE_HOME overlapping client #2 (claude) fails in preflight BEFORE touching client #1 (codex) or #2.
+            mc_home = real_td / "r25_mc_home"
+            mc_codex = mc_home / ".codex" / "skills" / "agent-creator-mac"
+            mc_claude = mc_home / ".claude" / "skills" / "agent-creator-mac"
+            for d, tag in ((mc_codex, "CODEX_OLD"), (mc_claude, "CLAUDE_OLD")):
+                d.mkdir(parents=True)
+                (d / "SKILL.md").write_text(f"---\nname: agent-creator-mac\n---\n{tag}\n", encoding="utf-8")
+            p_mc = subprocess.run(
+                ["bash", str(dash_parent / "-dash_repo" / "install.sh")],
+                env=dict(os.environ, HOME=str(mc_home), XDG_STATE_HOME=str(mc_home / ".claude" / "skills")),
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(p_mc.returncode, 0, p_mc.stdout + p_mc.stderr)
+            self.assertIn("CODEX_OLD", (mc_codex / "SKILL.md").read_text(encoding="utf-8"))
+            self.assertFalse((mc_claude / "backups").exists())

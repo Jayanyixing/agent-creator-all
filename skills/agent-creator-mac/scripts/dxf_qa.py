@@ -444,6 +444,21 @@ def endpoint_xyz(point):
 I64_MAX = (1 << 63) - 1
 
 
+def _reject_surrogates(value):
+    if isinstance(value, str):
+        for ch in value:
+            if 0xD800 <= ord(ch) <= 0xDFFF:
+                raise ValueError("Invalid lone UTF-16 surrogate in JSON")
+    elif isinstance(value, list):
+        for item in value:
+            _reject_surrogates(item)
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            _reject_surrogates(k)
+            _reject_surrogates(v)
+    return value
+
+
 def unique_json_loads(raw_bytes):
     def _hook(pairs):
         obj = {}
@@ -452,7 +467,7 @@ def unique_json_loads(raw_bytes):
                 raise ValueError(f"Duplicate JSON key: {k!r}")
             obj[k] = v
         return obj
-    return json.loads(raw_bytes, object_pairs_hook=_hook)
+    return _reject_surrogates(json.loads(raw_bytes, object_pairs_hook=_hook))
 
 
 def run_rules(doc, contract, findings):

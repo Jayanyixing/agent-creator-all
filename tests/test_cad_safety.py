@@ -1649,3 +1649,44 @@ raise ValueError('drawing failed')
         sum_nm = json.loads(subprocess.run([str(CAD_DXF_BIN), "summary", str(no_m330)], capture_output=True, text=True, check=True).stdout)
         self.assertEqual(sum_nm["total_entities"], 1, sum_nm)
         self.assertEqual(sum_nm["layouts"][0]["entity_count"], 0, sum_nm)
+
+        # R25 (C1 P1): LAYOUT with null handle 330=0 (Model & Layout1) and unlinked PaperSpace without 340
+        # must still resolve via BLOCK_RECORD so Model/Layout1 entities are neither stolen nor blanked.
+        null_330 = self.root / "r25_layout_null_330.dxf"
+        null_330.write_text(
+            "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n"
+            "0\nBLOCK_RECORD\n5\n1F\n2\n*Model_Space\n340\n20\n"
+            "0\nBLOCK_RECORD\n5\n1B\n2\n*Paper_Space\n340\n21\n0\nENDTAB\n0\nENDSEC\n"
+            "0\nSECTION\n2\nENTITIES\n"
+            "0\nLINE\n5\n100\n330\n1F\n67\n1\n8\n0\n10\n0\n20\n0\n11\n100\n21\n0\n"
+            "0\nLINE\n5\n101\n330\n1B\n67\n1\n8\n0\n10\n0\n20\n0\n11\n50\n21\n50\n"
+            "0\nENDSEC\n0\nSECTION\n2\nOBJECTS\n"
+            "0\nLAYOUT\n5\n20\n100\nAcDbLayout\n1\nModel\n71\n0\n330\n0\n"
+            "0\nLAYOUT\n5\n21\n100\nAcDbLayout\n1\nLayout1\n71\n1\n330\n0\n"
+            "0\nENDSEC\n0\nEOF\n",
+            encoding="utf-8",
+        )
+        sum_n330 = json.loads(subprocess.run([str(CAD_DXF_BIN), "summary", str(null_330)], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(sum_n330["total_entities"], 1, sum_n330)
+        self.assertEqual(sum_n330["layouts"][0]["entity_count"], 1, sum_n330)
+        n330_svg = self.root / "r25_n330_l1.svg"
+        subprocess.run([str(CAD_DXF_BIN), "preview", str(null_330), str(n330_svg), "--layout", "Layout1"], capture_output=True, text=True, check=True)
+        self.assertIn("<path ", n330_svg.read_text(encoding="utf-8"))
+
+        unlinked_ps = self.root / "r25_unlinked_ps.dxf"
+        unlinked_ps.write_text(
+            "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n"
+            "0\nBLOCK_RECORD\n5\n1F\n2\n*Model_Space\n"
+            "0\nBLOCK_RECORD\n5\n1B\n2\n*Paper_Space\n0\nENDTAB\n0\nENDSEC\n"
+            "0\nSECTION\n2\nENTITIES\n"
+            "0\nLINE\n5\n100\n330\n1F\n8\n0\n10\n0\n20\n0\n11\n100\n21\n0\n"
+            "0\nLINE\n5\n101\n330\n1B\n67\n1\n8\n0\n10\n0\n20\n0\n11\n50\n21\n50\n"
+            "0\nENDSEC\n0\nSECTION\n2\nOBJECTS\n"
+            "0\nLAYOUT\n5\n20\n100\nAcDbLayout\n1\nModel\n71\n0\n"
+            "0\nLAYOUT\n5\n21\n100\nAcDbLayout\n1\nLayout1\n71\n1\n"
+            "0\nENDSEC\n0\nEOF\n",
+            encoding="utf-8",
+        )
+        sum_ups = json.loads(subprocess.run([str(CAD_DXF_BIN), "summary", str(unlinked_ps)], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(sum_ups["total_entities"], 1, sum_ups)
+        self.assertEqual(sum_ups["layouts"][0]["entity_count"], 1, sum_ups)

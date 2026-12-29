@@ -171,9 +171,11 @@ def audit_object(obj, depsgraph):
     evaluated = obj.evaluated_get(depsgraph)
     matrix = object_world_matrix(obj, depsgraph)
     scene_render = depsgraph.scene.render
+    is_cycles = scene_render.engine == "CYCLES"
     use_simplify = bool(getattr(scene_render, "use_simplify", False))
     simp_vp = getattr(scene_render, "simplify_subdivision", None)
     simp_ren = getattr(scene_render, "simplify_subdivision_render", None)
+    last_render_mod = next((m for m in reversed(obj.modifiers) if m.show_render), None)
     modifiers = []
     for modifier in obj.modifiers:
         item = {"name": modifier.name, "type": modifier.type,
@@ -198,8 +200,17 @@ def audit_object(obj, depsgraph):
             and "resolution" in item
             and item["viewport_resolution"] != item["resolution"]
         )
+        adaptive = (
+            is_cycles
+            and modifier.type == "SUBSURF"
+            and modifier.show_render
+            and bool(getattr(modifier, "use_adaptive_subdivision", False))
+            and modifier == last_render_mod
+        )
+        if adaptive:
+            item["use_adaptive_subdivision"] = True
         item["viewport_render_divergence"] = (
-            modifier.show_viewport != modifier.show_render or diff_levels or diff_steps or diff_ocean
+            modifier.show_viewport != modifier.show_render or diff_levels or diff_steps or diff_ocean or adaptive
         )
         modifiers.append(item)
     data = getattr(obj, "data", None)

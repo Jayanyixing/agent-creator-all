@@ -811,6 +811,11 @@ def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False
     pre_preserve_append = live and not replace_scene and pre_flags <= {"--save-blend", "--allow-in-place", "--cameras", "--lights", "--no-sky"} | pre_sky_flags
     if not args.info and not pre_preserve_append:
         _prevalidate_camera_and_resolution(bpy, args, src, ext, live, replace_scene, incoming_cameras)
+    if live and not replace_scene and not args.info and src is not None:
+        # Check live scene textures & linked libraries BEFORE importing `src` so a conflict
+        # never pollutes the artist's open Blender session.
+        _check_external_images(bpy, bpy.context.scene, args.output)
+        _check_save_blend_libraries(bpy, args.save_blend)
     if live and src and args.info:
         # Inspect external files in their own process, without touching the artist's session.
         proc = subprocess.run(_blender_command(bpy.app.binary_path, [str(src), "--info"]),
@@ -889,6 +894,8 @@ def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False
     if need_bird and bounds[0] is None and not args.output:
         bounds = _scene_bounds(bpy, sc, Vector, include_hidden=False, framing=True)
     bounds_min, bounds_max = bounds
+    if need_bird and bounds_min is None:
+        raise ValueError("Bird's-eye framing requires geometry bounds")
     # Auto-detected OBJ sunlight belongs to a fresh import. Picking a camera
     # or rendering an append must not replace the artist's existing world.
     preserve_world = is_blend or (live and not replace_scene)
@@ -1077,8 +1084,8 @@ def _load_cameras(bpy, sc, cams_path: Path, Matrix, Vector):
         sc.collection.objects.link(cam)
         _look_at(
             cam,
-            Vector(eye_v) / 1000.0,
-            Vector(tgt_v) / 1000.0,
+            Vector((eye_v[0] / 1000.0, eye_v[1] / 1000.0, eye_v[2] / 1000.0)),
+            Vector((tgt_v[0] / 1000.0, tgt_v[1] / 1000.0, tgt_v[2] / 1000.0)),
             Vector(up_v),
             Matrix,
             Vector,

@@ -3657,7 +3657,9 @@ fn build_layout_object(rec: &[Tag<'_>]) -> Option<LayoutObject> {
                     taborder = v;
                 }
             }
-            330 if subclass == "AcDbLayout" => block_record_handle = vt.to_string(),
+            330 if subclass == "AcDbLayout" && !vt.is_empty() && vt != "0" => {
+                block_record_handle = vt.to_string();
+            }
             _ => {}
         }
     }

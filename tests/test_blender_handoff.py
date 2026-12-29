@@ -993,6 +993,36 @@ def _in_blender(root):
         check.assertEqual([o.name for o in bpy.context.scene.objects], ["R23Guard"])
         check.assertEqual(bpy.context.scene.world.name, "R23ArtistWorld")
 
+    # R25 (M1/M3):
+    # 1. Millimeter camera coords in (3.4e38, 3.4e41] divide in float64 before Vector() so pose succeeds cleanly.
+    mm_big_cams = root / "r25_mm_big.json"
+    mm_big_cams.write_text(json.dumps([{"name": "HugeMM", "eye": [1e39, 0.0, 0.0], "target": [1e39, 1000.0, 0.0], "up": [0.0, 0.0, 1.0], "fov": 38.0}]), encoding="utf-8")
+    br.run(tile, replace_scene=True, cameras=mm_big_cams, camera="HugeMM", engine="BLENDER_EEVEE", samples=1, width=32, height=32, output=root / "r25_mm.png")
+    check.assertTrue((root / "r25_mm.png").is_file())
+
+    # 2. Live-append texture conflict fails BEFORE importing extra OBJ; empty live scene birdseye fails BEFORE mutating render settings.
+    bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
+    sc_r25 = bpy.context.scene
+    sc_r25.render.engine = "BLENDER_EEVEE"
+    sc_r25.render.resolution_x = 1234
+    with check.assertRaisesRegex(ValueError, "geometry bounds"):
+        br.run(None, replace_scene=False, engine="CYCLES", samples=16, width=64, output=root / "r25_empty.png")
+    check.assertEqual(sc_r25.render.engine, "BLENDER_EEVEE")
+    check.assertEqual(sc_r25.render.resolution_x, 1234)
+    bpy.ops.mesh.primitive_cube_add(size=1)
+    c_r25 = bpy.context.active_object
+    c_r25.name = "R25Artist"
+    m_r25 = bpy.data.materials.new("R25Mat")
+    m_r25.use_nodes = True
+    n_tex = m_r25.node_tree.nodes.new("ShaderNodeTexImage")
+    live_tex = root / "r25_live_tex.png"
+    shutil.copyfile(texture, live_tex)
+    n_tex.image = bpy.data.images.load(str(live_tex))
+    c_r25.data.materials.append(m_r25)
+    with check.assertRaisesRegex(ValueError, "external image"):
+        br.run(tile, replace_scene=False, output=live_tex, engine="BLENDER_EEVEE", samples=1, width=32)
+    check.assertEqual([o.name for o in bpy.context.scene.objects], ["R25Artist"])
+
     print("HANDOFF_OK")
 
 

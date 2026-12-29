@@ -390,7 +390,7 @@ impl DxfDoc {
         if let Some(ds) = self.dimstyles.get(&name.to_lowercase()) {
             return Ok(ds.clone());
         }
-        if name.is_empty() || name.eq_ignore_ascii_case("STANDARD") {
+        if name.eq_ignore_ascii_case("STANDARD") {
             return Ok(DimStyle::default());
         }
         Err(format!("Undefined DIMSTYLE '{name}'"))

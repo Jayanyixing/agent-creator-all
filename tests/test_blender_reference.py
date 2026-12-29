@@ -499,6 +499,26 @@ def _in_blender(root):
     rep_cv0 = probe["run"](dict(out=root / "r24_cv0", render=False, objects=["R24Curve"]))
     check.assertFalse(rep_cv0["objects"][0]["render_geometry_may_differ"], rep_cv0)
 
+    # 14. R25 (M2 P1): Cycles SUBSURF use_adaptive_subdivision=True (last render-active modifier) must be caught
+    #     by both scene_probe.py and section_probe.py, while EEVEE or non-last modifier reports False.
+    bpy.ops.mesh.primitive_cube_add(size=2.0, location=(0, 0, 0))
+    adapt_obj = bpy.context.active_object
+    adapt_obj.name = "R25AdaptBox"
+    m_ad = adapt_obj.modifiers.new("AdaptSub", "SUBSURF")
+    m_ad.levels = 0
+    m_ad.render_levels = 0
+    if hasattr(m_ad, "use_adaptive_subdivision"):
+        m_ad.use_adaptive_subdivision = True
+        sc_r23.render.engine = "CYCLES"
+        rep_ad = probe["run"](dict(out=root / "r25_ad", render=False, objects=["R25AdaptBox"]))
+        check.assertTrue(rep_ad["objects"][0]["render_geometry_may_differ"], rep_ad)
+        sec_ad = sec_mod["measure"](sec_mod["parse"](["--object", "R25AdaptBox", "--center", "0", "0", "--radii", "0.1", "0.4", "0.8", "--samples", "8", "--max-rise", "0.05"]))
+        check.assertTrue(sec_ad["render_geometry_may_differ"], sec_ad)
+        check.assertFalse(sec_ad["pass"], sec_ad)
+        sc_r23.render.engine = "BLENDER_EEVEE"
+        rep_ad_eevee = probe["run"](dict(out=root / "r25_ad_eevee", render=False, objects=["R25AdaptBox"]))
+        check.assertFalse(rep_ad_eevee["objects"][0]["render_geometry_may_differ"], rep_ad_eevee)
+
     print("PROBE_OK")
 
 

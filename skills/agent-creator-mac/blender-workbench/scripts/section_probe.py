@@ -66,9 +66,11 @@ def measure(opts):
     if not obj or obj.type != "MESH":
         raise ValueError("Specify one mesh in the active view layer")
     scene_render = bpy.context.scene.render
+    is_cycles = scene_render.engine == "CYCLES"
     use_simplify = bool(getattr(scene_render, "use_simplify", False))
     simp_vp = getattr(scene_render, "simplify_subdivision", None)
     simp_ren = getattr(scene_render, "simplify_subdivision_render", None)
+    last_render_mod = next((m for m in reversed(obj.modifiers) if m.show_render), None)
     divergent_modifiers = []
     for modifier in obj.modifiers:
         diff_vis = modifier.show_viewport != modifier.show_render
@@ -86,7 +88,14 @@ def measure(opts):
             diff_steps = modifier.steps != modifier.render_steps
         if both_active and hasattr(modifier, "viewport_resolution") and hasattr(modifier, "resolution"):
             diff_ocean = modifier.viewport_resolution != modifier.resolution
-        if diff_vis or diff_levels or diff_steps or diff_ocean:
+        adaptive = (
+            is_cycles
+            and modifier.type == "SUBSURF"
+            and modifier.show_render
+            and bool(getattr(modifier, "use_adaptive_subdivision", False))
+            and modifier == last_render_mod
+        )
+        if diff_vis or diff_levels or diff_steps or diff_ocean or adaptive:
             item = {
                 "name": modifier.name,
                 "type": modifier.type,
@@ -108,6 +117,8 @@ def measure(opts):
                 item["viewport_resolution"] = modifier.viewport_resolution
             if hasattr(modifier, "resolution"):
                 item["resolution"] = modifier.resolution
+            if adaptive:
+                item["use_adaptive_subdivision"] = True
             divergent_modifiers.append(item)
     render_geometry_may_differ = bool(divergent_modifiers)
     evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())

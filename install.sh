@@ -150,12 +150,46 @@ inode_key() {
   stat -L -f '%d:%i' "$1" 2>/dev/null || return 1
 }
 
+normalize_tail() {
+  local s="$1"
+  if command -v iconv >/dev/null 2>&1; then
+    s="$(printf '%s' "$s" | iconv -f UTF-8-MAC -t UTF-8 2>/dev/null || printf '%s' "$s")"
+  fi
+  printf '%s' "$s" | LC_ALL=en_US.UTF-8 tr '[:upper:]' '[:lower:]' 2>/dev/null \
+    || printf '%s' "$s" | LC_ALL=C tr 'A-Z' 'a-z'
+}
+
+target_identity_key() {
+  local cur="$1" tail="" key=""
+  while :; do
+    key="$(inode_key "$cur" || true)"
+    if [ -n "$key" ]; then
+      printf '%s|%s\n' "$key" "$(normalize_tail "$tail")"
+      return 0
+    fi
+    [ "$cur" != "/" ] || break
+    tail="/${cur##*/}${tail}"
+    cur="${cur%/*}"
+    [ -n "$cur" ] || cur="/"
+  done
+  printf 'path|%s\n' "$(normalize_tail "$1")"
+}
+
 paths_overlap() {
-  local a="$1" b="$2" key_a="" key_b="" cur="" cur_key=""
+  local a="$1" b="$2" id_a="" id_b="" key_a="" tail_a="" key_b="" tail_b="" cur="" cur_key=""
   case "$a/" in "$b/"*) return 0 ;; esac
   case "$b/" in "$a/"*) return 0 ;; esac
-  # Compare physical (dev, ino) across existing ancestors to catch APFS case
-  # and Unicode NFD/NFC aliases that differ as raw byte strings.
+  # Compare deepest existing physical ancestor + normalized tail to catch APFS
+  # case and Unicode NFC/NFD overlap even when neither target path exists yet.
+  id_a="$(target_identity_key "$a")"
+  id_b="$(target_identity_key "$b")"
+  key_a="${id_a%%|*}"; tail_a="${id_a#*|}"
+  key_b="${id_b%%|*}"; tail_b="${id_b#*|}"
+  if [ -n "$key_a" ] && [ "$key_a" != "path" ] && [ "$key_a" = "$key_b" ]; then
+    case "${tail_a}/" in "${tail_b}/"*) return 0 ;; esac
+    case "${tail_b}/" in "${tail_a}/"*) return 0 ;; esac
+  fi
+  # Compare physical (dev, ino) across existing ancestors when one path exists.
   key_a="$(inode_key "$a" || true)"
   key_b="$(inode_key "$b" || true)"
   if [ -n "$key_b" ]; then
@@ -181,31 +215,9 @@ paths_overlap() {
   return 1
 }
 
-normalize_tail() {
-  local s="$1"
-  if command -v iconv >/dev/null 2>&1; then
-    s="$(printf '%s' "$s" | iconv -f UTF-8-MAC -t UTF-8 2>/dev/null || printf '%s' "$s")"
-  fi
-  printf '%s' "$s" | LC_ALL=C tr 'A-Z' 'a-z'
-}
-
-target_identity_key() {
-  local cur="$1" tail="" key=""
-  while :; do
-    key="$(inode_key "$cur" || true)"
-    if [ -n "$key" ]; then
-      printf '%s|%s\n' "$key" "$(normalize_tail "$tail")"
-      return 0
-    fi
-    [ "$cur" != "/" ] || break
-    tail="/${cur##*/}${tail}"
-    cur="${cur%/*}"
-    [ -n "$cur" ] || cur="/"
-  done
-  printf 'path|%s\n' "$(normalize_tail "$1")"
-}
-
-synced=0
+# Phase 1: Preflight and deduplicate all selected clients before modifying any files.
+plan_count=0
+need_backup=0
 seen_dsts=""
 for client in ${requested:-$all_clients}; do
   raw_root="$(skills_root "$client")"
@@ -267,6 +279,48 @@ ${dst}"
     if [ "$dry_run" = 0 ]; then echo "[$client] 未安装，跳过"; fi
     continue
   fi
+  if [ -d "$previous" ]; then
+    need_backup=1
+  fi
+  plan_clients[$plan_count]="$client"
+  plan_dsts[$plan_count]="$dst"
+  plan_legacies[$plan_count]="$legacy"
+  plan_previous[$plan_count]="$previous"
+  plan_count=$((plan_count + 1))
+done
+
+if [ "$dry_run" = 0 ] && [ "$need_backup" = 1 ]; then
+  if ! backup_base="$(canonicalize_prefix "$raw_backup_base")"; then
+    echo "无法解析备份目录（权限不足或路径无效）：$raw_backup_base" >&2
+    exit 1
+  fi
+  backup_root="$backup_base/$skill/backups/$backup_stamp"
+  if paths_overlap "$backup_root" "$src"; then
+    echo "备份目录与源目录或目标目录重叠，未覆盖：$backup_root" >&2
+    exit 1
+  fi
+  i=0
+  while [ "$i" -lt "$plan_count" ]; do
+    p_client="${plan_clients[$i]}"
+    for protected in "${plan_dsts[$i]}" "${plan_previous[$i]}"; do
+      if paths_overlap "$backup_root" "$protected"; then
+        echo "[$p_client] 备份目录与源目录或目标目录重叠，未覆盖：$backup_root" >&2
+        exit 1
+      fi
+    done
+    i=$((i + 1))
+  done
+fi
+
+# Phase 2: Execute dry-run diff or backup + sync across all preflighted clients.
+synced=0
+i=0
+while [ "$i" -lt "$plan_count" ]; do
+  client="${plan_clients[$i]}"
+  dst="${plan_dsts[$i]}"
+  legacy="${plan_legacies[$i]}"
+  previous="${plan_previous[$i]}"
+  i=$((i + 1))
 
   if [ "$dry_run" = 1 ]; then
     if [ "$previous" != "$dst" ]; then
@@ -296,19 +350,6 @@ ${dst}"
   old_fp_cad_dxf=""
   old_fp_photoshop=""
   if [ -d "$previous" ]; then
-    if [ -z "$backup_root" ]; then
-      if ! backup_base="$(canonicalize_prefix "$raw_backup_base")"; then
-        echo "[$client] 无法解析备份目录（权限不足或路径无效）：$raw_backup_base" >&2
-        exit 1
-      fi
-      backup_root="$backup_base/$skill/backups/$backup_stamp"
-    fi
-    for protected in "$src" "$dst" "$previous"; do
-      if paths_overlap "$backup_root" "$protected"; then
-        echo "[$client] 备份目录与源目录或目标目录重叠，未覆盖：$backup_root" >&2
-        exit 1
-      fi
-    done
     backup="$backup_root/$client/$(basename -- "$previous")"
     mkdir -p -- "$backup"
     rsync -a "${excludes[@]}" "$previous/" "$backup/"

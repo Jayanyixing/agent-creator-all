@@ -607,36 +607,71 @@ impl DxfDocument {
         let mut sorted: Vec<&LayoutObject> = self.layouts.iter().collect();
         sorted.sort_by_key(|l| l.taborder);
 
-        let mut out = Vec::with_capacity(sorted.len());
-        for ly in sorted {
-            let resolved_br_handle = if !ly.block_record_handle.is_empty() {
-                ly.block_record_handle.clone()
-            } else {
-                let by_layout_ref = (!ly.handle.is_empty())
-                    .then(|| {
-                        self.block_records
-                            .iter()
-                            .find(|br| br.layout_handle.eq_ignore_ascii_case(&ly.handle))
-                            .map(|br| br.handle.clone())
-                    })
-                    .flatten();
-                by_layout_ref
-                    .or_else(|| {
-                        if ly.name.eq_ignore_ascii_case("Model") {
+        // First pass: resolve every layout whose 330 handle exists in BLOCK_RECORD,
+        // or whose handle is referenced by a BLOCK_RECORD's 340 layout_handle, or Model -> *Model_Space.
+        let mut resolved_handles: Vec<String> = Vec::with_capacity(sorted.len());
+        let mut claimed: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for ly in &sorted {
+            let direct = (!ly.block_record_handle.is_empty() && ly.block_record_handle != "0")
+                .then(|| ly.block_record_handle.to_ascii_uppercase())
+                .filter(|k| br_by_handle.contains_key(k))
+                .map(|_| ly.block_record_handle.clone());
+            let resolved = direct
+                .or_else(|| {
+                    (!ly.handle.is_empty() && ly.handle != "0")
+                        .then(|| {
                             self.block_records
                                 .iter()
-                                .find(|br| br.name.eq_ignore_ascii_case("*Model_Space"))
+                                .find(|br| br.layout_handle.eq_ignore_ascii_case(&ly.handle))
                                 .map(|br| br.handle.clone())
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or_default()
-            };
+                        })
+                        .flatten()
+                })
+                .or_else(|| {
+                    if ly.name.eq_ignore_ascii_case("Model") {
+                        self.block_records
+                            .iter()
+                            .find(|br| br.name.eq_ignore_ascii_case("*Model_Space"))
+                            .map(|br| br.handle.clone())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default();
+            if !resolved.is_empty() {
+                claimed.insert(resolved.to_ascii_uppercase());
+            }
+            resolved_handles.push(resolved);
+        }
+
+        // Second pass: if a PaperSpace layout still has no linked BLOCK_RECORD and `*Paper_Space`
+        // is unclaimed, bind the first unresolved PaperSpace layout to `*Paper_Space`.
+        let active_ps_br = self
+            .block_records
+            .iter()
+            .find(|br| br.name.eq_ignore_ascii_case("*Paper_Space"));
+        let mut ps_fallback_used =
+            active_ps_br.is_some_and(|br| claimed.contains(&br.handle.to_ascii_uppercase()));
+
+        let mut out = Vec::with_capacity(sorted.len());
+        for (ly, mut resolved_br_handle) in sorted.into_iter().zip(resolved_handles) {
+            let mut fallback_block_name: Option<String> = None;
+            if resolved_br_handle.is_empty()
+                && !ly.name.eq_ignore_ascii_case("Model")
+                && !ps_fallback_used
+            {
+                ps_fallback_used = true;
+                if let Some(br) = active_ps_br {
+                    resolved_br_handle = br.handle.clone();
+                } else {
+                    fallback_block_name = Some("*Paper_Space".to_string());
+                }
+            }
             let br_key = resolved_br_handle.to_ascii_uppercase();
             let block_name = br_by_handle
                 .get(&br_key)
                 .map(|br| br.name.clone())
+                .or(fallback_block_name)
                 .unwrap_or_else(|| {
                     if ly.name.eq_ignore_ascii_case("Model") {
                         "*Model_Space".to_string()
@@ -673,6 +708,13 @@ impl DxfDocument {
             .iter()
             .find(|(n, _, _, _)| n.eq_ignore_ascii_case("Model"))
             .map(|(_, br, _, _)| br.clone())
+            .filter(|h| !h.is_empty())
+            .or_else(|| {
+                self.block_records
+                    .iter()
+                    .find(|br| br.name.eq_ignore_ascii_case("*Model_Space"))
+                    .map(|br| br.handle.clone())
+            })
             .unwrap_or_default();
         let paperspace_brs: std::collections::HashSet<String> = layouts
             .iter()

@@ -808,6 +808,24 @@ class NativeDxfQaTest(unittest.TestCase):
                 self.assertEqual(res_sur["findings"][0]["actual"], "X\\U+D800Y", (disable, res_sur))
                 self.cli("pending", "check", sur_dxf, "--rules", dim_rules)
 
+        # R25 (C2 & C3 P2): explicit empty DIMSTYLE (`3\n\n`) and lone surrogate in rules.json are BOTH pending (rc=2) with valid JSON.
+        empty_ds_dxf = self.root / "r25_empty_dimstyle.dxf"
+        empty_ds_dxf.write_text(
+            "  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1027\n  9\n$INSUNITS\n 70\n4\n  0\nENDSEC\n"
+            "  0\nSECTION\n  2\nTABLES\n  0\nTABLE\n  2\nDIMSTYLE\n"
+            "  0\nDIMSTYLE\n  2\nSTANDARD\n144\n2.0\n170\n0\n277\n2\n  0\nENDTAB\n  0\nENDSEC\n"
+            "  0\nSECTION\n  2\nENTITIES\n"
+            "  0\nDIMENSION\n  5\n201\n  8\n0\n  3\n\n 70\n0\n  1\n3000\n 13\n0\n 23\n0\n 33\n0\n 14\n3000\n 24\n0\n 34\n0\n"
+            "  0\nENDSEC\n  0\nEOF\n",
+            encoding="utf-8",
+        )
+        sur_json_rules = self.root / "r25_sur_json_rules.json"
+        sur_json_rules.write_bytes(b'{"units": 4, "checks": [{"kind": "text", "handle": "100", "expected": "\\ud800"}]}')
+        for disable in ("0", "1"):
+            with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                self.cli("pending", "check", empty_ds_dxf, "--rules", dim_rules)
+                self.cli("pending", "check", sur_dxf, "--rules", sur_json_rules)
+
         for disable in ("0", "1"):
             with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
                 self.cli("pending", "check", f"{gb_dxf}/", "--rules", gb_rules)
