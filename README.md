@@ -9,7 +9,7 @@
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon-000000?logo=apple)](https://github.com/Jayanyixing/agent-creator-mac)
 [![Rust](https://img.shields.io/badge/Core%20Engines-4%20Native%20Rust%20Binaries-DEA584?logo=rust)](#四大-mcp-引擎矩阵)
 [![Clients](https://img.shields.io/badge/Clients-Codex%20%7C%20Antigravity%20%7C%20Claude%20Code%20%7C%20Gemini%20CLI%20%7C%20Hermes-2563EB)](#快速安装与同步)
-[![Visibility](https://img.shields.io/badge/Repository-Private-DC2626)](#测试与许可说明)
+[![License: MIT](https://img.shields.io/badge/License-MIT-16A34A)](LICENSE)
 
 [核心能力](#四大-mcp-引擎矩阵) · [工作流路由](#任务路由速查) · [快速安装](#快速安装与同步) · [MCP 配置](#mcp-组件启用指南) · [交付与验收](#自动化验收与交付工具) · [仓库结构](#仓库结构)
 
@@ -232,9 +232,10 @@ CARGO_BUILD_JOBS=2 python3 -B -m unittest discover -s tests -v
 
 安装了 Cargo 后，该命令按当前检出构建并测试四个 Rust 工程，使用锁定依赖。离线测试可设置 `CARGO_NET_OFFLINE=true`。检查每个跳过项，模拟桥接不代表真实桌面已验收。详见[测试说明](tests/smoke-test.md)。
 
-- 本仓库为 **私有（Private / 闭源）工程套件**，针对 macOS Apple Silicon + Rust + 本机 `SketchUpAPI.framework` 深度定制，不做无 Rust 兼容回退。
+- 本仓库基于 **[MIT License](LICENSE)** 开源，针对 macOS Apple Silicon 与本地 Rust 工具链深度定制（需安装 Cargo/Rust 本地编译）。
+- **宿主软件与第三方 SDK 声明**：本仓库**不包含**任何 Trimble、Autodesk 或 Adobe 的专有 SDK、头文件或预编译二进制。无头 SketchUp 引擎仅在运行期动态加载用户本机合法安装的 `SketchUpAPI.framework`，AutoCAD CRX 桌面桥仅在用户本机编译期链接其已安装的 AutoCAD for Mac 框架。
 - 致谢与上游开源组件：
   - AutoCAD MCP 基于 [id0o0bi/autocad-mcp](https://github.com/id0o0bi/autocad-mcp)（MIT）深度重构为 macOS 三引擎 + 原生 CRX 桌面桥；
-  - SketchUp 桌面实时桥对接 [2ez4gcx/sketchup-mcp](https://github.com/2ez4gcx/sketchup-mcp)（MIT），无头引擎动态调用本机已安装的 Trimble `SketchUpAPI.framework`；
+  - SketchUp 桌面实时桥与随附插件/漫游资产基于 [2ez4gcx/sketchup-mcp](https://github.com/2ez4gcx/sketchup-mcp)（MIT）与 [three.js](skills/agent-creator-mac/mcp/sketchup/assets/webwalk/LICENSES.txt)（MIT），无头引擎动态调用本机已安装的 Trimble `SketchUpAPI.framework`；
   - Blender 子技能与参考库沿用 [EL4CTEO/blender-skills v2.0.0](https://github.com/EL4CTEO/blender-skills/releases/tag/v2.0.0)（MIT）、[arjun988/blender-skills](https://github.com/arjun988/blender-skills)（MIT）与 [1Pio/blender-workbench](https://github.com/1Pio/blender-workbench)（MIT）。
 - 冒烟测试记录见 [tests/smoke-test.md](tests/smoke-test.md)。
