@@ -89,7 +89,8 @@ from pathlib import Path
 script = Path(sys.argv[sys.argv.index("/s") + 1]).read_text(encoding="utf-8")
 target = re.search(r'"_.SAVEAS" "[^"]+" "([^"]+)"', script)
 if target:
-    Path(target[1]).write_bytes(b"AC1032fake dwg")
+    payload = os.environ.get("FAKE_DWG_PAYLOAD", "AC1032fake dwg").encode("latin1")
+    Path(target[1]).write_bytes(payload)
 readback = {readback!r}
 if "/readonly" in sys.argv:
     readback = readback.replace("TOTAL=1", "TOTAL=" + os.environ.get("FAKE_DWG_TOTAL", "1"))
@@ -152,6 +153,59 @@ class CommandLineTest(unittest.TestCase):
         code, report = self.cli(self.src, self.dst, "--no-verify")
         self.assertEqual((code, report["status"], report["verified"]), (0, "ok", False))
         self.assertEqual(self.dst.read_bytes(), b"AC1032fake dwg")
+
+    def test_version_mismatch_and_truncated_header_keep_previous_dwg(self):
+        # 1. Requested --version 2000 (AC1015), but console writes AC1032 with matching readback!
+        code, report = self.cli(
+            self.src,
+            self.dst,
+            "--version",
+            "2000",
+            FAKE_DWG_PAYLOAD="AC1032fake dwg",
+        )
+        self.assertEqual((code, report["status"]), (1, "failed"))
+        self.assertEqual(report["requested_version"], "2000")
+        self.assertEqual(report["expected_magic"], "AC1015")
+        self.assertEqual(report["actual_magic"], "AC1032")
+        self.assertIn("AC1015", report["reason"])
+        self.assertIn("AC1032", report["reason"])
+        self.assertEqual(self.dst.read_bytes(), b"previous delivery")
+
+        # 2. Truncated < 6 byte header -> failed (exit 1), existing .dwg untouched!
+        code, report = self.cli(
+            self.src,
+            self.dst,
+            "--version",
+            "2018",
+            FAKE_DWG_PAYLOAD="AC10",
+        )
+        self.assertEqual((code, report["status"]), (1, "failed"))
+        self.assertEqual(report["requested_version"], "2018")
+        self.assertEqual(report["expected_magic"], "AC1032")
+        self.assertEqual(report["actual_magic"], "AC10")
+        self.assertEqual(self.dst.read_bytes(), b"previous delivery")
+
+        # 3. Non-AC10xx 6-byte header -> failed (exit 1), existing .dwg untouched!
+        code, report = self.cli(
+            self.src,
+            self.dst,
+            "--version",
+            "2018",
+            FAKE_DWG_PAYLOAD="NOTDWGpayload",
+        )
+        self.assertEqual((code, report["status"]), (1, "failed"))
+        self.assertEqual(self.dst.read_bytes(), b"previous delivery")
+
+        # 4. Exact matching --version 2000 -> AC1015 succeeds and publishes
+        code, report = self.cli(
+            self.src,
+            self.dst,
+            "--version",
+            "2000",
+            FAKE_DWG_PAYLOAD="AC1015fake 2000 dwg",
+        )
+        self.assertEqual((code, report["status"], report["version_magic"]), (0, "ok", "AC1015"))
+        self.assertEqual(self.dst.read_bytes(), b"AC1015fake 2000 dwg")
 
 
 if __name__ == "__main__":

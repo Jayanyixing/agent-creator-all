@@ -965,6 +965,14 @@ esac
     );
     assert!(r_pass.get("isError").is_none());
     assert_eq!(r_pass["structuredContent"]["passed"], json!(true));
+    assert_eq!(
+        r_pass["structuredContent"]["audit_scope"],
+        json!("layer_inventory_and_min_container")
+    );
+    assert_eq!(
+        r_pass["structuredContent"]["photoshop_reopen_required"],
+        json!(true)
+    );
     assert_eq!(r_pass["structuredContent"]["counts"]["layers"], json!(10));
     assert_eq!(
         r_pass["structuredContent"]["expected_seen"],
@@ -990,6 +998,14 @@ esac
     );
     assert_eq!(r_fail["structuredContent"]["passed"], json!(false));
     assert_eq!(
+        r_fail["structuredContent"]["audit_scope"],
+        json!("layer_inventory_and_min_container")
+    );
+    assert_eq!(
+        r_fail["structuredContent"]["photoshop_reopen_required"],
+        json!(true)
+    );
+    assert_eq!(
         r_fail["structuredContent"]["fail"]
             .as_array()
             .unwrap()
@@ -1004,13 +1020,14 @@ esac
         1
     );
 
-    // 4. Corrupt PSD (exit 2) -> isError: true with structured JSON
+    // 4. Corrupt / truncated PSD (exit 2) -> isError: true with structured JSON (NEVER passed: true!)
     let r_broken = h.call_tool(
         "photoshop_audit_psd",
         json!({ "path": broken_psd.to_str().unwrap() }),
     );
     assert_eq!(r_broken["isError"], json!(true));
     assert_eq!(r_broken["structuredContent"]["passed"], json!(false));
+    assert_eq!(r_broken["structuredContent"]["exit_code"], json!(2));
 
     // 5. Missing file -> isError: true with structured JSON
     let r_missing = h.call_tool(

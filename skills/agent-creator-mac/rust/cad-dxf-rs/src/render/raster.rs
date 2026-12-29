@@ -1,14 +1,130 @@
-//! Anti-aliased white-paper PNG rasterizer powered by `tiny-skia`.
+//! Anti-aliased white-paper PNG rasterizer powered by `tiny-skia` with strict
+//! `tiny_skia::Mask` PaperSpace viewport clipping.
 
 use std::path::Path;
 
 use tiny_skia::{
-    Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform,
+    Color, FillRule, LineCap, LineJoin, Mask, Paint, PathBuilder, Pixmap, Stroke, Transform,
 };
 
 use crate::dxf::geom::Point2;
 use crate::render::font::draw_text_pixmap;
-use crate::render::scene::Scene;
+use crate::render::scene::{PointPrim, PolygonPrim, PolylinePrim, Scene, TextPrim};
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_primitives<F>(
+    pixmap: &mut Pixmap,
+    polygons: &[PolygonPrim],
+    polylines: &[PolylinePrim],
+    points: &[PointPrim],
+    texts: &[TextPrim],
+    map_pt: &F,
+    scale: f64,
+    base_px: f32,
+    mark_r: f32,
+    clip_mask: Option<&Mask>,
+) where
+    F: Fn(Point2) -> (f32, f32),
+{
+    // 1. Filled polygons (SOLID / HATCH) drawn underneath linework
+    for poly in polygons {
+        let mut pb = PathBuilder::new();
+        for lp in &poly.loops {
+            if lp.len() < 3 {
+                continue;
+            }
+            let (x0, y0) = map_pt(lp[0]);
+            pb.move_to(x0, y0);
+            for pt in &lp[1..] {
+                let (x, y) = map_pt(*pt);
+                pb.line_to(x, y);
+            }
+            pb.close();
+        }
+        if let Some(path) = pb.finish() {
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(poly.color[0], poly.color[1], poly.color[2], poly.alpha);
+            paint.anti_alias = true;
+            pixmap.fill_path(
+                &path,
+                &paint,
+                FillRule::EvenOdd,
+                Transform::identity(),
+                clip_mask,
+            );
+        }
+    }
+
+    // 2. Linework polylines (LINE, LWPOLYLINE, POLYLINE, CIRCLE, ARC, ELLIPSE, SPLINE, etc.)
+    for pl in polylines {
+        if pl.points.len() < 2 {
+            continue;
+        }
+        let mut pb = PathBuilder::new();
+        let (x0, y0) = map_pt(pl.points[0]);
+        pb.move_to(x0, y0);
+        for pt in &pl.points[1..] {
+            let (x, y) = map_pt(*pt);
+            pb.line_to(x, y);
+        }
+        if pl.closed {
+            pb.close();
+        }
+        if let Some(path) = pb.finish() {
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(pl.color[0], pl.color[1], pl.color[2], 255);
+            paint.anti_alias = true;
+            // Scale stroke width subtly by DXF lineweight while keeping fine lines crisp (~1.1-3.2px)
+            let sw = (base_px * (0.9 + pl.lineweight_mm * 2.6)).clamp(1.0, 5.0);
+            let stroke = Stroke {
+                width: sw,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), clip_mask);
+        }
+    }
+
+    // 3. Points (small crisp cross markers)
+    for pt in points {
+        let (x, y) = map_pt(pt.pos);
+        let mut pb = PathBuilder::new();
+        pb.move_to(x - mark_r, y);
+        pb.line_to(x + mark_r, y);
+        pb.move_to(x, y - mark_r);
+        pb.line_to(x, y + mark_r);
+        if let Some(path) = pb.finish() {
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(pt.color[0], pt.color[1], pt.color[2], 255);
+            paint.anti_alias = true;
+            let stroke = Stroke {
+                width: 1.2 * base_px,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), clip_mask);
+        }
+    }
+
+    // 4. Texts (TEXT / MTEXT / ATTRIB / DIMENSION labels)
+    for txt in texts {
+        let (px, py) = map_pt(txt.pos);
+        let h_px = (txt.height * scale) as f32;
+        draw_text_pixmap(
+            pixmap,
+            &txt.lines,
+            px,
+            py,
+            h_px,
+            txt.rotation_rad as f32,
+            txt.width_factor as f32,
+            txt.halign,
+            txt.valign,
+            txt.color,
+            clip_mask,
+        );
+    }
+}
 
 /// Render a `Scene` to a PNG byte buffer with crisp white background.
 pub fn render_scene_png_bytes(
@@ -51,105 +167,54 @@ pub fn render_scene_png_bytes(
         (sx, sy)
     };
 
-    // 1. Filled polygons (SOLID / HATCH) drawn underneath linework
-    for poly in &scene.polygons {
+    let base_px = ((dpi as f32) / 150.0).clamp(0.75, 2.5);
+    let mark_r = (2.5 * base_px).max(2.0);
+
+    // 1. Projected PaperSpace active VIEWPORT contents (strictly clipped via tiny_skia::Mask)
+    for vp in &scene.viewports {
+        let Some(mut clip_mask) = Mask::new(w_px, h_px) else {
+            return Err(format!(
+                "Failed to allocate {w_px}x{h_px} viewport clip mask"
+            ));
+        };
+        let (x0, y0) = map_pt(Point2::new(vp.clip_rect.min_x, vp.clip_rect.max_y));
+        let (x1, y1) = map_pt(Point2::new(vp.clip_rect.max_x, vp.clip_rect.min_y));
         let mut pb = PathBuilder::new();
-        for lp in &poly.loops {
-            if lp.len() < 3 {
-                continue;
-            }
-            let (x0, y0) = map_pt(lp[0]);
-            pb.move_to(x0, y0);
-            for pt in &lp[1..] {
-                let (x, y) = map_pt(*pt);
-                pb.line_to(x, y);
-            }
-            pb.close();
-        }
-        if let Some(path) = pb.finish() {
-            let mut paint = Paint::default();
-            paint.set_color_rgba8(poly.color[0], poly.color[1], poly.color[2], poly.alpha);
-            paint.anti_alias = true;
-            pixmap.fill_path(
-                &path,
-                &paint,
-                FillRule::EvenOdd,
-                Transform::identity(),
-                None,
+        pb.move_to(x0, y0);
+        pb.line_to(x1, y0);
+        pb.line_to(x1, y1);
+        pb.line_to(x0, y1);
+        pb.close();
+        if let Some(clip_path) = pb.finish() {
+            clip_mask.fill_path(&clip_path, FillRule::Winding, false, Transform::identity());
+            rasterize_primitives(
+                &mut pixmap,
+                &vp.polygons,
+                &vp.polylines,
+                &vp.points,
+                &vp.texts,
+                &map_pt,
+                scale,
+                base_px,
+                mark_r,
+                Some(&clip_mask),
             );
         }
     }
 
-    // 2. Linework polylines (LINE, LWPOLYLINE, POLYLINE, CIRCLE, ARC, ELLIPSE, SPLINE, etc.)
-    let base_px = ((dpi as f32) / 150.0).clamp(0.75, 2.5);
-    for pl in &scene.polylines {
-        if pl.points.len() < 2 {
-            continue;
-        }
-        let mut pb = PathBuilder::new();
-        let (x0, y0) = map_pt(pl.points[0]);
-        pb.move_to(x0, y0);
-        for pt in &pl.points[1..] {
-            let (x, y) = map_pt(*pt);
-            pb.line_to(x, y);
-        }
-        if pl.closed {
-            pb.close();
-        }
-        if let Some(path) = pb.finish() {
-            let mut paint = Paint::default();
-            paint.set_color_rgba8(pl.color[0], pl.color[1], pl.color[2], 255);
-            paint.anti_alias = true;
-            // Scale stroke width subtly by DXF lineweight while keeping fine lines crisp (~1.1-3.2px)
-            let sw = (base_px * (0.9 + pl.lineweight_mm * 2.6)).clamp(1.0, 5.0);
-            let stroke = Stroke {
-                width: sw,
-                line_cap: LineCap::Round,
-                line_join: LineJoin::Round,
-                ..Stroke::default()
-            };
-            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-        }
-    }
-
-    // 3. Points (small crisp cross markers)
-    let mark_r = (2.5 * base_px).max(2.0);
-    for pt in &scene.points {
-        let (x, y) = map_pt(pt.pos);
-        let mut pb = PathBuilder::new();
-        pb.move_to(x - mark_r, y);
-        pb.line_to(x + mark_r, y);
-        pb.move_to(x, y - mark_r);
-        pb.line_to(x, y + mark_r);
-        if let Some(path) = pb.finish() {
-            let mut paint = Paint::default();
-            paint.set_color_rgba8(pt.color[0], pt.color[1], pt.color[2], 255);
-            paint.anti_alias = true;
-            let stroke = Stroke {
-                width: 1.2 * base_px,
-                ..Stroke::default()
-            };
-            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-        }
-    }
-
-    // 4. Texts (TEXT / MTEXT / ATTRIB / DIMENSION labels)
-    for txt in &scene.texts {
-        let (px, py) = map_pt(txt.pos);
-        let h_px = (txt.height * scale) as f32;
-        draw_text_pixmap(
-            &mut pixmap,
-            &txt.lines,
-            px,
-            py,
-            h_px,
-            txt.rotation_rad as f32,
-            txt.width_factor as f32,
-            txt.halign,
-            txt.valign,
-            txt.color,
-        );
-    }
+    // 2. Layout foreground geometry (ModelSpace or PaperSpace frames/titleblocks/annotations)
+    rasterize_primitives(
+        &mut pixmap,
+        &scene.polygons,
+        &scene.polylines,
+        &scene.points,
+        &scene.texts,
+        &map_pt,
+        scale,
+        base_px,
+        mark_r,
+        None,
+    );
 
     pixmap
         .encode_png()

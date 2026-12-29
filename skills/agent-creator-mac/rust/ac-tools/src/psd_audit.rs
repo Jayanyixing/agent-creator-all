@@ -114,6 +114,10 @@ struct RawLayerRecord {
 struct LayerNode {
     name: String,
     kind: LayerKind,
+    top: i32,
+    left: i32,
+    bottom: i32,
+    right: i32,
     width: i64,
     height: i64,
     opacity: u8,
@@ -142,12 +146,16 @@ struct Counts {
     masked: usize,
 }
 
+const AUDIT_SCOPE: &str = "layer_inventory_and_min_container";
+
 #[derive(Debug, Serialize)]
 pub struct AuditReport {
     file: String,
     size_px: [u32; 2],
     color_mode: String,
     depth: u16,
+    audit_scope: &'static str,
+    photoshop_reopen_required: bool,
     counts: Counts,
     top_level: Vec<String>,
     fail: Vec<String>,
@@ -685,8 +693,14 @@ fn parse_layer_info_body<R: Read + Seek>(
     let pos = r
         .stream_position()
         .map_err(|e| format!("Failed to get position: {e}"))?;
-    if pos + 2 > layer_info_end {
+    if pos == layer_info_end {
         return Ok(Vec::new());
+    }
+    if pos + 2 > layer_info_end {
+        return Err(format!(
+            "Truncated layer count in Layer Info section ({} > {layer_info_end})",
+            pos + 2
+        ));
     }
     let raw_count = read_i16_be(r)?;
     let num_layers = usize::from(raw_count.unsigned_abs());
@@ -719,6 +733,149 @@ fn parse_layer_info_body<R: Read + Seek>(
         .map_err(|e| format!("Failed to seek past channel pixel data: {e}"))?;
 
     Ok(records)
+}
+
+struct PsdHeaderMeta {
+    version: u16,
+    channels: u16,
+    width: u32,
+    height: u32,
+    depth: u16,
+}
+
+fn validate_image_data_section<R: Read + Seek>(
+    r: &mut R,
+    meta: &PsdHeaderMeta,
+    image_data_start: u64,
+    file_len: u64,
+) -> Result<(), String> {
+    let PsdHeaderMeta {
+        version,
+        channels,
+        width,
+        height,
+        depth,
+    } = *meta;
+    r.seek(SeekFrom::Start(image_data_start))
+        .map_err(|e| format!("Failed to seek to Image Data section: {e}"))?;
+
+    let remaining = file_len
+        .checked_sub(image_data_start)
+        .ok_or_else(|| "Image Data section offset exceeds file length".to_string())?;
+    if remaining < 2 {
+        return Err(format!(
+            "Missing or truncated PSD Image Data section at offset {image_data_start} (remaining {remaining} bytes, need at least 2-byte compression marker)"
+        ));
+    }
+
+    let compression = read_u16_be(r)?;
+    let payload_len = remaining - 2;
+
+    match compression {
+        // 0 = Raw uncompressed composite image data
+        0 => {
+            let row_bits = u64::from(width)
+                .checked_mul(u64::from(depth))
+                .ok_or_else(|| "Composite row bit-width overflow".to_string())?;
+            let row_bytes = row_bits
+                .checked_add(7)
+                .ok_or_else(|| "Composite row byte-width overflow".to_string())?
+                / 8;
+            let expected_bytes = u64::from(channels)
+                .checked_mul(u64::from(height))
+                .and_then(|v| v.checked_mul(row_bytes))
+                .ok_or_else(|| "Composite Raw image size overflow".to_string())?;
+            if payload_len < expected_bytes {
+                return Err(format!(
+                    "Truncated Raw Image Data section: found {payload_len} bytes, expected at least {expected_bytes} bytes ({channels}ch x {width}x{height} @ {depth}-bit)"
+                ));
+            }
+        }
+        // 1 = RLE (PackBits) compressed composite image data
+        1 => {
+            let num_scanlines = u64::from(channels)
+                .checked_mul(u64::from(height))
+                .ok_or_else(|| "RLE scanline count overflow".to_string())?;
+            let entry_bytes: u64 = if version == 2 { 4 } else { 2 };
+            let table_bytes = num_scanlines
+                .checked_mul(entry_bytes)
+                .ok_or_else(|| "RLE scanline table size overflow".to_string())?;
+            if payload_len < table_bytes {
+                return Err(format!(
+                    "Truncated RLE scanline byte-count table in Image Data section: found {payload_len} bytes, need {table_bytes} bytes for {num_scanlines} scanlines"
+                ));
+            }
+
+            let mut declared_sum: u64 = 0;
+            let mut remaining_lines = num_scanlines;
+            let chunk_lines: usize = 4096;
+            let mut buf = vec![0u8; chunk_lines * (entry_bytes as usize)];
+            while remaining_lines > 0 {
+                let take = (remaining_lines as usize).min(chunk_lines);
+                let byte_len = take * (entry_bytes as usize);
+                r.read_exact(&mut buf[..byte_len])
+                    .map_err(|e| format!("Failed to read RLE scanline table: {e}"))?;
+                if version == 2 {
+                    for &chunk in buf[..byte_len].as_chunks::<4>().0 {
+                        let len = u64::from(u32::from_be_bytes(chunk));
+                        declared_sum = declared_sum
+                            .checked_add(len)
+                            .ok_or_else(|| "RLE compressed payload length overflow".to_string())?;
+                    }
+                } else {
+                    for &chunk in buf[..byte_len].as_chunks::<2>().0 {
+                        let len = u64::from(u16::from_be_bytes(chunk));
+                        declared_sum = declared_sum
+                            .checked_add(len)
+                            .ok_or_else(|| "RLE compressed payload length overflow".to_string())?;
+                    }
+                }
+                remaining_lines -= take as u64;
+            }
+
+            let compressed_avail = payload_len - table_bytes;
+            if num_scanlines > 0 && declared_sum == 0 {
+                return Err(
+                    "Invalid RLE Image Data section: scanline table declares 0 compressed bytes"
+                        .to_string(),
+                );
+            }
+            if declared_sum > compressed_avail {
+                return Err(format!(
+                    "Truncated RLE Image Data section: scanline table declares {declared_sum} compressed bytes, only {compressed_avail} bytes remain"
+                ));
+            }
+        }
+        // 2 = ZIP without prediction, 3 = ZIP with prediction
+        2 | 3 => {
+            if payload_len == 0 {
+                return Err("Truncated ZIP Image Data section: empty payload".to_string());
+            }
+            if payload_len < 6 {
+                return Err(format!(
+                    "Truncated ZIP Image Data section: payload too short for zlib stream ({payload_len} bytes)"
+                ));
+            }
+            let hdr = read_exact_arr::<_, 2>(r)?;
+            let cmf = hdr[0];
+            let flg = hdr[1];
+            let cm = cmf & 0x0F;
+            let cinfo = (cmf >> 4) & 0x0F;
+            let check = (u16::from(cmf) << 8) | u16::from(flg);
+            if cm != 8 || cinfo > 7 || !check.is_multiple_of(31) {
+                return Err(format!(
+                    "Invalid zlib header in ZIP Image Data section: 0x{cmf:02x}{flg:02x}"
+                ));
+            }
+        }
+        other => {
+            return Err(format!(
+                "Invalid PSD Image Data compression method: {other} (expected 0..=3)"
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 fn build_layer_tree(records: Vec<RawLayerRecord>) -> Vec<LayerNode> {
@@ -759,6 +916,10 @@ fn build_layer_tree(records: Vec<RawLayerRecord>) -> Vec<LayerNode> {
                     let group_node = LayerNode {
                         name: rec.name,
                         kind: LayerKind::Group,
+                        top: rec.top,
+                        left: rec.left,
+                        bottom: rec.bottom,
+                        right: rec.right,
                         width: i64::from(rec.right) - i64::from(rec.left),
                         height: i64::from(rec.bottom) - i64::from(rec.top),
                         opacity: rec.opacity,
@@ -792,6 +953,10 @@ fn build_layer_tree(records: Vec<RawLayerRecord>) -> Vec<LayerNode> {
                 let node = LayerNode {
                     name: rec.name,
                     kind,
+                    top: rec.top,
+                    left: rec.left,
+                    bottom: rec.bottom,
+                    right: rec.right,
                     width: i64::from(rec.right) - i64::from(rec.left),
                     height: i64::from(rec.bottom) - i64::from(rec.top),
                     opacity: rec.opacity,
@@ -950,6 +1115,16 @@ fn parse_psd(path: &Path) -> Result<ParsedPsd, String> {
         }
     }
 
+    // 5. Mandatory Image Data Section (immediately after Layer & Mask Info)
+    let header_meta = PsdHeaderMeta {
+        version,
+        channels,
+        width,
+        height,
+        depth,
+    };
+    validate_image_data_section(&mut r, &header_meta, section_end, file_len)?;
+
     let layers = build_layer_tree(raw_records);
 
     Ok(ParsedPsd {
@@ -1027,12 +1202,16 @@ fn py_list_repr(items: &[String]) -> String {
 }
 
 struct WalkState {
+    canvas_width: i64,
+    canvas_height: i64,
     counts: Counts,
     default_named: Vec<String>,
     generative: Vec<String>,
     empty: Vec<String>,
     placeholders: Vec<String>,
     hidden_text: Vec<String>,
+    zero_bounds_text: Vec<String>,
+    off_canvas_text: Vec<String>,
     empty_text: Vec<String>,
     unreadable_text: Vec<String>,
     available_text: HashMap<String, usize>,
@@ -1078,6 +1257,14 @@ fn walk_layers(
                             st.empty_text.push(p.clone());
                         } else if !eff_visible || eff_zero_opacity {
                             st.hidden_text.push(p.clone());
+                        } else if node.right <= node.left || node.bottom <= node.top {
+                            st.zero_bounds_text.push(p.clone());
+                        } else if i64::from(node.right) <= 0
+                            || i64::from(node.bottom) <= 0
+                            || i64::from(node.left) >= st.canvas_width
+                            || i64::from(node.top) >= st.canvas_height
+                        {
+                            st.off_canvas_text.push(p.clone());
                         } else {
                             for line in lines {
                                 *st.available_text.entry(line).or_insert(0) += 1;
@@ -1122,6 +1309,8 @@ pub fn audit_psd(
     let top_level: Vec<String> = psd.layers.iter().map(|l| l.name.clone()).collect();
 
     let mut st = WalkState {
+        canvas_width: i64::from(psd.width),
+        canvas_height: i64::from(psd.height),
         counts: Counts {
             layers: 0,
             groups: 0,
@@ -1135,6 +1324,8 @@ pub fn audit_psd(
         empty: Vec::new(),
         placeholders: Vec::new(),
         hidden_text: Vec::new(),
+        zero_bounds_text: Vec::new(),
+        off_canvas_text: Vec::new(),
         empty_text: Vec::new(),
         unreadable_text: Vec::new(),
         available_text: HashMap::new(),
@@ -1166,7 +1357,8 @@ pub fn audit_psd(
         fail.push("没有可编辑文字图层：文字被栅格化或做成了位图".to_string());
     } else if st.available_text.is_empty() {
         fail.push(
-            "没有可用于覆盖核对的可编辑文字：文字为空、无法读取、已隐藏或透明度为零".to_string(),
+            "没有可用于覆盖核对的可编辑文字：文字为空、无法读取、已隐藏、透明度为零、空边界或在画布外"
+                .to_string(),
         );
     }
 
@@ -1201,6 +1393,22 @@ pub fn audit_psd(
         warn.push(format!(
             "文字图层或上级组已隐藏或透明度为零 {} 处：{}",
             st.hidden_text.len(),
+            py_list_repr(slice)
+        ));
+    }
+    if !st.zero_bounds_text.is_empty() {
+        let slice = &st.zero_bounds_text[..st.zero_bounds_text.len().min(10)];
+        warn.push(format!(
+            "空边界文字图层 {} 处，未计入覆盖核对，待在 Photoshop 复核：{}",
+            st.zero_bounds_text.len(),
+            py_list_repr(slice)
+        ));
+    }
+    if !st.off_canvas_text.is_empty() {
+        let slice = &st.off_canvas_text[..st.off_canvas_text.len().min(10)];
+        warn.push(format!(
+            "画布外文字图层 {} 处，未计入覆盖核对，待在 Photoshop 复核：{}",
+            st.off_canvas_text.len(),
             py_list_repr(slice)
         ));
     }
@@ -1268,6 +1476,8 @@ pub fn audit_psd(
         size_px: [psd.width, psd.height],
         color_mode: psd.color_mode.to_string(),
         depth: psd.depth,
+        audit_scope: AUDIT_SCOPE,
+        photoshop_reopen_required: true,
         counts: st.counts,
         top_level,
         fail,
@@ -1387,6 +1597,10 @@ pub fn run(args: &[String]) -> u8 {
             report.counts.masked
         );
         println!("顶层：{}", report.top_level.join(" | "));
+        println!(
+            "范围：{}（仅核对图层/文字清单与基础容器完整性，终稿交付前仍须在 Photoshop 重开确认）",
+            report.audit_scope
+        );
         for m in &report.fail {
             println!("FAIL  {m}");
         }
@@ -1538,7 +1752,29 @@ mod tests {
         }
     }
 
-    fn build_psd_bytes(version: u16, width: u32, height: u32, layers: &[LayerSpec<'_>]) -> Vec<u8> {
+    fn encode_packbits_zeros(row_bytes: usize) -> Vec<u8> {
+        let mut row = Vec::new();
+        let mut rem = row_bytes;
+        while rem > 0 {
+            let chunk = rem.min(128);
+            if chunk >= 2 {
+                row.push((257 - chunk) as u8);
+                row.push(0);
+            } else {
+                row.push(0);
+                row.push(0);
+            }
+            rem -= chunk;
+        }
+        row
+    }
+
+    fn build_psd_without_image_data(
+        version: u16,
+        width: u32,
+        height: u32,
+        layers: &[LayerSpec<'_>],
+    ) -> Vec<u8> {
         let mut out = Vec::new();
         // Header (26 bytes)
         out.extend_from_slice(b"8BPS");
@@ -1661,8 +1897,27 @@ mod tests {
             out.extend_from_slice(&section);
         }
 
-        // Composite image data (minimal 2-byte compression header)
-        out.extend_from_slice(&0u16.to_be_bytes());
+        out
+    }
+
+    fn build_psd_bytes(version: u16, width: u32, height: u32, layers: &[LayerSpec<'_>]) -> Vec<u8> {
+        let mut out = build_psd_without_image_data(version, width, height, layers);
+        // Valid RLE (1) composite Image Data section for 3-channel 8-bit image
+        out.extend_from_slice(&1u16.to_be_bytes());
+        let scanline = encode_packbits_zeros(width as usize);
+        let num_scanlines = 3usize * (height as usize);
+        if version == 2 {
+            for _ in 0..num_scanlines {
+                out.extend_from_slice(&(scanline.len() as u32).to_be_bytes());
+            }
+        } else {
+            for _ in 0..num_scanlines {
+                out.extend_from_slice(&(scanline.len() as u16).to_be_bytes());
+            }
+        }
+        for _ in 0..num_scanlines {
+            out.extend_from_slice(&scanline);
+        }
         out
     }
 
@@ -1928,8 +2183,205 @@ mod tests {
         let r = audit_psd(&path, Some(&expected)).unwrap();
         assert!(start.elapsed().as_millis() < 50);
         assert!(r.fail.is_empty(), "{:?}", r.fail);
+        assert_eq!(r.audit_scope, "layer_inventory_and_min_container");
+        assert!(r.photoshop_reopen_required);
         assert_eq!(r.counts.text, 1);
         assert_eq!(r.counts.layers, 8);
         assert_eq!(r.counts.groups, 3);
+    }
+
+    #[test]
+    fn off_canvas_and_zero_bounds_text_not_counted_and_warned() {
+        let dir = TempDir::new().unwrap();
+        let make_board = |title_bounds: (i32, i32, i32, i32)| -> Vec<LayerSpec<'static>> {
+            let mut title = LayerSpec::text("主标题", "展板总标题");
+            title.top = title_bounds.0;
+            title.left = title_bounds.1;
+            title.bottom = title_bounds.2;
+            title.right = title_bounds.3;
+
+            vec![
+                LayerSpec::group_start(),
+                LayerSpec::pixel("栏网格"),
+                LayerSpec::pixel("基线"),
+                LayerSpec::group_end("参考线与网格"),
+                LayerSpec::group_start(),
+                title,
+                LayerSpec::text("副标题", "正常副标题"),
+                LayerSpec::pixel("底色"),
+                LayerSpec::group_end("标题区"),
+                LayerSpec::group_start(),
+                LayerSpec::pixel("平面A"),
+                LayerSpec::pixel("平面B"),
+                LayerSpec::pixel("平面C"),
+                LayerSpec::group_end("技术图纸"),
+            ]
+        };
+
+        let mut expected = IndexMap::new();
+        expected.insert("展板总标题".to_string(), 1);
+        expected.insert("正常副标题".to_string(), 1);
+
+        // (a) Required title moved completely outside 200x300 canvas (all 4 directions)
+        for (idx, bounds) in [
+            (10, 200, 40, 260),  // right of canvas (left >= 200)
+            (10, -80, 40, 0),    // left of canvas (right <= 0)
+            (300, 10, 340, 100), // below canvas (top >= 300)
+            (-40, 10, 0, 100),   // above canvas (bottom <= 0)
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let layers = make_board(bounds);
+            let path = write_tmp(
+                &dir,
+                &format!("off_canvas_{idx}.psd"),
+                &build_psd_bytes(1, 200, 300, &layers),
+            );
+            let r = audit_psd(&path, Some(&expected)).unwrap();
+            assert!(
+                r.fail.iter().any(|m| m.contains("'展板总标题' 缺 1 处")),
+                "case {idx} bounds={bounds:?}: {:?}",
+                r.fail
+            );
+            assert!(
+                r.warn.iter().any(|m| m.contains("画布外文字图层")
+                    && m.contains("待在 Photoshop 复核")
+                    && m.contains("标题区/主标题")),
+                "case {idx} bounds={bounds:?}: {:?}",
+                r.warn
+            );
+        }
+
+        // (b) Required title with zero bounds (0x0, zero width, zero height)
+        for (idx, bounds) in [(0, 0, 0, 0), (10, 50, 40, 50), (10, 50, 10, 100)]
+            .into_iter()
+            .enumerate()
+        {
+            let layers = make_board(bounds);
+            let path = write_tmp(
+                &dir,
+                &format!("zero_bounds_{idx}.psd"),
+                &build_psd_bytes(1, 200, 300, &layers),
+            );
+            let r = audit_psd(&path, Some(&expected)).unwrap();
+            assert!(
+                r.fail.iter().any(|m| m.contains("'展板总标题' 缺 1 处")),
+                "zero case {idx} bounds={bounds:?}: {:?}",
+                r.fail
+            );
+            assert!(
+                r.warn.iter().any(|m| m.contains("空边界文字图层")
+                    && m.contains("待在 Photoshop 复核")
+                    && m.contains("标题区/主标题")),
+                "zero case {idx} bounds={bounds:?}: {:?}",
+                r.warn
+            );
+        }
+
+        // (c) Partially intersecting canvas still counts as valid visible text
+        let partial = make_board((10, -20, 40, 80));
+        let path = write_tmp(&dir, "partial.psd", &build_psd_bytes(1, 200, 300, &partial));
+        let r = audit_psd(&path, Some(&expected)).unwrap();
+        assert!(r.fail.is_empty(), "{:?}", r.fail);
+    }
+
+    #[test]
+    fn rejects_truncated_or_invalid_image_data_sections() {
+        let dir = TempDir::new().unwrap();
+        let layers = vec![
+            LayerSpec::group_start(),
+            LayerSpec::pixel("栏网格"),
+            LayerSpec::pixel("基线"),
+            LayerSpec::group_end("参考线与网格"),
+            LayerSpec::group_start(),
+            LayerSpec::text("主标题", "入口大厅"),
+            LayerSpec::pixel("底图"),
+            LayerSpec::pixel("说明"),
+            LayerSpec::group_end("标题区"),
+            LayerSpec::group_start(),
+            LayerSpec::pixel("平面A"),
+            LayerSpec::pixel("平面B"),
+            LayerSpec::pixel("平面C"),
+            LayerSpec::group_end("技术图纸"),
+        ];
+
+        // 1. Truncated right after Layer & Mask Info (0 bytes of Image Data)
+        let trunc_after_lm = build_psd_without_image_data(1, 20, 30, &layers);
+        let p_trunc = write_tmp(&dir, "trunc_after_lm.psd", &trunc_after_lm);
+        let err = audit_psd(&p_trunc, None).unwrap_err();
+        assert!(err.contains("Image Data"), "unexpected error: {err}");
+        assert_eq!(run(&["--json".to_string(), p_trunc]), 2);
+
+        // 2. Truncated 1-byte compression header
+        let mut trunc_1b = trunc_after_lm.clone();
+        trunc_1b.push(0);
+        let p_1b = write_tmp(&dir, "trunc_1b.psd", &trunc_1b);
+        assert!(audit_psd(&p_1b, None).is_err());
+
+        // 3. Unknown compression code (4)
+        let mut bad_comp = trunc_after_lm.clone();
+        bad_comp.extend_from_slice(&4u16.to_be_bytes());
+        bad_comp.extend_from_slice(&[0u8; 64]);
+        let p_bad_comp = write_tmp(&dir, "bad_comp.psd", &bad_comp);
+        assert!(audit_psd(&p_bad_comp, None)
+            .unwrap_err()
+            .contains("compression method"));
+
+        // 4. Raw (0): exact uncompressed bytes pass, 1 byte short fails
+        let raw_len = 3 * 20 * 30;
+        let mut raw_ok = trunc_after_lm.clone();
+        raw_ok.extend_from_slice(&0u16.to_be_bytes());
+        raw_ok.resize(raw_ok.len() + raw_len, 0);
+        let p_raw_ok = write_tmp(&dir, "raw_ok.psd", &raw_ok);
+        let r_raw = audit_psd(&p_raw_ok, None).unwrap();
+        assert!(r_raw.fail.is_empty(), "{:?}", r_raw.fail);
+
+        let raw_short = &raw_ok[..raw_ok.len() - 1];
+        let p_raw_short = write_tmp(&dir, "raw_short.psd", raw_short);
+        assert!(audit_psd(&p_raw_short, None)
+            .unwrap_err()
+            .contains("Truncated Raw Image Data"));
+
+        // 5. RLE (1): truncated scanline table & truncated payload fail
+        let full_rle = build_psd_bytes(1, 20, 30, &layers);
+        let p_rle_short_payload = write_tmp(
+            &dir,
+            "rle_short_payload.psd",
+            &full_rle[..full_rle.len() - 1],
+        );
+        assert!(audit_psd(&p_rle_short_payload, None)
+            .unwrap_err()
+            .contains("Truncated RLE Image Data"));
+
+        let mut rle_short_tbl = trunc_after_lm.clone();
+        rle_short_tbl.extend_from_slice(&1u16.to_be_bytes());
+        rle_short_tbl.extend_from_slice(&[0u8; 10]);
+        let p_rle_short_tbl = write_tmp(&dir, "rle_short_tbl.psd", &rle_short_tbl);
+        assert!(audit_psd(&p_rle_short_tbl, None)
+            .unwrap_err()
+            .contains("Truncated RLE scanline"));
+
+        // 6. ZIP (2/3): valid zlib header passes, empty/bad header fails
+        let mut zip_ok = trunc_after_lm.clone();
+        zip_ok.extend_from_slice(&2u16.to_be_bytes());
+        zip_ok.extend_from_slice(&[0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]);
+        let p_zip_ok = write_tmp(&dir, "zip_ok.psd", &zip_ok);
+        assert!(audit_psd(&p_zip_ok, None).unwrap().fail.is_empty());
+
+        let mut zip_bad = trunc_after_lm.clone();
+        zip_bad.extend_from_slice(&3u16.to_be_bytes());
+        zip_bad.extend_from_slice(&[0xFF, 0xFF, 0, 0, 0, 0]);
+        let p_zip_bad = write_tmp(&dir, "zip_bad.psd", &zip_bad);
+        assert!(audit_psd(&p_zip_bad, None)
+            .unwrap_err()
+            .contains("Invalid zlib header"));
+
+        // 7. Layer & Mask Info truncated mid-section -> error
+        let lm_short = &trunc_after_lm[..trunc_after_lm.len() - 4];
+        let p_lm_short = write_tmp(&dir, "lm_short.psd", lm_short);
+        assert!(audit_psd(&p_lm_short, None)
+            .unwrap_err()
+            .contains("Layer and mask section truncated"));
     }
 }

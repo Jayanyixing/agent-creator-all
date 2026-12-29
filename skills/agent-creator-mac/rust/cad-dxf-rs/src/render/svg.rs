@@ -1,4 +1,5 @@
-//! Clean scaled vector SVG white-paper DXF renderer with `stroke_px` scaling (port of `render.py`).
+//! Clean scaled vector SVG white-paper DXF renderer with `stroke_px` scaling and strict
+//! PaperSpace `<clipPath>` viewport clipping (port of `render.py`).
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -7,7 +8,9 @@ use regex::Regex;
 
 use crate::dxf::colors::{rgb_to_hex, PAPER_HEX};
 use crate::dxf::geom::Point2;
-use crate::render::scene::{Scene, TextHAlign, TextVAlign};
+use crate::render::scene::{
+    PointPrim, PolygonPrim, PolylinePrim, Scene, TextHAlign, TextPrim, TextVAlign,
+};
 
 fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -60,40 +63,21 @@ pub fn apply_display_stroke(svg: &str, stroke_px: f64, display_px: f64) -> Strin
         .into_owned()
 }
 
-/// Render a `Scene` into a clean standalone SVG document string.
-pub fn render_scene_svg_string(scene: &Scene, stroke_px: f64, display_px: f64) -> String {
-    let (vb_w, vb_h, min_x, max_y, pad) = if scene.bbox.has_data {
-        let sx = (scene.bbox.max_x - scene.bbox.min_x).max(1.0);
-        let sy = (scene.bbox.max_y - scene.bbox.min_y).max(1.0);
-        let pad = sx.max(sy) * 0.015 + 1.0;
-        (
-            sx + 2.0 * pad,
-            sy + 2.0 * pad,
-            scene.bbox.min_x,
-            scene.bbox.max_y,
-            pad,
-        )
-    } else {
-        (297.0, 210.0, 0.0, 210.0, 10.0)
-    };
-
-    let map_pt = |p: Point2| -> (f64, f64) { (pad + (p.x - min_x), pad + (max_y - p.y)) };
-
-    let mut svg = String::with_capacity(
-        1024 + scene.polylines.len() * 96 + scene.polygons.len() * 128 + scene.texts.len() * 128,
-    );
-    let _ = writeln!(svg, r#"<?xml version="1.0" encoding="UTF-8"?>"#);
-    let _ = writeln!(
-        svg,
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {vb_w:.3} {vb_h:.3}" width="{vb_w:.3}" height="{vb_h:.3}">"#
-    );
-    let _ = writeln!(
-        svg,
-        r#"  <rect x="0" y="0" width="{vb_w:.3}" height="{vb_h:.3}" fill="{PAPER_HEX}" />"#
-    );
-
+#[allow(clippy::too_many_arguments)]
+fn write_svg_primitives<F>(
+    svg: &mut String,
+    indent: &str,
+    polygons: &[PolygonPrim],
+    polylines: &[PolylinePrim],
+    points: &[PointPrim],
+    texts: &[TextPrim],
+    pr: f64,
+    map_pt: &F,
+) where
+    F: Fn(Point2) -> (f64, f64),
+{
     // 1. Filled polygons
-    for poly in &scene.polygons {
+    for poly in polygons {
         let mut d = String::new();
         for lp in &poly.loops {
             if lp.len() < 3 {
@@ -112,14 +96,14 @@ pub fn render_scene_svg_string(scene: &Scene, stroke_px: f64, display_px: f64) -
             let opacity = (poly.alpha as f64) / 255.0;
             let _ = writeln!(
                 svg,
-                r#"  <path d="{}" fill="{hex}" fill-opacity="{opacity:.2}" fill-rule="evenodd" stroke="none" />"#,
+                r#"{indent}<path d="{}" fill="{hex}" fill-opacity="{opacity:.2}" fill-rule="evenodd" stroke="none" />"#,
                 d.trim_end()
             );
         }
     }
 
     // 2. Polylines
-    for pl in &scene.polylines {
+    for pl in polylines {
         if pl.points.len() < 2 {
             continue;
         }
@@ -137,18 +121,17 @@ pub fn render_scene_svg_string(scene: &Scene, stroke_px: f64, display_px: f64) -
         let sw = (pl.lineweight_mm as f64).max(0.05);
         let _ = writeln!(
             svg,
-            r#"  <path d="{d}" fill="none" style="stroke: {hex}; stroke-width: {sw:.3}; stroke-linecap: round; stroke-linejoin: round;" />"#
+            r#"{indent}<path d="{d}" fill="none" style="stroke: {hex}; stroke-width: {sw:.3}; stroke-linecap: round; stroke-linejoin: round;" />"#
         );
     }
 
     // 3. Points
-    let pr = (vb_w.max(vb_h) * 0.002).max(0.5);
-    for pt in &scene.points {
+    for pt in points {
         let (x, y) = map_pt(pt.pos);
         let hex = rgb_to_hex(pt.color);
         let _ = writeln!(
             svg,
-            r#"  <path d="M {:.3} {:.3} L {:.3} {:.3} M {:.3} {:.3} L {:.3} {:.3}" fill="none" style="stroke: {hex}; stroke-width: 0.180;" />"#,
+            r#"{indent}<path d="M {:.3} {:.3} L {:.3} {:.3} M {:.3} {:.3} L {:.3} {:.3}" fill="none" style="stroke: {hex}; stroke-width: 0.180;" />"#,
             x - pr,
             y,
             x + pr,
@@ -161,7 +144,7 @@ pub fn render_scene_svg_string(scene: &Scene, stroke_px: f64, display_px: f64) -
     }
 
     // 4. Texts
-    for txt in &scene.texts {
+    for txt in texts {
         let (x, y) = map_pt(txt.pos);
         let hex = rgb_to_hex(txt.color);
         let anchor = match txt.halign {
@@ -190,11 +173,98 @@ pub fn render_scene_svg_string(scene: &Scene, stroke_px: f64, display_px: f64) -
             let escaped = xml_escape(line);
             let _ = writeln!(
                 svg,
-                r#"  <text x="{x:.3}" y="{ly:.3}" fill="{hex}" font-size="{:.3}" font-family="Arial Unicode MS, PingFang SC, Helvetica, sans-serif" text-anchor="{anchor}" dominant-baseline="{baseline}"{tf_attr}>{escaped}</text>"#,
+                r#"{indent}<text x="{x:.3}" y="{ly:.3}" fill="{hex}" font-size="{:.3}" font-family="Arial Unicode MS, PingFang SC, Helvetica, sans-serif" text-anchor="{anchor}" dominant-baseline="{baseline}"{tf_attr}>{escaped}</text>"#,
                 txt.height
             );
         }
     }
+}
+
+/// Render a `Scene` into a clean standalone SVG document string.
+pub fn render_scene_svg_string(scene: &Scene, stroke_px: f64, display_px: f64) -> String {
+    let (vb_w, vb_h, min_x, max_y, pad) = if scene.bbox.has_data {
+        let sx = (scene.bbox.max_x - scene.bbox.min_x).max(1.0);
+        let sy = (scene.bbox.max_y - scene.bbox.min_y).max(1.0);
+        let pad = sx.max(sy) * 0.015 + 1.0;
+        (
+            sx + 2.0 * pad,
+            sy + 2.0 * pad,
+            scene.bbox.min_x,
+            scene.bbox.max_y,
+            pad,
+        )
+    } else {
+        (297.0, 210.0, 0.0, 210.0, 10.0)
+    };
+
+    let map_pt = |p: Point2| -> (f64, f64) { (pad + (p.x - min_x), pad + (max_y - p.y)) };
+    let pr = (vb_w.max(vb_h) * 0.002).max(0.5);
+
+    let vp_prims: usize = scene
+        .viewports
+        .iter()
+        .map(|v| v.polylines.len() + v.polygons.len() + v.texts.len())
+        .sum();
+    let mut svg = String::with_capacity(
+        1024 + (scene.polylines.len() + vp_prims) * 96
+            + scene.polygons.len() * 128
+            + scene.texts.len() * 128,
+    );
+    let _ = writeln!(svg, r#"<?xml version="1.0" encoding="UTF-8"?>"#);
+    let _ = writeln!(
+        svg,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {vb_w:.3} {vb_h:.3}" width="{vb_w:.3}" height="{vb_h:.3}">"#
+    );
+
+    if !scene.viewports.is_empty() {
+        let _ = writeln!(svg, "  <defs>");
+        for vp in &scene.viewports {
+            let (x0, y0) = map_pt(Point2::new(vp.clip_rect.min_x, vp.clip_rect.max_y));
+            let (x1, y1) = map_pt(Point2::new(vp.clip_rect.max_x, vp.clip_rect.min_y));
+            let w = (x1 - x0).max(0.0);
+            let h = (y1 - y0).max(0.0);
+            let id = xml_escape(&vp.id_label);
+            let _ = writeln!(
+                svg,
+                r#"    <clipPath id="{id}"><rect x="{x0:.3}" y="{y0:.3}" width="{w:.3}" height="{h:.3}" /></clipPath>"#
+            );
+        }
+        let _ = writeln!(svg, "  </defs>");
+    }
+
+    let _ = writeln!(
+        svg,
+        r#"  <rect x="0" y="0" width="{vb_w:.3}" height="{vb_h:.3}" fill="{PAPER_HEX}" />"#
+    );
+
+    // 1. Projected PaperSpace active VIEWPORT contents (strictly clipped via <clipPath>)
+    for vp in &scene.viewports {
+        let id = xml_escape(&vp.id_label);
+        let _ = writeln!(svg, r#"  <g clip-path="url(#{id})">"#);
+        write_svg_primitives(
+            &mut svg,
+            "    ",
+            &vp.polygons,
+            &vp.polylines,
+            &vp.points,
+            &vp.texts,
+            pr,
+            &map_pt,
+        );
+        let _ = writeln!(svg, "  </g>");
+    }
+
+    // 2. Layout foreground geometry (ModelSpace or PaperSpace frames/titleblocks/annotations)
+    write_svg_primitives(
+        &mut svg,
+        "  ",
+        &scene.polygons,
+        &scene.polylines,
+        &scene.points,
+        &scene.texts,
+        pr,
+        &map_pt,
+    );
 
     svg.push_str("</svg>\n");
 

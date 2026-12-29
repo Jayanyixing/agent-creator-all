@@ -22,13 +22,13 @@ use unicode_normalization::UnicodeNormalization;
 use zip::ZipArchive;
 
 use crate::ffi::{
-    parse_model_version, su_error_name, su_material_type_name, su_units_name, SUBoundingBox3D,
-    SUCameraRef, SUColor, SUComponentDefinitionRef, SUComponentInstanceRef, SUDrawingElementRef,
-    SUEdgeRef, SUEntitiesRef, SUEntityRef, SUFaceRef, SUGroupRef, SULayerFolderRef, SULayerRef,
-    SUMaterialRef, SUMeshHelperRef, SUModelRef, SUModelStatistics, SUPlane3D, SUPoint3D,
-    SUSceneRef, SUSectionPlaneRef, SUShadowInfoRef, SUTextureRef, SUTextureWriterRef,
-    SUTransformation, SUTypedValueRef, SUVector3D, SketchUpApi, SuMeshHelperGuard,
-    SuTextureWriterGuard, SuTypedValueGuard, SU_ERROR_NONE,
+    parse_model_version, su_error_name, su_material_type_name, su_units_name, CacheLoadError,
+    CacheLookup, FileIdentity, SUBoundingBox3D, SUCameraRef, SUColor, SUComponentDefinitionRef,
+    SUComponentInstanceRef, SUDrawingElementRef, SUEdgeRef, SUEntitiesRef, SUEntityRef, SUFaceRef,
+    SUGroupRef, SULayerFolderRef, SULayerRef, SUMaterialRef, SUMeshHelperRef, SUModelRef,
+    SUModelStatistics, SUPlane3D, SUPoint3D, SUSceneRef, SUSectionPlaneRef, SUShadowInfoRef,
+    SUTextureRef, SUTextureWriterRef, SUTransformation, SUTypedValueRef, SUVector3D, SketchUpApi,
+    SuMeshHelperGuard, SuTextureWriterGuard, SuTypedValueGuard, SU_ERROR_NONE,
 };
 use crate::version::check_expected_version;
 
@@ -839,6 +839,82 @@ pub fn read_skp_header_version(path: &Path) -> Option<String> {
         .map(String::from)
 }
 
+/// File bytes together with the verified POSIX `FileIdentity` and SHA-256 digest captured
+/// atomically (pre-read `fstat` == post-read `fstat` == post-read path `stat`).
+pub struct VerifiedFileRead {
+    pub identity: FileIdentity,
+    pub bytes: Vec<u8>,
+    pub sha256: String,
+}
+
+/// Verify that pre-read `fstat`, post-read `fstat`, post-read path `stat`, and byte length all agree.
+pub fn verify_consistent_file_identity(
+    pre_fd: &FileIdentity,
+    post_fd: &FileIdentity,
+    post_path: &FileIdentity,
+    bytes_read: usize,
+) -> Result<(), String> {
+    if pre_fd != post_fd {
+        return Err(format!(
+            "File '{}' changed while reading/hashing (fd stat identity changed mid-read)",
+            pre_fd.canonical_path.display()
+        ));
+    }
+    if pre_fd != post_path {
+        return Err(format!(
+            "File '{}' was replaced or modified at path while reading/hashing (path stat identity changed mid-read)",
+            pre_fd.canonical_path.display()
+        ));
+    }
+    if bytes_read as u64 != pre_fd.size {
+        return Err(format!(
+            "File '{}' size changed while reading/hashing (expected {} bytes, read {} bytes)",
+            pre_fd.canonical_path.display(),
+            pre_fd.size,
+            bytes_read
+        ));
+    }
+    Ok(())
+}
+
+/// Read an entire regular file while capturing pre-read `fstat`, post-read `fstat`, and post-read
+/// path `stat` so concurrent rename-replace or in-place mutation fails immediately.
+pub fn read_file_with_verified_identity(path: &Path) -> Result<VerifiedFileRead, String> {
+    let canon =
+        fs::canonicalize(path).map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
+    let mut file =
+        File::open(&canon).map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
+    let pre_meta = file
+        .metadata()
+        .map_err(|e| format!("Failed to fstat '{}': {e}", path.display()))?;
+    if !pre_meta.is_file() {
+        return Err(format!("Path '{}' is not a regular file", path.display()));
+    }
+    let pre_id = FileIdentity::from_metadata(canon.clone(), &pre_meta);
+
+    let mut bytes = Vec::with_capacity(usize::try_from(pre_id.size).unwrap_or(0));
+    file.read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
+
+    let post_fd_meta = file
+        .metadata()
+        .map_err(|e| format!("Failed to post-fstat '{}': {e}", path.display()))?;
+    let post_fd_id = FileIdentity::from_metadata(canon, &post_fd_meta);
+    let post_path_id = FileIdentity::from_path(path)?;
+
+    verify_consistent_file_identity(&pre_id, &post_fd_id, &post_path_id, bytes.len())?;
+
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    let sha256 = hex::encode(hasher.finalize());
+
+    Ok(VerifiedFileRead {
+        identity: pre_id,
+        bytes,
+        sha256,
+    })
+}
+
 /// Pure read-only container & header audit for `.skp` files (container-only scope).
 /// Cross-validates header major version against ZIP container presence, validates embedded
 /// thumbnail PNG decoding, and enforces `require_thumbnail` strictly as FAIL when absent.
@@ -860,11 +936,27 @@ pub fn audit_skp_with_options(
     require_thumbnail: bool,
     verify_sdk: bool,
 ) -> Result<Value, String> {
-    let raw = fs::read(path).map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
+    audit_skp_internal(
+        path,
+        expected_version,
+        min_bytes,
+        require_thumbnail,
+        verify_sdk,
+    )
+    .map(|(report, _, _)| report)
+}
+
+fn audit_skp_internal(
+    path: &Path,
+    expected_version: Option<&str>,
+    min_bytes: usize,
+    require_thumbnail: bool,
+    verify_sdk: bool,
+) -> Result<(Value, FileIdentity, String), String> {
+    let vread = read_file_with_verified_identity(path)?;
+    let raw = &vread.bytes;
     let size = raw.len();
-    let mut hasher = Sha256::new();
-    hasher.update(&raw);
-    let sha256 = hex::encode(hasher.finalize());
+    let sha256 = vread.sha256.clone();
     let header = parse_skp_header(&raw[..size.min(512)]);
     let header_major = header.get("major").and_then(|v| v.as_i64());
     let header_release_year = header.get("release_year").and_then(|v| v.as_i64());
@@ -1149,8 +1241,24 @@ pub fn audit_skp_with_options(
     }
 
     if verify_sdk {
-        match SketchUpApi::global().and_then(|api| {
-            let guard = api.open_model(path)?;
+        let pre_sdk_id = FileIdentity::from_path(path)?;
+        if pre_sdk_id != vread.identity {
+            SketchUpApi::invalidate_model_cache_if_loaded();
+            return Err(format!(
+                "File '{}' changed between audit read and SDK open (stat identity mismatch)",
+                path.display()
+            ));
+        }
+
+        let sdk_res = SketchUpApi::global().and_then(|api| {
+            let guard = api.open_model(&vread.identity.canonical_path)?;
+            let post_sdk_id = FileIdentity::from_path(path)?;
+            if post_sdk_id != vread.identity {
+                return Err(format!(
+                    "__CHANGED_DURING_SDK__:File '{}' changed while opening via SketchUpAPI.framework",
+                    path.display()
+                ));
+            }
             unsafe {
                 let mut v_maj: c_int = 0;
                 let mut v_min: c_int = 0;
@@ -1164,7 +1272,9 @@ pub fn audit_skp_with_options(
                     stats.entity_counts[0],
                 ))
             }
-        }) {
+        });
+
+        match sdk_res {
             Ok((model_ver, faces, edges)) => {
                 container.insert("sdk_verified".into(), json!(true));
                 add(
@@ -1174,6 +1284,10 @@ pub fn audit_skp_with_options(
                         "SketchUpAPI.framework opened model successfully (model {model_ver}, {faces} faces, {edges} edges)"
                     ),
                 );
+            }
+            Err(e) if e.starts_with("__CHANGED_DURING_SDK__:") => {
+                SketchUpApi::invalidate_model_cache_if_loaded();
+                return Err(e.trim_start_matches("__CHANGED_DURING_SDK__:").to_string());
             }
             Err(e) => {
                 container.insert("sdk_verified".into(), json!(false));
@@ -1195,14 +1309,14 @@ pub fn audit_skp_with_options(
         .filter(|c| c.get("status").and_then(|s| s.as_str()) == Some("WARN"))
         .count();
     let pass_count = checks.len() - fail_count - warn_count;
-    let abs_path = normalize_path_best_effort(path);
+    let abs_path = vread.identity.canonical_path.clone();
     let verification_scope = if verify_sdk {
         "container_and_sdk"
     } else {
         "container_only"
     };
 
-    Ok(json!({
+    let report = json!({
         "ok": fail_count == 0,
         "verification_scope": verification_scope,
         "path": abs_path.to_string_lossy(),
@@ -1212,7 +1326,8 @@ pub fn audit_skp_with_options(
         "container": Value::Object(container),
         "summary": { "pass": pass_count, "warn": warn_count, "fail": fail_count },
         "checks": checks
-    }))
+    });
+    Ok((report, vread.identity, sha256))
 }
 
 /// Safely extract embedded PNG thumbnail from a 2021+ `.skp` container.
@@ -1817,29 +1932,100 @@ fn get_entities_section_planes(api: &SketchUpApi, ents: SUEntitiesRef) -> Vec<SU
 
 // ---- Tool 1: skp_headless_info (strictly read-only) ----
 
+fn finalize_audit_sdk_check(
+    audit: &mut Value,
+    verified: bool,
+    status: &str,
+    message: String,
+) -> bool {
+    audit["verification_scope"] = json!("container_and_sdk");
+    if let Some(c) = audit.get_mut("container").and_then(|v| v.as_object_mut()) {
+        c.insert("sdk_verified".into(), json!(verified));
+    }
+    if let Some(arr) = audit.get_mut("checks").and_then(|v| v.as_array_mut()) {
+        arr.retain(|c| c.get("code").and_then(|v| v.as_str()) != Some("legacy_unverified_body"));
+        arr.push(json!({
+            "status": status,
+            "code": "sdk_readability",
+            "message": message
+        }));
+        let fail_count = arr
+            .iter()
+            .filter(|c| c.get("status").and_then(|s| s.as_str()) == Some("FAIL"))
+            .count();
+        let warn_count = arr
+            .iter()
+            .filter(|c| c.get("status").and_then(|s| s.as_str()) == Some("WARN"))
+            .count();
+        let pass_count = arr.len() - fail_count - warn_count;
+        audit["summary"] = json!({ "pass": pass_count, "warn": warn_count, "fail": fail_count });
+        audit["ok"] = json!(fail_count == 0);
+    }
+    audit.get("ok").and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
 pub fn headless_info(
     path: &Path,
     expected_version: Option<&str>,
     require_thumbnail: bool,
     verify_sdk: bool,
+    bypass_cache: bool,
 ) -> Result<Value, String> {
     let t0 = Instant::now();
-    let mut audit = audit_skp_with_options(path, expected_version, 1024, require_thumbnail, false)?;
+    let (mut audit, file_id, sha256) =
+        match audit_skp_internal(path, expected_version, 1024, require_thumbnail, false) {
+            Ok(v) => v,
+            Err(e) => {
+                SketchUpApi::invalidate_model_cache_if_loaded();
+                return Err(e);
+            }
+        };
+    let pre_sdk_audit_ok = audit.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
 
     if !verify_sdk {
-        let audit_ok = audit.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
         let elapsed_ms = round_n(t0.elapsed().as_secs_f64() * 1000.0, 1);
         return Ok(json!({
-            "ok": audit_ok,
+            "ok": pre_sdk_audit_ok,
             "verification_scope": "container_only",
             "engine": "sketchup-mcp-rs/headless",
             "elapsed_ms": elapsed_ms,
+            "cache_hit": false,
+            "sdk_verified": false,
             "audit": audit
         }));
     }
 
-    let api = SketchUpApi::global()?;
-    api.with_cached_model(path, |model, load_status, cache_hit| unsafe {
+    let api = match SketchUpApi::global() {
+        Ok(api) => api,
+        Err(sdk_err) => {
+            finalize_audit_sdk_check(
+                &mut audit,
+                false,
+                "FAIL",
+                format!("SketchUpAPI.framework unavailable: {sdk_err}"),
+            );
+            return Ok(json!({
+                "ok": false,
+                "verification_scope": "container_and_sdk",
+                "engine": "sketchup-mcp-rs/headless",
+                "elapsed_ms": round_n(t0.elapsed().as_secs_f64() * 1000.0, 1),
+                "cache_hit": false,
+                "sdk_verified": false,
+                "sdk_error": sdk_err,
+                "audit": audit
+            }));
+        }
+    };
+
+    let force_fresh = bypass_cache || !pre_sdk_audit_ok;
+    let lookup = CacheLookup {
+        expected_identity: Some(&file_id),
+        required_sha256: Some(&sha256),
+        force_fresh,
+        allow_cache_store: !bypass_cache && pre_sdk_audit_ok,
+    };
+
+    match api.with_cached_model_verified(path, lookup, |model, load_status, cache_hit| unsafe {
         let mut v_maj: c_int = 0;
         let mut v_min: c_int = 0;
         let mut v_build: c_int = 0;
@@ -1860,35 +2046,16 @@ pub fn headless_info(
         let mut stats = SUModelStatistics::default();
         let _ = (api.SUModelGetStatistics)(model, &mut stats);
 
-        // Reflect successful SDK readability in the embedded audit section.
-        audit["verification_scope"] = json!("container_and_sdk");
-        if let Some(c) = audit.get_mut("container").and_then(|v| v.as_object_mut()) {
-            c.insert("sdk_verified".into(), json!(true));
-        }
-        if let Some(arr) = audit.get_mut("checks").and_then(|v| v.as_array_mut()) {
-            arr.retain(|c| c.get("code").and_then(|v| v.as_str()) != Some("legacy_unverified_body"));
-            arr.push(json!({
-                "status": "PASS",
-                "code": "sdk_readability",
-                "message": format!(
-                    "SketchUpAPI.framework opened model successfully (model {v_maj}.{v_min}.{v_build}, {} faces, {} edges)",
-                    stats.entity_counts[1],
-                    stats.entity_counts[0]
-                )
-            }));
-            let fail_count = arr
-                .iter()
-                .filter(|c| c.get("status").and_then(|s| s.as_str()) == Some("FAIL"))
-                .count();
-            let warn_count = arr
-                .iter()
-                .filter(|c| c.get("status").and_then(|s| s.as_str()) == Some("WARN"))
-                .count();
-            let pass_count = arr.len() - fail_count - warn_count;
-            audit["summary"] = json!({ "pass": pass_count, "warn": warn_count, "fail": fail_count });
-            audit["ok"] = json!(fail_count == 0);
-        }
-        let audit_ok = audit.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        let audit_ok = finalize_audit_sdk_check(
+            &mut audit,
+            true,
+            "PASS",
+            format!(
+                "SketchUpAPI.framework opened model successfully (model {v_maj}.{v_min}.{v_build}, {} faces, {} edges)",
+                stats.entity_counts[1],
+                stats.entity_counts[0]
+            ),
+        );
 
         let mut ents = SUEntitiesRef::null();
         let _ = (api.SUModelGetEntities)(model, &mut ents);
@@ -1950,6 +2117,7 @@ pub fn headless_info(
             "framework": api.framework_path.to_string_lossy(),
             "elapsed_ms": elapsed_ms,
             "cache_hit": cache_hit,
+            "sdk_verified": true,
             "load_status": if load_status == 1 { "more_recent_version" } else { "success" },
             "model_version": format!("{v_maj}.{v_min}.{v_build}"),
             "name": name,
@@ -1983,7 +2151,30 @@ pub fn headless_info(
             "shadow_info": shadow_info,
             "audit": audit
         }))
-    })
+    }) {
+        Ok(val) => Ok(val),
+        Err(CacheLoadError::SdkOpenFailed(sdk_err)) => {
+            finalize_audit_sdk_check(
+                &mut audit,
+                false,
+                "FAIL",
+                format!("SketchUpAPI.framework failed to open model: {sdk_err}"),
+            );
+            Ok(json!({
+                "ok": false,
+                "verification_scope": "container_and_sdk",
+                "engine": "sketchup-mcp-rs/headless",
+                "api_version": format!("{}.{}", api.api_major, api.api_minor),
+                "framework": api.framework_path.to_string_lossy(),
+                "elapsed_ms": round_n(t0.elapsed().as_secs_f64() * 1000.0, 1),
+                "cache_hit": false,
+                "sdk_verified": false,
+                "sdk_error": sdk_err,
+                "audit": audit
+            }))
+        }
+        Err(other) => Err(other.into_string()),
+    }
 }
 
 // ---- Tool 2: skp_headless_scenes ----

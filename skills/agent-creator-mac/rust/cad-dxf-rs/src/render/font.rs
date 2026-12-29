@@ -4,7 +4,7 @@
 use std::fs;
 use std::sync::OnceLock;
 
-use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{FillRule, Mask, Paint, PathBuilder, Pixmap, Stroke, Transform};
 use ttf_parser::{Face, OutlineBuilder};
 
 use crate::render::scene::{TextHAlign, TextVAlign};
@@ -103,6 +103,7 @@ pub fn draw_text_pixmap(
     halign: TextHAlign,
     valign: TextVAlign,
     color: [u8; 3],
+    clip_mask: Option<&Mask>,
 ) {
     if lines.is_empty() || height_px < 1.2 {
         return;
@@ -184,7 +185,7 @@ pub fn draw_text_pixmap(
                 }
 
                 if let Some(path) = builder.pb.finish() {
-                    pixmap.fill_path(&path, &paint, FillRule::Winding, text_tf, None);
+                    pixmap.fill_path(&path, &paint, FillRule::Winding, text_tf, clip_mask);
                 }
             }
             return;
@@ -201,6 +202,7 @@ pub fn draw_text_pixmap(
         valign,
         text_tf,
         &paint,
+        clip_mask,
     );
 }
 
@@ -214,6 +216,7 @@ fn draw_stroke_fallback(
     valign: TextVAlign,
     text_tf: Transform,
     paint: &Paint<'_>,
+    clip_mask: Option<&Mask>,
 ) {
     let char_w = h * 0.62 * wf;
     let step_x = h * 0.78 * wf;
@@ -254,7 +257,7 @@ fn draw_stroke_fallback(
             line_join: tiny_skia::LineJoin::Round,
             ..Stroke::default()
         };
-        pixmap.stroke_path(&path, paint, &stroke, text_tf, None);
+        pixmap.stroke_path(&path, paint, &stroke, text_tf, clip_mask);
     }
 }
 

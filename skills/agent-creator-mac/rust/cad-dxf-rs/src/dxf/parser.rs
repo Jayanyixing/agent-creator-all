@@ -1,4 +1,5 @@
-//! Fast native Rust ASCII DXF parser supporting HEADER, TABLES, BLOCKS, ENTITIES, and OBJECTS.
+//! Fast native Rust ASCII DXF parser supporting HEADER, TABLES, BLOCKS, ENTITIES, and OBJECTS
+//! with strict line-tracked numeric/structural validation and full PaperSpace VIEWPORT parsing.
 
 use std::collections::HashMap;
 use std::fs;
@@ -6,43 +7,42 @@ use std::path::Path;
 
 use crate::dxf::geom::{Point2, Point3};
 use crate::dxf::model::{
-    Block, BlockRecord, CommonEntity, DxfDocument, Entity, EntityKind, HatchBoundary, HatchEdge,
-    Header, Layer, LayoutObject, LwVertex, TextData,
+    Block, BlockRecord, CommonEntity, DxfDocument, DxfLoadError, Entity, EntityKind, HatchBoundary,
+    HatchEdge, Header, Layer, LayoutObject, LwVertex, ParseErrorItem, TextData, ViewportData,
 };
 
 const BINARY_DXF_SENTINEL: &[u8] = b"AutoCAD Binary DXF";
+const MAX_PARSE_ERRORS: usize = 64;
 
 /// Parse an ASCII DXF file from disk.
-pub fn parse_file(path: &Path) -> Result<DxfDocument, String> {
+pub fn parse_file(path: &Path) -> Result<DxfDocument, DxfLoadError> {
     if path
         .extension()
         .and_then(|s| s.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("dwg"))
     {
-        return Err(
+        return Err(DxfLoadError::simple(
             "ezdxf/cad-dxf-rs cannot read DWG directly. Use `autocad_convert` (DWG -> DXF) \
-             or `autocad_run_lisp` / `autocad_live_*` to work directly with DWG."
-                .to_string(),
-        );
+             or `autocad_run_lisp` / `autocad_live_*` to work directly with DWG.",
+        ));
     }
-    let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let bytes = fs::read(path)
+        .map_err(|e| DxfLoadError::simple(format!("cannot read {}: {e}", path.display())))?;
     parse_bytes(&bytes, &path.display().to_string())
 }
 
 /// Decode raw DXF bytes to UTF-8 string, respecting legacy `$DWGCODEPAGE` if non-UTF-8.
-fn decode_dxf_bytes(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>, String> {
+fn decode_dxf_bytes(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>, DxfLoadError> {
     if bytes.starts_with(BINARY_DXF_SENTINEL) {
-        return Err(
-            "Binary DXF is not supported directly; convert to ASCII DXF via autocad_convert."
-                .to_string(),
-        );
+        return Err(DxfLoadError::simple(
+            "Binary DXF is not supported directly; convert to ASCII DXF via autocad_convert.",
+        ));
     }
     if bytes.starts_with(b"AC10") && bytes.len() >= 6 && bytes[6..bytes.len().min(32)].contains(&0)
     {
-        return Err(
-            "Input appears to be a binary DWG file, not an ASCII DXF. Convert first with autocad_convert."
-                .to_string(),
-        );
+        return Err(DxfLoadError::simple(
+            "Input appears to be a binary DWG file, not an ASCII DXF. Convert first with autocad_convert.",
+        ));
     }
 
     let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
@@ -67,108 +67,310 @@ fn decode_dxf_bytes(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>, String> {
     Ok(decoded)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Tag<'a> {
+    code: i32,
+    value: &'a str,
+    code_line: usize,
+    value_line: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NumericKind {
+    Float,
+    Int,
+}
+
+/// Official DXF numeric group code ranges (aligned with AutoCAD DXF Reference & `ezdxf.lldxf.types`).
+fn numeric_kind(code: i32) -> Option<NumericKind> {
+    match code {
+        10..=59 | 110..=149 | 210..=239 | 460..=469 | 1010..=1059 => Some(NumericKind::Float),
+        60..=79
+        | 90..=99
+        | 160..=179
+        | 270..=299
+        | 370..=389
+        | 400..=409
+        | 420..=429
+        | 440..=459
+        | 1060..=1071 => Some(NumericKind::Int),
+        _ => None,
+    }
+}
+
+fn push_error(errors: &mut Vec<ParseErrorItem>, item: ParseErrorItem) {
+    if errors.len() < MAX_PARSE_ERRORS {
+        errors.push(item);
+    }
+}
+
+fn validate_tag(
+    tag: Tag<'_>,
+    context: &str,
+    handle: Option<&str>,
+    errors: &mut Vec<ParseErrorItem>,
+) {
+    let Some(kind) = numeric_kind(tag.code) else {
+        return;
+    };
+    let trimmed = tag.value.trim();
+    match kind {
+        NumericKind::Float => {
+            let valid = trimmed.parse::<f64>().ok().is_some_and(|v| v.is_finite());
+            if !valid {
+                let handle_desc = handle
+                    .filter(|h| !h.is_empty())
+                    .map(|h| format!(" (handle #{h})"))
+                    .unwrap_or_default();
+                push_error(
+                    errors,
+                    ParseErrorItem {
+                        handle: handle.filter(|h| !h.is_empty()).map(String::from),
+                        group_code: Some(tag.code),
+                        line: tag.value_line,
+                        value: trimmed.to_string(),
+                        message: format!(
+                            "Invalid finite float value {trimmed:?} for group code {} on {context}{handle_desc} at line {}",
+                            tag.code, tag.value_line
+                        ),
+                    },
+                );
+            }
+        }
+        NumericKind::Int => {
+            if trimmed.parse::<i64>().is_err() {
+                let handle_desc = handle
+                    .filter(|h| !h.is_empty())
+                    .map(|h| format!(" (handle #{h})"))
+                    .unwrap_or_default();
+                push_error(
+                    errors,
+                    ParseErrorItem {
+                        handle: handle.filter(|h| !h.is_empty()).map(String::from),
+                        group_code: Some(tag.code),
+                        line: tag.value_line,
+                        value: trimmed.to_string(),
+                        message: format!(
+                            "Invalid integer value {trimmed:?} for group code {} on {context}{handle_desc} at line {}",
+                            tag.code, tag.value_line
+                        ),
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn extract_record_handle(rec: &[Tag<'_>]) -> Option<String> {
+    rec.iter()
+        .find(|t| t.code == 5 && !t.value.trim().is_empty())
+        .or_else(|| {
+            rec.iter()
+                .find(|t| t.code == 105 && !t.value.trim().is_empty())
+        })
+        .map(|t| t.value.trim().to_string())
+}
+
+fn validate_record_tags(
+    rec: &[Tag<'_>],
+    context: &str,
+    fallback_handle: Option<&str>,
+    errors: &mut Vec<ParseErrorItem>,
+) -> Option<String> {
+    let handle = extract_record_handle(rec)
+        .or_else(|| fallback_handle.filter(|h| !h.is_empty()).map(String::from));
+    for &tag in rec {
+        validate_tag(tag, context, handle.as_deref(), errors);
+    }
+    handle
+}
+
+fn try_f64(s: &str) -> Option<f64> {
+    s.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn try_i32(s: &str) -> Option<i32> {
+    let v = s.trim().parse::<i64>().ok()?;
+    if v >= i32::MIN as i64 && v <= i32::MAX as i64 {
+        Some(v as i32)
+    } else if v >= 0 && v <= u32::MAX as i64 {
+        Some(v as u32 as i32)
+    } else {
+        None
+    }
+}
+
+fn try_u32(s: &str) -> Option<u32> {
+    s.trim().parse::<u32>().ok()
+}
+
 struct PairStream<'a> {
-    pairs: Vec<(i32, &'a str)>,
+    tags: Vec<Tag<'a>>,
     pos: usize,
+    last_line: usize,
 }
 
 impl<'a> PairStream<'a> {
-    fn from_str(text: &'a str, source_label: &str) -> Result<(Self, Vec<String>), String> {
-        let mut pairs = Vec::with_capacity(text.len() / 16);
-        let mut warnings = Vec::new();
+    fn from_str(
+        text: &'a str,
+        source_label: &str,
+    ) -> Result<(Self, Vec<ParseErrorItem>), DxfLoadError> {
+        let mut tags = Vec::with_capacity(text.len() / 16);
+        let mut errors = Vec::new();
         let mut lines = text.lines();
         let mut line_no = 0usize;
+        let mut saw_eof = false;
 
-        while let Some(code_line) = lines.next() {
+        while let Some(code_line_str) = lines.next() {
             line_no += 1;
-            let trimmed_code = code_line.trim();
+            let code_line = line_no;
+            let trimmed_code = code_line_str.trim();
             if trimmed_code.is_empty() {
-                // Skip trailing blank lines at EOF
+                // Skip trailing blank lines at end of file
                 if lines.clone().all(|l| l.trim().is_empty()) {
                     break;
                 }
-                return Err(format!(
-                    "{source_label} is not a valid DXF: empty group code at line {line_no}"
-                ));
+                push_error(
+                    &mut errors,
+                    ParseErrorItem {
+                        handle: None,
+                        group_code: None,
+                        line: code_line,
+                        value: String::new(),
+                        message: format!("Empty DXF group code at line {code_line}"),
+                    },
+                );
+                return Err(DxfLoadError::from_parse_errors(source_label, errors));
             }
-            let code: i32 = trimmed_code.parse().map_err(|_| {
-                format!(
-                    "{source_label} is not a valid DXF: invalid group code {trimmed_code:?} at line {line_no}"
-                )
-            })?;
-            let Some(val_line) = lines.next() else {
-                warnings.push(format!(
-                    "Truncated DXF pair after group code {code} at line {line_no}"
-                ));
+            let Ok(code) = trimmed_code.parse::<i32>() else {
+                push_error(
+                    &mut errors,
+                    ParseErrorItem {
+                        handle: None,
+                        group_code: None,
+                        line: code_line,
+                        value: trimmed_code.to_string(),
+                        message: format!(
+                            "Invalid DXF group code {trimmed_code:?} at line {code_line}"
+                        ),
+                    },
+                );
+                return Err(DxfLoadError::from_parse_errors(source_label, errors));
+            };
+            let Some(val_line_str) = lines.next() else {
+                push_error(
+                    &mut errors,
+                    ParseErrorItem {
+                        handle: None,
+                        group_code: Some(code),
+                        line: code_line,
+                        value: String::new(),
+                        message: format!(
+                            "Truncated DXF: unpaired trailing group code {code} at line {code_line}"
+                        ),
+                    },
+                );
                 break;
             };
             line_no += 1;
-            let val = val_line.strip_suffix('\r').unwrap_or(val_line);
-            pairs.push((code, val));
+            let value_line = line_no;
+            let val = val_line_str.strip_suffix('\r').unwrap_or(val_line_str);
+            tags.push(Tag {
+                code,
+                value: val,
+                code_line,
+                value_line,
+            });
             if code == 0 && val.trim() == "EOF" {
+                saw_eof = true;
                 break;
             }
         }
 
-        if pairs.is_empty() {
-            return Err(format!("{source_label} is not a valid DXF: empty file"));
+        if tags.is_empty() {
+            push_error(
+                &mut errors,
+                ParseErrorItem {
+                    handle: None,
+                    group_code: None,
+                    line: line_no.max(1),
+                    value: String::new(),
+                    message: "Empty DXF file".to_string(),
+                },
+            );
+            return Err(DxfLoadError::from_parse_errors(source_label, errors));
         }
-        let has_structure = pairs
+        let has_structure = tags
             .iter()
-            .any(|(c, v)| *c == 0 && matches!(v.trim(), "SECTION" | "EOF"));
+            .any(|t| t.code == 0 && matches!(t.value.trim(), "SECTION" | "EOF"));
         if !has_structure {
-            return Err(format!(
-                "{source_label} is not a valid DXF: missing SECTION/EOF markers"
-            ));
+            push_error(
+                &mut errors,
+                ParseErrorItem {
+                    handle: None,
+                    group_code: None,
+                    line: tags[0].code_line,
+                    value: tags[0].value.trim().to_string(),
+                    message: "Missing SECTION/EOF DXF markers".to_string(),
+                },
+            );
+            return Err(DxfLoadError::from_parse_errors(source_label, errors));
         }
-        if !pairs.iter().any(|(c, v)| *c == 0 && v.trim() == "EOF") {
-            warnings.push("Missing EOF marker at end of DXF".to_string());
+        if !saw_eof {
+            let eof_line = line_no.max(1);
+            push_error(
+                &mut errors,
+                ParseErrorItem {
+                    handle: None,
+                    group_code: Some(0),
+                    line: eof_line,
+                    value: String::new(),
+                    message: format!(
+                        "Truncated DXF: missing terminal (0, EOF) marker (file ended at line {eof_line})"
+                    ),
+                },
+            );
         }
 
-        Ok((Self { pairs, pos: 0 }, warnings))
+        Ok((
+            Self {
+                tags,
+                pos: 0,
+                last_line: line_no.max(1),
+            },
+            errors,
+        ))
     }
 
-    fn peek(&self) -> Option<(i32, &'a str)> {
-        self.pairs.get(self.pos).copied()
+    fn peek(&self) -> Option<Tag<'a>> {
+        self.tags.get(self.pos).copied()
     }
 
-    fn next(&mut self) -> Option<(i32, &'a str)> {
-        let p = self.pairs.get(self.pos).copied()?;
+    fn next(&mut self) -> Option<Tag<'a>> {
+        let t = self.tags.get(self.pos).copied()?;
         self.pos += 1;
-        Some(p)
+        Some(t)
     }
 
-    /// Collect all pairs belonging to the current record (after its `(0, TYPE)` header),
-    /// stopping right before the next `(0, ...)` pair.
-    fn collect_record(&mut self) -> Vec<(i32, &'a str)> {
+    /// Collect all tags belonging to the current record (after its `(0, TYPE)` header),
+    /// stopping right before the next `(0, ...)` tag.
+    fn collect_record(&mut self) -> Vec<Tag<'a>> {
         let mut out = Vec::new();
-        while let Some((c, v)) = self.peek() {
-            if c == 0 {
+        while let Some(t) = self.peek() {
+            if t.code == 0 {
                 break;
             }
             self.pos += 1;
-            out.push((c, v));
+            out.push(t);
         }
         out
     }
 }
 
-fn parse_f64(s: &str) -> f64 {
-    s.trim().parse::<f64>().unwrap_or(0.0)
-}
-
-fn parse_i32(s: &str) -> i32 {
-    s.trim().parse::<i32>().unwrap_or(0)
-}
-
-fn parse_u32(s: &str) -> Option<u32> {
-    s.trim().parse::<u32>().ok()
-}
-
-/// Parse an ASCII DXF from raw bytes.
-pub fn parse_bytes(bytes: &[u8], source_label: &str) -> Result<DxfDocument, String> {
+/// Parse an ASCII DXF from raw bytes with strict coordinate/numeric and truncation validation.
+pub fn parse_bytes(bytes: &[u8], source_label: &str) -> Result<DxfDocument, DxfLoadError> {
     let text = decode_dxf_bytes(bytes)?;
-    let (mut stream, mut warnings) = PairStream::from_str(&text, source_label)?;
+    let (mut stream, mut errors) = PairStream::from_str(&text, source_label)?;
 
     let mut header = Header::default();
     let mut layers: HashMap<String, Layer> = HashMap::new();
@@ -177,32 +379,67 @@ pub fn parse_bytes(bytes: &[u8], source_label: &str) -> Result<DxfDocument, Stri
     let mut entities: Vec<Entity> = Vec::new();
     let mut layouts: Vec<LayoutObject> = Vec::new();
 
-    while let Some((code, val)) = stream.next() {
-        let vtrim = val.trim();
-        if code == 0 && vtrim == "EOF" {
+    while let Some(tag) = stream.next() {
+        let vtrim = tag.value.trim();
+        if tag.code == 0 && vtrim == "EOF" {
             break;
         }
-        if code == 0 && vtrim == "SECTION" {
-            let Some((nc, nval)) = stream.next() else {
-                warnings.push("Truncated SECTION header".to_string());
+        if tag.code == 0 && vtrim == "SECTION" {
+            let Some(name_tag) = stream.next() else {
+                push_error(
+                    &mut errors,
+                    ParseErrorItem {
+                        handle: None,
+                        group_code: Some(0),
+                        line: tag.value_line,
+                        value: "SECTION".to_string(),
+                        message: format!(
+                            "Truncated SECTION header starting at line {}: missing section name (group code 2)",
+                            tag.value_line
+                        ),
+                    },
+                );
                 break;
             };
-            if nc != 2 {
-                warnings.push(format!("Expected section name (code 2), got code {nc}"));
+            if name_tag.code != 2 {
+                push_error(
+                    &mut errors,
+                    ParseErrorItem {
+                        handle: None,
+                        group_code: Some(name_tag.code),
+                        line: name_tag.code_line,
+                        value: name_tag.value.trim().to_string(),
+                        message: format!(
+                            "Expected SECTION name (group code 2) after SECTION at line {}, got group code {}",
+                            tag.value_line, name_tag.code
+                        ),
+                    },
+                );
                 continue;
             }
-            let sec_name = nval.trim().to_ascii_uppercase();
+            let sec_name = name_tag.value.trim().to_ascii_uppercase();
+            let sec_line = tag.value_line;
             match sec_name.as_str() {
-                "HEADER" => parse_header(&mut stream, &mut header, &mut warnings),
-                "TABLES" => {
-                    parse_tables(&mut stream, &mut layers, &mut block_records, &mut warnings)
+                "HEADER" => parse_header(&mut stream, sec_line, &mut header, &mut errors),
+                "TABLES" => parse_tables(
+                    &mut stream,
+                    sec_line,
+                    &mut layers,
+                    &mut block_records,
+                    &mut errors,
+                ),
+                "BLOCKS" => parse_blocks(&mut stream, sec_line, &mut blocks, &mut errors),
+                "ENTITIES" => {
+                    parse_entities_section(&mut stream, sec_line, &mut entities, &mut errors)
                 }
-                "BLOCKS" => parse_blocks(&mut stream, &mut blocks, &mut warnings),
-                "ENTITIES" => parse_entities_section(&mut stream, &mut entities, &mut warnings),
-                "OBJECTS" => parse_objects(&mut stream, &mut layouts, &mut warnings),
-                _ => skip_section(&mut stream, &mut warnings),
+                "OBJECTS" => parse_objects(&mut stream, sec_line, &mut layouts, &mut errors),
+                _ => skip_section(&mut stream, &sec_name, sec_line, &mut errors),
             }
         }
+    }
+
+    if !errors.is_empty() {
+        return Err(DxfLoadError::from_parse_errors(source_label, errors));
     }
 
     // Ensure layer "0" always exists implicitly if DXF omitted TABLES
@@ -210,6 +447,7 @@ pub fn parse_bytes(bytes: &[u8], source_label: &str) -> Result<DxfDocument, Stri
         layers.insert(
             "0".to_string(),
             Layer {
+                handle: String::new(),
                 name: "0".to_string(),
                 raw_color: 7,
                 true_color: None,
@@ -228,67 +466,164 @@ pub fn parse_bytes(bytes: &[u8], source_label: &str) -> Result<DxfDocument, Stri
         blocks,
         entities,
         layouts,
-        parse_warnings: warnings,
+        parse_warnings: Vec::new(),
     })
 }
 
-fn skip_section(stream: &mut PairStream<'_>, warnings: &mut Vec<String>) {
-    while let Some((c, v)) = stream.next() {
-        if c == 0 && v.trim() == "ENDSEC" {
+fn skip_section(
+    stream: &mut PairStream<'_>,
+    sec_name: &str,
+    sec_line: usize,
+    errors: &mut Vec<ParseErrorItem>,
+) {
+    while let Some(tag) = stream.next() {
+        let vt = tag.value.trim();
+        if tag.code == 0 && vt == "ENDSEC" {
             return;
         }
-        if c == 0 && v.trim() == "EOF" {
-            warnings.push("Section terminated prematurely by EOF".to_string());
+        if tag.code == 0 && vt == "EOF" {
+            push_error(
+                errors,
+                ParseErrorItem {
+                    handle: None,
+                    group_code: Some(0),
+                    line: tag.value_line,
+                    value: "EOF".to_string(),
+                    message: format!(
+                        "Unclosed SECTION {sec_name} (started at line {sec_line}): terminated prematurely by EOF at line {}",
+                        tag.value_line
+                    ),
+                },
+            );
             return;
         }
     }
-    warnings.push("Unterminated SECTION at end of file".to_string());
+    push_error(
+        errors,
+        ParseErrorItem {
+            handle: None,
+            group_code: Some(0),
+            line: stream.last_line,
+            value: String::new(),
+            message: format!(
+                "Unclosed SECTION {sec_name} (started at line {sec_line}): missing ENDSEC before end of file at line {}",
+                stream.last_line
+            ),
+        },
+    );
 }
 
-fn parse_header(stream: &mut PairStream<'_>, header: &mut Header, warnings: &mut Vec<String>) {
+fn parse_header(
+    stream: &mut PairStream<'_>,
+    sec_line: usize,
+    header: &mut Header,
+    errors: &mut Vec<ParseErrorItem>,
+) {
     let mut current_var = String::new();
     let mut extmin = [0.0f64; 3];
     let mut extmax = [0.0f64; 3];
     let mut has_extmin = false;
     let mut has_extmax = false;
+    let mut saw_endsec = false;
 
-    while let Some((c, v)) = stream.next() {
-        let vt = v.trim();
-        if c == 0 && vt == "ENDSEC" {
+    while let Some(tag) = stream.next() {
+        let vt = tag.value.trim();
+        if tag.code == 0 && vt == "ENDSEC" {
+            saw_endsec = true;
             break;
         }
-        if c == 0 && vt == "EOF" {
-            warnings.push("HEADER section missing ENDSEC".to_string());
+        if tag.code == 0 && vt == "EOF" {
+            push_error(
+                errors,
+                ParseErrorItem {
+                    handle: None,
+                    group_code: Some(0),
+                    line: tag.value_line,
+                    value: "EOF".to_string(),
+                    message: format!(
+                        "Unclosed HEADER section (started at line {sec_line}): missing ENDSEC before EOF at line {}",
+                        tag.value_line
+                    ),
+                },
+            );
+            saw_endsec = true;
             break;
         }
-        if c == 9 {
+        if tag.code == 9 {
             current_var = vt.to_ascii_uppercase();
             continue;
         }
+
+        let ctx = if current_var.is_empty() {
+            "HEADER"
+        } else {
+            current_var.as_str()
+        };
+        validate_tag(tag, ctx, None, errors);
+
         match current_var.as_str() {
-            "$ACADVER" if c == 1 => header.acadver = vt.to_string(),
-            "$INSUNITS" if c == 70 => header.insunits = parse_i32(vt),
-            "$DWGCODEPAGE" if c == 3 => header.dwgcodepage = vt.to_string(),
-            "$EXTMIN" => match c {
-                10 => {
-                    extmin[0] = parse_f64(vt);
-                    has_extmin = true;
+            "$ACADVER" if tag.code == 1 => header.acadver = vt.to_string(),
+            "$INSUNITS" if tag.code == 70 => {
+                if let Some(v) = try_i32(vt) {
+                    header.insunits = v;
                 }
-                20 => extmin[1] = parse_f64(vt),
-                30 => extmin[2] = parse_f64(vt),
+            }
+            "$DWGCODEPAGE" if tag.code == 3 => header.dwgcodepage = vt.to_string(),
+            "$EXTMIN" => match tag.code {
+                10 => {
+                    if let Some(v) = try_f64(vt) {
+                        extmin[0] = v;
+                        has_extmin = true;
+                    }
+                }
+                20 => {
+                    if let Some(v) = try_f64(vt) {
+                        extmin[1] = v;
+                    }
+                }
+                30 => {
+                    if let Some(v) = try_f64(vt) {
+                        extmin[2] = v;
+                    }
+                }
                 _ => {}
             },
-            "$EXTMAX" => match c {
+            "$EXTMAX" => match tag.code {
                 10 => {
-                    extmax[0] = parse_f64(vt);
-                    has_extmax = true;
+                    if let Some(v) = try_f64(vt) {
+                        extmax[0] = v;
+                        has_extmax = true;
+                    }
                 }
-                20 => extmax[1] = parse_f64(vt),
-                30 => extmax[2] = parse_f64(vt),
+                20 => {
+                    if let Some(v) = try_f64(vt) {
+                        extmax[1] = v;
+                    }
+                }
+                30 => {
+                    if let Some(v) = try_f64(vt) {
+                        extmax[2] = v;
+                    }
+                }
                 _ => {}
             },
             _ => {}
         }
+    }
+    if !saw_endsec {
+        push_error(
+            errors,
+            ParseErrorItem {
+                handle: None,
+                group_code: Some(0),
+                line: stream.last_line,
+                value: String::new(),
+                message: format!(
+                    "Unclosed HEADER section (started at line {sec_line}): missing ENDSEC before end of file at line {}",
+                    stream.last_line
+                ),
+            },
+        );
     }
     if has_extmin {
         header.extmin = Some(Point3::new(extmin[0], extmin[1], extmin[2]));
@@ -300,50 +635,144 @@ fn parse_header(stream: &mut PairStream<'_>, header: &mut Header, warnings: &mut
 
 fn parse_tables(
     stream: &mut PairStream<'_>,
+    sec_line: usize,
     layers: &mut HashMap<String, Layer>,
     block_records: &mut Vec<BlockRecord>,
-    warnings: &mut Vec<String>,
+    errors: &mut Vec<ParseErrorItem>,
 ) {
-    let mut in_table = String::new();
-    while let Some((c, v)) = stream.next() {
-        let vt = v.trim();
-        if c == 0 && vt == "ENDSEC" {
+    let mut in_table: Option<(String, usize)> = None;
+    while let Some(tag) = stream.next() {
+        let vt = tag.value.trim();
+        if tag.code == 0 && vt == "ENDSEC" {
+            if let Some((tname, tline)) = in_table.take() {
+                push_error(
+                    errors,
+                    ParseErrorItem {
+                        handle: None,
+                        group_code: Some(0),
+                        line: tag.value_line,
+                        value: "ENDSEC".to_string(),
+                        message: format!(
+                            "Unclosed TABLE {tname} (started at line {tline}): missing ENDTAB before ENDSEC at line {}",
+                            tag.value_line
+                        ),
+                    },
+                );
+            }
             return;
         }
-        if c == 0 && vt == "EOF" {
-            warnings.push("TABLES section missing ENDSEC".to_string());
+        if tag.code == 0 && vt == "EOF" {
+            if let Some((tname, tline)) = in_table.take() {
+                push_error(
+                    errors,
+                    ParseErrorItem {
+                        handle: None,
+                        group_code: Some(0),
+                        line: tag.value_line,
+                        value: "EOF".to_string(),
+                        message: format!(
+                            "Unclosed TABLE {tname} (started at line {tline}): missing ENDTAB before EOF at line {}",
+                            tag.value_line
+                        ),
+                    },
+                );
+            }
+            push_error(
+                errors,
+                ParseErrorItem {
+                    handle: None,
+                    group_code: Some(0),
+                    line: tag.value_line,
+                    value: "EOF".to_string(),
+                    message: format!(
+                        "Unclosed TABLES section (started at line {sec_line}): missing ENDSEC before EOF at line {}",
+                        tag.value_line
+                    ),
+                },
+            );
             return;
         }
-        if c == 0 && vt == "TABLE" {
+        if tag.code == 0 && vt == "TABLE" {
+            if let Some((prev_name, prev_line)) = in_table.take() {
+                push_error(
+                    errors,
+                    ParseErrorItem {
+                        handle: None,
+                        group_code: Some(0),
+                        line: tag.value_line,
+                        value: "TABLE".to_string(),
+                        message: format!(
+                            "Unclosed TABLE {prev_name} (started at line {prev_line}): missing ENDTAB before next TABLE at line {}",
+                            tag.value_line
+                        ),
+                    },
+                );
+            }
             let rec = stream.collect_record();
-            in_table = rec
+            validate_record_tags(&rec, "TABLE", None, errors);
+            let tname = rec
                 .iter()
-                .find(|(rc, _)| *rc == 2)
-                .map(|(_, rv)| rv.trim().to_ascii_uppercase())
+                .find(|t| t.code == 2)
+                .map(|t| t.value.trim().to_ascii_uppercase())
                 .unwrap_or_default();
+            in_table = Some((tname, tag.value_line));
             continue;
         }
-        if c == 0 && vt == "ENDTAB" {
-            in_table.clear();
-            continue;
-        }
-        if c == 0 {
+        if tag.code == 0 && vt == "ENDTAB" {
             let rec = stream.collect_record();
-            if in_table == "LAYER" && vt.eq_ignore_ascii_case("LAYER") {
-                if let Some(layer) = build_layer(&rec) {
-                    layers.insert(layer.name.clone(), layer);
-                }
-            } else if in_table == "BLOCK_RECORD" && vt.eq_ignore_ascii_case("BLOCK_RECORD") {
-                if let Some(br) = build_block_record(&rec) {
-                    block_records.push(br);
+            validate_record_tags(&rec, "ENDTAB", None, errors);
+            in_table = None;
+            continue;
+        }
+        if tag.code == 0 {
+            let rec = stream.collect_record();
+            let rec_type = vt.to_ascii_uppercase();
+            validate_record_tags(&rec, &rec_type, None, errors);
+            if let Some((ref tname, _)) = in_table {
+                if tname == "LAYER" && rec_type == "LAYER" {
+                    if let Some(layer) = build_layer(&rec) {
+                        layers.insert(layer.name.clone(), layer);
+                    }
+                } else if tname == "BLOCK_RECORD" && rec_type == "BLOCK_RECORD" {
+                    if let Some(br) = build_block_record(&rec) {
+                        block_records.push(br);
+                    }
                 }
             }
         }
     }
-    warnings.push("Unterminated TABLES section".to_string());
+    if let Some((tname, tline)) = in_table.take() {
+        push_error(
+            errors,
+            ParseErrorItem {
+                handle: None,
+                group_code: Some(0),
+                line: stream.last_line,
+                value: String::new(),
+                message: format!(
+                    "Unclosed TABLE {tname} (started at line {tline}): missing ENDTAB before end of file at line {}",
+                    stream.last_line
+                ),
+            },
+        );
+    }
+    push_error(
+        errors,
+        ParseErrorItem {
+            handle: None,
+            group_code: Some(0),
+            line: stream.last_line,
+            value: String::new(),
+            message: format!(
+                "Unclosed TABLES section (started at line {sec_line}): missing ENDSEC before end of file at line {}",
+                stream.last_line
+            ),
+        },
+    );
 }
 
-fn build_layer(rec: &[(i32, &str)]) -> Option<Layer> {
+fn build_layer(rec: &[Tag<'_>]) -> Option<Layer> {
+    let mut handle = String::new();
     let mut name = String::new();
     let mut raw_color = 7;
     let mut true_color = None;
@@ -352,20 +781,37 @@ fn build_layer(rec: &[(i32, &str)]) -> Option<Layer> {
     let mut flags = 0;
     let mut plot = true;
 
-    for &(c, v) in rec {
-        let vt = v.trim();
-        match c {
+    for &tag in rec {
+        let vt = tag.value.trim();
+        match tag.code {
+            5 => handle = vt.to_string(),
             2 => name = vt.to_string(),
             6 => {
                 if !vt.is_empty() {
                     linetype = vt.to_string();
                 }
             }
-            62 => raw_color = parse_i32(vt),
-            420 => true_color = parse_u32(vt),
-            70 => flags = parse_i32(vt),
-            290 => plot = parse_i32(vt) != 0,
-            370 => lineweight = parse_i32(vt),
+            62 => {
+                if let Some(v) = try_i32(vt) {
+                    raw_color = v;
+                }
+            }
+            420 => true_color = try_u32(vt),
+            70 => {
+                if let Some(v) = try_i32(vt) {
+                    flags = v;
+                }
+            }
+            290 => {
+                if let Some(v) = try_i32(vt) {
+                    plot = v != 0;
+                }
+            }
+            370 => {
+                if let Some(v) = try_i32(vt) {
+                    lineweight = v;
+                }
+            }
             _ => {}
         }
     }
@@ -373,6 +819,7 @@ fn build_layer(rec: &[(i32, &str)]) -> Option<Layer> {
         return None;
     }
     Some(Layer {
+        handle,
         name,
         raw_color,
         true_color,
@@ -383,13 +830,13 @@ fn build_layer(rec: &[(i32, &str)]) -> Option<Layer> {
     })
 }
 
-fn build_block_record(rec: &[(i32, &str)]) -> Option<BlockRecord> {
+fn build_block_record(rec: &[Tag<'_>]) -> Option<BlockRecord> {
     let mut handle = String::new();
     let mut name = String::new();
     let mut layout_handle = String::new();
-    for &(c, v) in rec {
-        let vt = v.trim();
-        match c {
+    for &tag in rec {
+        let vt = tag.value.trim();
+        match tag.code {
             5 => handle = vt.to_string(),
             2 => name = vt.to_string(),
             340 => layout_handle = vt.to_string(),
@@ -406,33 +853,151 @@ fn build_block_record(rec: &[(i32, &str)]) -> Option<BlockRecord> {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeqOutcome {
+    Terminated,
+    HitEndSec(usize),
+    HitEof(usize),
+    HitStreamEnd(usize),
+}
+
 fn parse_blocks(
     stream: &mut PairStream<'_>,
+    sec_line: usize,
     blocks: &mut HashMap<String, Block>,
-    warnings: &mut Vec<String>,
+    errors: &mut Vec<ParseErrorItem>,
 ) {
-    while let Some((c, v)) = stream.next() {
-        let vt = v.trim();
-        if c == 0 && vt == "ENDSEC" {
+    while let Some(tag) = stream.next() {
+        let vt = tag.value.trim();
+        if tag.code == 0 && vt == "ENDSEC" {
             return;
         }
-        if c == 0 && vt == "EOF" {
-            warnings.push("BLOCKS section missing ENDSEC".to_string());
+        if tag.code == 0 && vt == "EOF" {
+            push_error(
+                errors,
+                ParseErrorItem {
+                    handle: None,
+                    group_code: Some(0),
+                    line: tag.value_line,
+                    value: "EOF".to_string(),
+                    message: format!(
+                        "Unclosed BLOCKS section (started at line {sec_line}): missing ENDSEC before EOF at line {}",
+                        tag.value_line
+                    ),
+                },
+            );
             return;
         }
-        if c == 0 && vt.eq_ignore_ascii_case("BLOCK") {
+        if tag.code == 0 && vt.eq_ignore_ascii_case("BLOCK") {
             let rec = stream.collect_record();
+            let blk_handle = validate_record_tags(&rec, "BLOCK", None, errors);
             let mut block = build_block_header(&rec);
-            parse_entity_sequence(stream, &mut block.entities, "ENDBLK", warnings);
+            let outcome = parse_entity_sequence(stream, &mut block.entities, "ENDBLK", errors);
+            match outcome {
+                SeqOutcome::Terminated => {}
+                SeqOutcome::HitEndSec(line) => {
+                    push_error(
+                        errors,
+                        ParseErrorItem {
+                            handle: blk_handle,
+                            group_code: Some(0),
+                            line,
+                            value: "ENDSEC".to_string(),
+                            message: format!(
+                                "Unclosed BLOCK '{}' (started at line {}): missing ENDBLK before ENDSEC at line {line}",
+                                block.name, tag.value_line
+                            ),
+                        },
+                    );
+                    if !block.name.is_empty() {
+                        blocks.insert(block.name.clone(), block);
+                    }
+                    return;
+                }
+                SeqOutcome::HitEof(line) => {
+                    push_error(
+                        errors,
+                        ParseErrorItem {
+                            handle: blk_handle,
+                            group_code: Some(0),
+                            line,
+                            value: "EOF".to_string(),
+                            message: format!(
+                                "Unclosed BLOCK '{}' (started at line {}): missing ENDBLK before EOF at line {line}",
+                                block.name, tag.value_line
+                            ),
+                        },
+                    );
+                    push_error(
+                        errors,
+                        ParseErrorItem {
+                            handle: None,
+                            group_code: Some(0),
+                            line,
+                            value: "EOF".to_string(),
+                            message: format!(
+                                "Unclosed BLOCKS section (started at line {sec_line}): missing ENDSEC before EOF at line {line}"
+                            ),
+                        },
+                    );
+                    if !block.name.is_empty() {
+                        blocks.insert(block.name.clone(), block);
+                    }
+                    return;
+                }
+                SeqOutcome::HitStreamEnd(line) => {
+                    push_error(
+                        errors,
+                        ParseErrorItem {
+                            handle: blk_handle,
+                            group_code: Some(0),
+                            line,
+                            value: String::new(),
+                            message: format!(
+                                "Unclosed BLOCK '{}' (started at line {}): missing ENDBLK before end of file at line {line}",
+                                block.name, tag.value_line
+                            ),
+                        },
+                    );
+                    push_error(
+                        errors,
+                        ParseErrorItem {
+                            handle: None,
+                            group_code: Some(0),
+                            line,
+                            value: String::new(),
+                            message: format!(
+                                "Unclosed BLOCKS section (started at line {sec_line}): missing ENDSEC before end of file at line {line}"
+                            ),
+                        },
+                    );
+                    if !block.name.is_empty() {
+                        blocks.insert(block.name.clone(), block);
+                    }
+                    return;
+                }
+            }
             if !block.name.is_empty() {
                 blocks.insert(block.name.clone(), block);
             }
         }
     }
-    warnings.push("Unterminated BLOCKS section".to_string());
+    push_error(
+        errors,
+        ParseErrorItem {
+            handle: None,
+            group_code: Some(0),
+            line: stream.last_line,
+            value: String::new(),
+            message: format!(
+                "Unclosed BLOCKS section (started at line {sec_line}): missing ENDSEC before end of file at line {}",
+                stream.last_line
+            ),
+        },
+    );
 }
 
-fn build_block_header(rec: &[(i32, &str)]) -> Block {
+fn build_block_header(rec: &[Tag<'_>]) -> Block {
     let mut name = String::new();
     let mut handle = String::new();
     let mut owner_handle = String::new();
@@ -440,18 +1005,34 @@ fn build_block_header(rec: &[(i32, &str)]) -> Block {
     let mut xref_path = String::new();
     let mut base = Point3::ZERO;
 
-    for &(c, v) in rec {
-        let vt = v.trim();
-        match c {
+    for &tag in rec {
+        let vt = tag.value.trim();
+        match tag.code {
             1 => xref_path = vt.to_string(),
             2 => name = vt.to_string(),
             3 if name.is_empty() => name = vt.to_string(),
             5 => handle = vt.to_string(),
             330 => owner_handle = vt.to_string(),
-            70 => flags = parse_i32(vt),
-            10 => base.x = parse_f64(vt),
-            20 => base.y = parse_f64(vt),
-            30 => base.z = parse_f64(vt),
+            70 => {
+                if let Some(v) = try_i32(vt) {
+                    flags = v;
+                }
+            }
+            10 => {
+                if let Some(v) = try_f64(vt) {
+                    base.x = v;
+                }
+            }
+            20 => {
+                if let Some(v) = try_f64(vt) {
+                    base.y = v;
+                }
+            }
+            30 => {
+                if let Some(v) = try_f64(vt) {
+                    base.z = v;
+                }
+            }
             _ => {}
         }
     }
@@ -468,65 +1049,118 @@ fn build_block_header(rec: &[(i32, &str)]) -> Block {
 
 fn parse_entities_section(
     stream: &mut PairStream<'_>,
+    sec_line: usize,
     entities: &mut Vec<Entity>,
-    warnings: &mut Vec<String>,
+    errors: &mut Vec<ParseErrorItem>,
 ) {
-    parse_entity_sequence(stream, entities, "ENDSEC", warnings);
+    match parse_entity_sequence(stream, entities, "ENDSEC", errors) {
+        SeqOutcome::Terminated | SeqOutcome::HitEndSec(_) => {}
+        SeqOutcome::HitEof(line) => {
+            push_error(
+                errors,
+                ParseErrorItem {
+                    handle: None,
+                    group_code: Some(0),
+                    line,
+                    value: "EOF".to_string(),
+                    message: format!(
+                        "Unclosed ENTITIES section (started at line {sec_line}): missing ENDSEC before EOF at line {line}"
+                    ),
+                },
+            );
+        }
+        SeqOutcome::HitStreamEnd(line) => {
+            push_error(
+                errors,
+                ParseErrorItem {
+                    handle: None,
+                    group_code: Some(0),
+                    line,
+                    value: String::new(),
+                    message: format!(
+                        "Unclosed ENTITIES section (started at line {sec_line}): missing ENDSEC before end of file at line {line}"
+                    ),
+                },
+            );
+        }
+    }
 }
 
 fn parse_entity_sequence(
     stream: &mut PairStream<'_>,
     out: &mut Vec<Entity>,
     terminator: &str,
-    warnings: &mut Vec<String>,
-) {
-    while let Some((c, v)) = stream.next() {
-        let vt = v.trim();
-        if c == 0 && vt.eq_ignore_ascii_case(terminator) {
+    errors: &mut Vec<ParseErrorItem>,
+) -> SeqOutcome {
+    while let Some(tag) = stream.next() {
+        let vt = tag.value.trim();
+        if tag.code == 0 && vt.eq_ignore_ascii_case(terminator) {
             if terminator.eq_ignore_ascii_case("ENDBLK") {
-                // Consume ENDBLK record attributes
-                let _ = stream.collect_record();
+                let rec = stream.collect_record();
+                validate_record_tags(&rec, "ENDBLK", None, errors);
             }
-            return;
+            return SeqOutcome::Terminated;
         }
-        if c == 0 && (vt == "ENDSEC" || vt == "EOF") {
-            if !vt.eq_ignore_ascii_case(terminator) {
-                warnings.push(format!(
-                    "Expected {terminator} while parsing entities, encountered {vt}"
-                ));
-            }
-            return;
+        if tag.code == 0 && vt == "ENDSEC" {
+            return SeqOutcome::HitEndSec(tag.value_line);
         }
-        if c != 0 {
+        if tag.code == 0 && vt == "EOF" {
+            return SeqOutcome::HitEof(tag.value_line);
+        }
+        if tag.code != 0 {
             continue;
         }
 
         let etype = vt.to_ascii_uppercase();
+        let ent_line = tag.value_line;
         let rec = stream.collect_record();
+        let ent_handle = validate_record_tags(&rec, &etype, None, errors);
 
         match etype.as_str() {
             "POLYLINE" => {
                 let mut ent = build_entity(&etype, &rec);
                 let mut verts: Vec<(Point3, f64)> = Vec::new();
-                while let Some((sc, sv)) = stream.peek() {
-                    if sc != 0 {
+                let mut saw_seqend = false;
+                while let Some(stag) = stream.peek() {
+                    if stag.code != 0 {
                         stream.next();
                         continue;
                     }
-                    let svt = sv.trim().to_ascii_uppercase();
+                    let svt = stag.value.trim().to_ascii_uppercase();
                     if svt == "VERTEX" {
                         stream.next();
                         let vrec = stream.collect_record();
+                        validate_record_tags(&vrec, "VERTEX", ent_handle.as_deref(), errors);
                         let mut pt = Point3::ZERO;
                         let mut bulge = 0.0;
                         let mut vflags = 0;
-                        for &(vc, vv) in &vrec {
-                            match vc {
-                                10 => pt.x = parse_f64(vv),
-                                20 => pt.y = parse_f64(vv),
-                                30 => pt.z = parse_f64(vv),
-                                42 => bulge = parse_f64(vv),
-                                70 => vflags = parse_i32(vv),
+                        for &vtg in &vrec {
+                            match vtg.code {
+                                10 => {
+                                    if let Some(v) = try_f64(vtg.value) {
+                                        pt.x = v;
+                                    }
+                                }
+                                20 => {
+                                    if let Some(v) = try_f64(vtg.value) {
+                                        pt.y = v;
+                                    }
+                                }
+                                30 => {
+                                    if let Some(v) = try_f64(vtg.value) {
+                                        pt.z = v;
+                                    }
+                                }
+                                42 => {
+                                    if let Some(v) = try_f64(vtg.value) {
+                                        bulge = v;
+                                    }
+                                }
+                                70 => {
+                                    if let Some(v) = try_i32(vtg.value) {
+                                        vflags = v;
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -536,11 +1170,35 @@ fn parse_entity_sequence(
                         }
                     } else if svt == "SEQEND" {
                         stream.next();
-                        let _ = stream.collect_record();
+                        let srec = stream.collect_record();
+                        validate_record_tags(&srec, "SEQEND", ent_handle.as_deref(), errors);
+                        saw_seqend = true;
                         break;
                     } else {
                         break;
                     }
+                }
+                if !saw_seqend {
+                    let line = stream
+                        .peek()
+                        .map(|t| t.value_line)
+                        .unwrap_or(stream.last_line);
+                    let handle_desc = ent_handle
+                        .as_deref()
+                        .map(|h| format!(" (handle #{h})"))
+                        .unwrap_or_default();
+                    push_error(
+                        errors,
+                        ParseErrorItem {
+                            handle: ent_handle,
+                            group_code: Some(0),
+                            line,
+                            value: String::new(),
+                            message: format!(
+                                "Unclosed POLYLINE{handle_desc} started at line {ent_line}: missing SEQEND (reached line {line})"
+                            ),
+                        },
+                    );
                 }
                 if let EntityKind::Polyline {
                     ref mut vertices, ..
@@ -551,27 +1209,55 @@ fn parse_entity_sequence(
                 out.push(ent);
             }
             "INSERT" => {
-                let has_attribs = rec.iter().any(|(rc, rv)| *rc == 66 && parse_i32(rv) != 0);
+                let has_attribs = rec
+                    .iter()
+                    .any(|t| t.code == 66 && try_i32(t.value).is_some_and(|v| v != 0));
                 let mut ent = build_entity(&etype, &rec);
                 if has_attribs {
                     let mut attribs = Vec::new();
-                    while let Some((sc, sv)) = stream.peek() {
-                        if sc != 0 {
+                    let mut saw_seqend = false;
+                    while let Some(stag) = stream.peek() {
+                        if stag.code != 0 {
                             stream.next();
                             continue;
                         }
-                        let svt = sv.trim().to_ascii_uppercase();
+                        let svt = stag.value.trim().to_ascii_uppercase();
                         if svt == "ATTRIB" {
                             stream.next();
                             let arec = stream.collect_record();
+                            validate_record_tags(&arec, "ATTRIB", ent_handle.as_deref(), errors);
                             attribs.push(build_entity("ATTRIB", &arec));
                         } else if svt == "SEQEND" {
                             stream.next();
-                            let _ = stream.collect_record();
+                            let srec = stream.collect_record();
+                            validate_record_tags(&srec, "SEQEND", ent_handle.as_deref(), errors);
+                            saw_seqend = true;
                             break;
                         } else {
                             break;
                         }
+                    }
+                    if !saw_seqend {
+                        let line = stream
+                            .peek()
+                            .map(|t| t.value_line)
+                            .unwrap_or(stream.last_line);
+                        let handle_desc = ent_handle
+                            .as_deref()
+                            .map(|h| format!(" (handle #{h})"))
+                            .unwrap_or_default();
+                        push_error(
+                            errors,
+                            ParseErrorItem {
+                                handle: ent_handle,
+                                group_code: Some(0),
+                                line,
+                                value: String::new(),
+                                message: format!(
+                                    "Unclosed INSERT{handle_desc} attribute sequence started at line {ent_line}: missing SEQEND (reached line {line})"
+                                ),
+                            },
+                        );
                     }
                     if let EntityKind::Insert {
                         attribs: ref mut a, ..
@@ -590,18 +1276,19 @@ fn parse_entity_sequence(
             }
         }
     }
+    SeqOutcome::HitStreamEnd(stream.last_line)
 }
 
-fn parse_common(etype: &str, rec: &[(i32, &str)]) -> CommonEntity {
+fn parse_common(etype: &str, rec: &[Tag<'_>]) -> CommonEntity {
     let mut common = CommonEntity::new(etype.to_string());
     let mut in_entity_subclass = true;
-    for &(c, v) in rec {
-        let vt = v.trim();
-        if c == 100 {
-            // Stop parsing generic entity codes once inside a specialized subclass only where codes collide
+    for &tag in rec {
+        let vt = tag.value.trim();
+        if tag.code == 100 {
+            // Stop parsing generic entity codes once inside a specialized subclass where codes collide
             in_entity_subclass = vt == "AcDbEntity";
         }
-        match c {
+        match tag.code {
             5 => common.handle = vt.to_string(),
             330 if common.owner_handle.is_empty() => common.owner_handle = vt.to_string(),
             8 => {
@@ -612,34 +1299,86 @@ fn parse_common(etype: &str, rec: &[(i32, &str)]) -> CommonEntity {
             6 if in_entity_subclass || common.linetype.is_none() => {
                 common.linetype = Some(vt.to_string());
             }
-            60 => common.invisible = parse_i32(vt) != 0,
-            62 => common.color = parse_i32(vt),
-            420 => common.true_color = parse_u32(vt),
-            67 => common.paperspace = parse_i32(vt) != 0,
-            370 => common.lineweight = Some(parse_i32(vt)),
-            210 => common.extrusion.x = parse_f64(vt),
-            220 => common.extrusion.y = parse_f64(vt),
-            230 => common.extrusion.z = parse_f64(vt),
+            60 => {
+                if let Some(v) = try_i32(vt) {
+                    common.invisible = v != 0;
+                }
+            }
+            62 => {
+                if let Some(v) = try_i32(vt) {
+                    common.color = v;
+                }
+            }
+            420 => common.true_color = try_u32(vt),
+            67 => {
+                if let Some(v) = try_i32(vt) {
+                    common.paperspace = v != 0;
+                }
+            }
+            370 => {
+                if let Some(v) = try_i32(vt) {
+                    common.lineweight = Some(v);
+                }
+            }
+            210 => {
+                if let Some(v) = try_f64(vt) {
+                    common.extrusion.x = v;
+                }
+            }
+            220 => {
+                if let Some(v) = try_f64(vt) {
+                    common.extrusion.y = v;
+                }
+            }
+            230 => {
+                if let Some(v) = try_f64(vt) {
+                    common.extrusion.z = v;
+                }
+            }
             _ => {}
         }
     }
     common
 }
 
-fn build_entity(etype: &str, rec: &[(i32, &str)]) -> Entity {
+fn build_entity(etype: &str, rec: &[Tag<'_>]) -> Entity {
     let common = parse_common(etype, rec);
     let kind = match etype {
         "LINE" => {
             let mut s = Point3::ZERO;
             let mut e = Point3::ZERO;
-            for &(c, v) in rec {
-                match c {
-                    10 => s.x = parse_f64(v),
-                    20 => s.y = parse_f64(v),
-                    30 => s.z = parse_f64(v),
-                    11 => e.x = parse_f64(v),
-                    21 => e.y = parse_f64(v),
-                    31 => e.z = parse_f64(v),
+            for &tag in rec {
+                match tag.code {
+                    10 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            s.x = v;
+                        }
+                    }
+                    20 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            s.y = v;
+                        }
+                    }
+                    30 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            s.z = v;
+                        }
+                    }
+                    11 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            e.x = v;
+                        }
+                    }
+                    21 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            e.y = v;
+                        }
+                    }
+                    31 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            e.z = v;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -647,11 +1386,23 @@ fn build_entity(etype: &str, rec: &[(i32, &str)]) -> Entity {
         }
         "POINT" => {
             let mut p = Point3::ZERO;
-            for &(c, v) in rec {
-                match c {
-                    10 => p.x = parse_f64(v),
-                    20 => p.y = parse_f64(v),
-                    30 => p.z = parse_f64(v),
+            for &tag in rec {
+                match tag.code {
+                    10 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            p.x = v;
+                        }
+                    }
+                    20 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            p.y = v;
+                        }
+                    }
+                    30 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            p.z = v;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -660,12 +1411,28 @@ fn build_entity(etype: &str, rec: &[(i32, &str)]) -> Entity {
         "CIRCLE" => {
             let mut center = Point3::ZERO;
             let mut radius = 0.0;
-            for &(c, v) in rec {
-                match c {
-                    10 => center.x = parse_f64(v),
-                    20 => center.y = parse_f64(v),
-                    30 => center.z = parse_f64(v),
-                    40 => radius = parse_f64(v),
+            for &tag in rec {
+                match tag.code {
+                    10 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            center.x = v;
+                        }
+                    }
+                    20 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            center.y = v;
+                        }
+                    }
+                    30 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            center.z = v;
+                        }
+                    }
+                    40 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            radius = v;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -676,14 +1443,38 @@ fn build_entity(etype: &str, rec: &[(i32, &str)]) -> Entity {
             let mut radius = 0.0;
             let mut start_deg = 0.0;
             let mut end_deg = 360.0;
-            for &(c, v) in rec {
-                match c {
-                    10 => center.x = parse_f64(v),
-                    20 => center.y = parse_f64(v),
-                    30 => center.z = parse_f64(v),
-                    40 => radius = parse_f64(v),
-                    50 => start_deg = parse_f64(v),
-                    51 => end_deg = parse_f64(v),
+            for &tag in rec {
+                match tag.code {
+                    10 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            center.x = v;
+                        }
+                    }
+                    20 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            center.y = v;
+                        }
+                    }
+                    30 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            center.z = v;
+                        }
+                    }
+                    40 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            radius = v;
+                        }
+                    }
+                    50 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            start_deg = v;
+                        }
+                    }
+                    51 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            end_deg = v;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -698,23 +1489,39 @@ fn build_entity(etype: &str, rec: &[(i32, &str)]) -> Entity {
             let mut vertices: Vec<LwVertex> = Vec::new();
             let mut closed = false;
             let mut elevation = 0.0;
-            for &(c, v) in rec {
-                match c {
-                    70 => closed = (parse_i32(v) & 1) != 0,
-                    38 => elevation = parse_f64(v),
-                    10 => vertices.push(LwVertex {
-                        x: parse_f64(v),
-                        y: 0.0,
-                        bulge: 0.0,
-                    }),
+            for &tag in rec {
+                match tag.code {
+                    70 => {
+                        if let Some(v) = try_i32(tag.value) {
+                            closed = (v & 1) != 0;
+                        }
+                    }
+                    38 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            elevation = v;
+                        }
+                    }
+                    10 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            vertices.push(LwVertex {
+                                x: v,
+                                y: 0.0,
+                                bulge: 0.0,
+                            });
+                        }
+                    }
                     20 => {
-                        if let Some(last) = vertices.last_mut() {
-                            last.y = parse_f64(v);
+                        if let Some(v) = try_f64(tag.value) {
+                            if let Some(last) = vertices.last_mut() {
+                                last.y = v;
+                            }
                         }
                     }
                     42 => {
-                        if let Some(last) = vertices.last_mut() {
-                            last.bulge = parse_f64(v);
+                        if let Some(v) = try_f64(tag.value) {
+                            if let Some(last) = vertices.last_mut() {
+                                last.bulge = v;
+                            }
                         }
                     }
                     _ => {}
@@ -728,9 +1535,11 @@ fn build_entity(etype: &str, rec: &[(i32, &str)]) -> Entity {
         }
         "POLYLINE" => {
             let mut flags = 0;
-            for &(c, v) in rec {
-                if c == 70 {
-                    flags = parse_i32(v);
+            for &tag in rec {
+                if tag.code == 70 {
+                    if let Some(v) = try_i32(tag.value) {
+                        flags = v;
+                    }
                 }
             }
             EntityKind::Polyline {
@@ -745,17 +1554,53 @@ fn build_entity(etype: &str, rec: &[(i32, &str)]) -> Entity {
             let mut ratio = 1.0;
             let mut start_param = 0.0;
             let mut end_param = std::f64::consts::TAU;
-            for &(c, v) in rec {
-                match c {
-                    10 => center.x = parse_f64(v),
-                    20 => center.y = parse_f64(v),
-                    30 => center.z = parse_f64(v),
-                    11 => major.x = parse_f64(v),
-                    21 => major.y = parse_f64(v),
-                    31 => major.z = parse_f64(v),
-                    40 => ratio = parse_f64(v),
-                    41 => start_param = parse_f64(v),
-                    42 => end_param = parse_f64(v),
+            for &tag in rec {
+                match tag.code {
+                    10 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            center.x = v;
+                        }
+                    }
+                    20 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            center.y = v;
+                        }
+                    }
+                    30 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            center.z = v;
+                        }
+                    }
+                    11 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            major.x = v;
+                        }
+                    }
+                    21 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            major.y = v;
+                        }
+                    }
+                    31 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            major.z = v;
+                        }
+                    }
+                    40 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            ratio = v;
+                        }
+                    }
+                    41 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            start_param = v;
+                        }
+                    }
+                    42 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            end_param = v;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -774,32 +1619,64 @@ fn build_entity(etype: &str, rec: &[(i32, &str)]) -> Entity {
             let mut weights = Vec::new();
             let mut control_points: Vec<Point3> = Vec::new();
             let mut fit_points: Vec<Point3> = Vec::new();
-            for &(c, v) in rec {
-                match c {
-                    70 => flags = parse_i32(v),
-                    71 => degree = parse_i32(v).max(1) as usize,
-                    40 => knots.push(parse_f64(v)),
-                    41 => weights.push(parse_f64(v)),
-                    10 => control_points.push(Point3::new(parse_f64(v), 0.0, 0.0)),
+            for &tag in rec {
+                match tag.code {
+                    70 => {
+                        if let Some(v) = try_i32(tag.value) {
+                            flags = v;
+                        }
+                    }
+                    71 => {
+                        if let Some(v) = try_i32(tag.value) {
+                            degree = v.max(1) as usize;
+                        }
+                    }
+                    40 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            knots.push(v);
+                        }
+                    }
+                    41 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            weights.push(v);
+                        }
+                    }
+                    10 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            control_points.push(Point3::new(v, 0.0, 0.0));
+                        }
+                    }
                     20 => {
-                        if let Some(p) = control_points.last_mut() {
-                            p.y = parse_f64(v);
+                        if let Some(v) = try_f64(tag.value) {
+                            if let Some(p) = control_points.last_mut() {
+                                p.y = v;
+                            }
                         }
                     }
                     30 => {
-                        if let Some(p) = control_points.last_mut() {
-                            p.z = parse_f64(v);
+                        if let Some(v) = try_f64(tag.value) {
+                            if let Some(p) = control_points.last_mut() {
+                                p.z = v;
+                            }
                         }
                     }
-                    11 => fit_points.push(Point3::new(parse_f64(v), 0.0, 0.0)),
+                    11 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            fit_points.push(Point3::new(v, 0.0, 0.0));
+                        }
+                    }
                     21 => {
-                        if let Some(p) = fit_points.last_mut() {
-                            p.y = parse_f64(v);
+                        if let Some(v) = try_f64(tag.value) {
+                            if let Some(p) = fit_points.last_mut() {
+                                p.y = v;
+                            }
                         }
                     }
                     31 => {
-                        if let Some(p) = fit_points.last_mut() {
-                            p.z = parse_f64(v);
+                        if let Some(v) = try_f64(tag.value) {
+                            if let Some(p) = fit_points.last_mut() {
+                                p.z = v;
+                            }
                         }
                     }
                     _ => {}
@@ -817,26 +1694,70 @@ fn build_entity(etype: &str, rec: &[(i32, &str)]) -> Entity {
         "SOLID" | "TRACE" | "3DFACE" => {
             let mut p = [Point3::ZERO; 4];
             let mut has3 = false;
-            for &(c, v) in rec {
-                match c {
-                    10 => p[0].x = parse_f64(v),
-                    20 => p[0].y = parse_f64(v),
-                    30 => p[0].z = parse_f64(v),
-                    11 => p[1].x = parse_f64(v),
-                    21 => p[1].y = parse_f64(v),
-                    31 => p[1].z = parse_f64(v),
-                    12 => p[2].x = parse_f64(v),
-                    22 => p[2].y = parse_f64(v),
-                    32 => p[2].z = parse_f64(v),
+            for &tag in rec {
+                match tag.code {
+                    10 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            p[0].x = v;
+                        }
+                    }
+                    20 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            p[0].y = v;
+                        }
+                    }
+                    30 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            p[0].z = v;
+                        }
+                    }
+                    11 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            p[1].x = v;
+                        }
+                    }
+                    21 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            p[1].y = v;
+                        }
+                    }
+                    31 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            p[1].z = v;
+                        }
+                    }
+                    12 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            p[2].x = v;
+                        }
+                    }
+                    22 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            p[2].y = v;
+                        }
+                    }
+                    32 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            p[2].z = v;
+                        }
+                    }
                     13 => {
-                        p[3].x = parse_f64(v);
-                        has3 = true;
+                        if let Some(v) = try_f64(tag.value) {
+                            p[3].x = v;
+                            has3 = true;
+                        }
                     }
                     23 => {
-                        p[3].y = parse_f64(v);
-                        has3 = true;
+                        if let Some(v) = try_f64(tag.value) {
+                            p[3].y = v;
+                            has3 = true;
+                        }
                     }
-                    33 => p[3].z = parse_f64(v),
+                    33 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            p[3].z = v;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -862,20 +1783,64 @@ fn build_entity(etype: &str, rec: &[(i32, &str)]) -> Entity {
             let mut row_count = 1;
             let mut col_spacing = 0.0;
             let mut row_spacing = 0.0;
-            for &(c, v) in rec {
-                match c {
-                    2 => block_name = v.trim().to_string(),
-                    10 => insert.x = parse_f64(v),
-                    20 => insert.y = parse_f64(v),
-                    30 => insert.z = parse_f64(v),
-                    41 => xscale = parse_f64(v),
-                    42 => yscale = parse_f64(v),
-                    43 => zscale = parse_f64(v),
-                    50 => rotation_deg = parse_f64(v),
-                    70 => col_count = parse_i32(v).max(1),
-                    71 => row_count = parse_i32(v).max(1),
-                    44 => col_spacing = parse_f64(v),
-                    45 => row_spacing = parse_f64(v),
+            for &tag in rec {
+                match tag.code {
+                    2 => block_name = tag.value.trim().to_string(),
+                    10 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            insert.x = v;
+                        }
+                    }
+                    20 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            insert.y = v;
+                        }
+                    }
+                    30 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            insert.z = v;
+                        }
+                    }
+                    41 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            xscale = v;
+                        }
+                    }
+                    42 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            yscale = v;
+                        }
+                    }
+                    43 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            zscale = v;
+                        }
+                    }
+                    50 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            rotation_deg = v;
+                        }
+                    }
+                    70 => {
+                        if let Some(v) = try_i32(tag.value) {
+                            col_count = v.max(1);
+                        }
+                    }
+                    71 => {
+                        if let Some(v) = try_i32(tag.value) {
+                            row_count = v.max(1);
+                        }
+                    }
+                    44 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            col_spacing = v;
+                        }
+                    }
+                    45 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            row_spacing = v;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -901,34 +1866,70 @@ fn build_entity(etype: &str, rec: &[(i32, &str)]) -> Entity {
             let mut defpoint3 = None;
             let mut text_override = String::new();
             let mut measurement = None;
-            for &(c, v) in rec {
-                match c {
-                    2 => block_name = v.trim().to_string(),
-                    1 => text_override = v.to_string(),
-                    42 => measurement = Some(parse_f64(v)),
-                    10 => defpoint.x = parse_f64(v),
-                    20 => defpoint.y = parse_f64(v),
-                    30 => defpoint.z = parse_f64(v),
-                    11 => text_midpoint.x = parse_f64(v),
-                    21 => text_midpoint.y = parse_f64(v),
-                    31 => text_midpoint.z = parse_f64(v),
+            for &tag in rec {
+                match tag.code {
+                    2 => block_name = tag.value.trim().to_string(),
+                    1 => text_override = tag.value.to_string(),
+                    42 => measurement = try_f64(tag.value),
+                    10 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            defpoint.x = v;
+                        }
+                    }
+                    20 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            defpoint.y = v;
+                        }
+                    }
+                    30 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            defpoint.z = v;
+                        }
+                    }
+                    11 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            text_midpoint.x = v;
+                        }
+                    }
+                    21 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            text_midpoint.y = v;
+                        }
+                    }
+                    31 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            text_midpoint.z = v;
+                        }
+                    }
                     13 => {
-                        defpoint2.get_or_insert(Point3::ZERO).x = parse_f64(v);
+                        if let Some(v) = try_f64(tag.value) {
+                            defpoint2.get_or_insert(Point3::ZERO).x = v;
+                        }
                     }
                     23 => {
-                        defpoint2.get_or_insert(Point3::ZERO).y = parse_f64(v);
+                        if let Some(v) = try_f64(tag.value) {
+                            defpoint2.get_or_insert(Point3::ZERO).y = v;
+                        }
                     }
                     33 => {
-                        defpoint2.get_or_insert(Point3::ZERO).z = parse_f64(v);
+                        if let Some(v) = try_f64(tag.value) {
+                            defpoint2.get_or_insert(Point3::ZERO).z = v;
+                        }
                     }
                     14 => {
-                        defpoint3.get_or_insert(Point3::ZERO).x = parse_f64(v);
+                        if let Some(v) = try_f64(tag.value) {
+                            defpoint3.get_or_insert(Point3::ZERO).x = v;
+                        }
                     }
                     24 => {
-                        defpoint3.get_or_insert(Point3::ZERO).y = parse_f64(v);
+                        if let Some(v) = try_f64(tag.value) {
+                            defpoint3.get_or_insert(Point3::ZERO).y = v;
+                        }
                     }
                     34 => {
-                        defpoint3.get_or_insert(Point3::ZERO).z = parse_f64(v);
+                        if let Some(v) = try_f64(tag.value) {
+                            defpoint3.get_or_insert(Point3::ZERO).z = v;
+                        }
                     }
                     _ => {}
                 }
@@ -952,35 +1953,72 @@ fn build_entity(etype: &str, rec: &[(i32, &str)]) -> Entity {
             let mut width_factor = 1.0;
             let mut halign = 0;
             let mut valign = 0;
-            let mut in_second_subclass = false;
             let mut attrib_tag_hidden = false;
 
-            for &(c, v) in rec {
-                if c == 100 && (v.trim() == "AcDbText" || v.trim() == "AcDbAttribute") {
-                    if in_second_subclass {
-                        // Second AcDbText subclass carries 73 valign
+            for &tag in rec {
+                match tag.code {
+                    1 => text = tag.value.to_string(),
+                    10 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            insert.x = v;
+                        }
                     }
-                    in_second_subclass = true;
-                }
-                match c {
-                    1 => text = v.to_string(),
-                    10 => insert.x = parse_f64(v),
-                    20 => insert.y = parse_f64(v),
-                    30 => insert.z = parse_f64(v),
-                    11 => align.get_or_insert(Point3::ZERO).x = parse_f64(v),
-                    21 => align.get_or_insert(Point3::ZERO).y = parse_f64(v),
-                    31 => align.get_or_insert(Point3::ZERO).z = parse_f64(v),
-                    40 => height = parse_f64(v),
-                    41 => width_factor = parse_f64(v),
-                    50 => rotation_deg = parse_f64(v),
+                    20 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            insert.y = v;
+                        }
+                    }
+                    30 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            insert.z = v;
+                        }
+                    }
+                    11 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            align.get_or_insert(Point3::ZERO).x = v;
+                        }
+                    }
+                    21 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            align.get_or_insert(Point3::ZERO).y = v;
+                        }
+                    }
+                    31 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            align.get_or_insert(Point3::ZERO).z = v;
+                        }
+                    }
+                    40 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            height = v;
+                        }
+                    }
+                    41 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            width_factor = v;
+                        }
+                    }
+                    50 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            rotation_deg = v;
+                        }
+                    }
                     70 if etype == "ATTRIB" => {
-                        attrib_tag_hidden = (parse_i32(v) & 1) != 0;
+                        if let Some(v) = try_i32(tag.value) {
+                            attrib_tag_hidden = (v & 1) != 0;
+                        }
                     }
-                    72 => halign = parse_i32(v),
-                    73 | 74 => {
-                        // TEXT uses 73 for valign, ATTRIB uses 74 for valign
-                        if etype == "TEXT" && c == 73 || etype == "ATTRIB" && c == 74 {
-                            valign = parse_i32(v);
+                    72 => {
+                        if let Some(v) = try_i32(tag.value) {
+                            halign = v;
+                        }
+                    }
+                    73 | 74
+                        if (etype == "TEXT" && tag.code == 73)
+                            || (etype == "ATTRIB" && tag.code == 74) =>
+                    {
+                        if let Some(v) = try_i32(tag.value) {
+                            valign = v;
                         }
                     }
                     _ => {}
@@ -1010,20 +2048,60 @@ fn build_entity(etype: &str, rec: &[(i32, &str)]) -> Entity {
             let mut ref_width = 0.0;
             let mut rotation_deg = 0.0;
             let mut attachment = 1;
-            for &(c, v) in rec {
-                match c {
-                    3 => text_chunks.push_str(v),
-                    1 => tail_text.push_str(v),
-                    10 => insert.x = parse_f64(v),
-                    20 => insert.y = parse_f64(v),
-                    30 => insert.z = parse_f64(v),
-                    11 => x_dir.get_or_insert(Point3::ZERO).x = parse_f64(v),
-                    21 => x_dir.get_or_insert(Point3::ZERO).y = parse_f64(v),
-                    31 => x_dir.get_or_insert(Point3::ZERO).z = parse_f64(v),
-                    40 => height = parse_f64(v),
-                    41 => ref_width = parse_f64(v),
-                    50 => rotation_deg = parse_f64(v),
-                    71 => attachment = parse_i32(v),
+            for &tag in rec {
+                match tag.code {
+                    3 => text_chunks.push_str(tag.value),
+                    1 => tail_text.push_str(tag.value),
+                    10 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            insert.x = v;
+                        }
+                    }
+                    20 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            insert.y = v;
+                        }
+                    }
+                    30 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            insert.z = v;
+                        }
+                    }
+                    11 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            x_dir.get_or_insert(Point3::ZERO).x = v;
+                        }
+                    }
+                    21 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            x_dir.get_or_insert(Point3::ZERO).y = v;
+                        }
+                    }
+                    31 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            x_dir.get_or_insert(Point3::ZERO).z = v;
+                        }
+                    }
+                    40 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            height = v;
+                        }
+                    }
+                    41 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            ref_width = v;
+                        }
+                    }
+                    50 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            rotation_deg = v;
+                        }
+                    }
+                    71 => {
+                        if let Some(v) = try_i32(tag.value) {
+                            attachment = v;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1040,17 +2118,25 @@ fn build_entity(etype: &str, rec: &[(i32, &str)]) -> Entity {
         }
         "LEADER" => {
             let mut vertices: Vec<Point3> = Vec::new();
-            for &(c, v) in rec {
-                match c {
-                    10 => vertices.push(Point3::new(parse_f64(v), 0.0, 0.0)),
+            for &tag in rec {
+                match tag.code {
+                    10 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            vertices.push(Point3::new(v, 0.0, 0.0));
+                        }
+                    }
                     20 => {
-                        if let Some(p) = vertices.last_mut() {
-                            p.y = parse_f64(v);
+                        if let Some(v) = try_f64(tag.value) {
+                            if let Some(p) = vertices.last_mut() {
+                                p.y = v;
+                            }
                         }
                     }
                     30 => {
-                        if let Some(p) = vertices.last_mut() {
-                            p.z = parse_f64(v);
+                        if let Some(v) = try_f64(tag.value) {
+                            if let Some(p) = vertices.last_mut() {
+                                p.z = v;
+                            }
                         }
                     }
                     _ => {}
@@ -1060,17 +2146,25 @@ fn build_entity(etype: &str, rec: &[(i32, &str)]) -> Entity {
         }
         "MLINE" => {
             let mut vertices: Vec<Point3> = Vec::new();
-            for &(c, v) in rec {
-                match c {
-                    11 => vertices.push(Point3::new(parse_f64(v), 0.0, 0.0)),
+            for &tag in rec {
+                match tag.code {
+                    11 => {
+                        if let Some(v) = try_f64(tag.value) {
+                            vertices.push(Point3::new(v, 0.0, 0.0));
+                        }
+                    }
                     21 => {
-                        if let Some(p) = vertices.last_mut() {
-                            p.y = parse_f64(v);
+                        if let Some(v) = try_f64(tag.value) {
+                            if let Some(p) = vertices.last_mut() {
+                                p.y = v;
+                            }
                         }
                     }
                     31 => {
-                        if let Some(p) = vertices.last_mut() {
-                            p.z = parse_f64(v);
+                        if let Some(v) = try_f64(tag.value) {
+                            if let Some(p) = vertices.last_mut() {
+                                p.z = v;
+                            }
                         }
                     }
                     _ => {}
@@ -1082,24 +2176,145 @@ fn build_entity(etype: &str, rec: &[(i32, &str)]) -> Entity {
             let mut center = Point3::ZERO;
             let mut width = 0.0;
             let mut height = 0.0;
-            let mut id = 0;
-            for &(c, v) in rec {
-                match c {
-                    10 => center.x = parse_f64(v),
-                    20 => center.y = parse_f64(v),
-                    30 => center.z = parse_f64(v),
-                    40 => width = parse_f64(v),
-                    41 => height = parse_f64(v),
-                    69 => id = parse_i32(v),
+            let mut id = 2;
+            let mut status = 0;
+            let mut flags = 0;
+            let mut view_center = Point2::new(0.0, 0.0);
+            let mut view_target = Point3::ZERO;
+            let mut raw_view_dir = Point3::ZERO;
+            let mut has_view_dir = false;
+            let mut view_height = 1.0;
+            let mut view_twist_deg = 0.0;
+            let mut frozen_layers: Vec<String> = Vec::new();
+            let mut clip_entity_handle: Option<String> = None;
+
+            for &tag in rec {
+                let vt = tag.value.trim();
+                match tag.code {
+                    10 => {
+                        if let Some(v) = try_f64(vt) {
+                            center.x = v;
+                        }
+                    }
+                    20 => {
+                        if let Some(v) = try_f64(vt) {
+                            center.y = v;
+                        }
+                    }
+                    30 => {
+                        if let Some(v) = try_f64(vt) {
+                            center.z = v;
+                        }
+                    }
+                    40 => {
+                        if let Some(v) = try_f64(vt) {
+                            width = v;
+                        }
+                    }
+                    41 => {
+                        if let Some(v) = try_f64(vt) {
+                            height = v;
+                        }
+                    }
+                    68 => {
+                        if let Some(v) = try_i32(vt) {
+                            status = v;
+                        }
+                    }
+                    69 => {
+                        if let Some(v) = try_i32(vt) {
+                            id = v;
+                        }
+                    }
+                    90 => {
+                        if let Some(v) = try_i32(vt) {
+                            flags = v;
+                        }
+                    }
+                    12 => {
+                        if let Some(v) = try_f64(vt) {
+                            view_center.x = v;
+                        }
+                    }
+                    22 => {
+                        if let Some(v) = try_f64(vt) {
+                            view_center.y = v;
+                        }
+                    }
+                    16 => {
+                        if let Some(v) = try_f64(vt) {
+                            raw_view_dir.x = v;
+                            has_view_dir = true;
+                        }
+                    }
+                    26 => {
+                        if let Some(v) = try_f64(vt) {
+                            raw_view_dir.y = v;
+                            has_view_dir = true;
+                        }
+                    }
+                    36 => {
+                        if let Some(v) = try_f64(vt) {
+                            raw_view_dir.z = v;
+                            has_view_dir = true;
+                        }
+                    }
+                    17 => {
+                        if let Some(v) = try_f64(vt) {
+                            view_target.x = v;
+                        }
+                    }
+                    27 => {
+                        if let Some(v) = try_f64(vt) {
+                            view_target.y = v;
+                        }
+                    }
+                    37 => {
+                        if let Some(v) = try_f64(vt) {
+                            view_target.z = v;
+                        }
+                    }
+                    45 => {
+                        if let Some(v) = try_f64(vt) {
+                            view_height = v;
+                        }
+                    }
+                    51 => {
+                        if let Some(v) = try_f64(vt) {
+                            view_twist_deg = v;
+                        }
+                    }
+                    331 | 341 => {
+                        if !vt.is_empty() {
+                            frozen_layers.push(vt.to_string());
+                        }
+                    }
+                    340 if !vt.is_empty() && vt != "0" => {
+                        clip_entity_handle = Some(vt.to_string());
+                    }
                     _ => {}
                 }
             }
-            EntityKind::Viewport {
+            let view_direction = if has_view_dir {
+                raw_view_dir
+            } else {
+                Point3::new(0.0, 0.0, 1.0)
+            };
+            EntityKind::Viewport(ViewportData {
                 center,
                 width,
                 height,
                 id,
-            }
+                status,
+                flags,
+                view_center,
+                view_target,
+                view_direction,
+                view_height,
+                view_twist_deg,
+                frozen_layers,
+                clip_entity_handle,
+            })
         }
         _ => EntityKind::Other,
     };
@@ -1107,7 +2322,7 @@ fn build_entity(etype: &str, rec: &[(i32, &str)]) -> Entity {
     Entity { common, kind }
 }
 
-fn parse_hatch(rec: &[(i32, &str)]) -> EntityKind {
+fn parse_hatch(rec: &[Tag<'_>]) -> EntityKind {
     let mut pattern_name = String::new();
     let mut solid_fill = false;
     let mut pattern_angle = 0.0;
@@ -1118,30 +2333,42 @@ fn parse_hatch(rec: &[(i32, &str)]) -> EntityKind {
     let n = rec.len();
 
     while i < n {
-        let (c, v) = rec[i];
-        match c {
-            2 if pattern_name.is_empty() => pattern_name = v.trim().to_string(),
-            70 => solid_fill = parse_i32(v) != 0,
-            52 => pattern_angle = parse_f64(v),
-            41 => pattern_scale = parse_f64(v),
+        let tag = rec[i];
+        match tag.code {
+            2 if pattern_name.is_empty() => pattern_name = tag.value.trim().to_string(),
+            70 => {
+                if let Some(v) = try_i32(tag.value) {
+                    solid_fill = v != 0;
+                }
+            }
+            52 => {
+                if let Some(v) = try_f64(tag.value) {
+                    pattern_angle = v;
+                }
+            }
+            41 => {
+                if let Some(v) = try_f64(tag.value) {
+                    pattern_scale = v;
+                }
+            }
             91 => {
-                let num_paths = parse_i32(v).max(0) as usize;
+                let num_paths = try_i32(tag.value).unwrap_or(0).max(0) as usize;
                 i += 1;
                 for _ in 0..num_paths {
                     if i >= n {
                         break;
                     }
                     // Advance to group 92 (boundary path type flag)
-                    while i < n && rec[i].0 != 92 {
-                        if rec[i].0 == 75 || rec[i].0 == 98 {
+                    while i < n && rec[i].code != 92 {
+                        if rec[i].code == 75 || rec[i].code == 98 {
                             break;
                         }
                         i += 1;
                     }
-                    if i >= n || rec[i].0 != 92 {
+                    if i >= n || rec[i].code != 92 {
                         break;
                     }
-                    let path_flags = parse_i32(rec[i].1);
+                    let path_flags = try_i32(rec[i].value).unwrap_or(0);
                     i += 1;
 
                     if (path_flags & 2) != 0 {
@@ -1150,45 +2377,54 @@ fn parse_hatch(rec: &[(i32, &str)]) -> EntityKind {
                         let mut expected_verts = 0usize;
                         let mut verts: Vec<LwVertex> = Vec::new();
                         while i < n {
-                            let (pc, pv) = rec[i];
-                            match pc {
+                            let ptg = rec[i];
+                            match ptg.code {
                                 72 => {
                                     i += 1; // has_bulge
                                 }
                                 73 => {
-                                    closed = parse_i32(pv) != 0;
+                                    if let Some(v) = try_i32(ptg.value) {
+                                        closed = v != 0;
+                                    }
                                     i += 1;
                                 }
                                 93 => {
-                                    expected_verts = parse_i32(pv).max(0) as usize;
+                                    expected_verts =
+                                        try_i32(ptg.value).unwrap_or(0).max(0) as usize;
                                     i += 1;
                                 }
                                 10 => {
-                                    verts.push(LwVertex {
-                                        x: parse_f64(pv),
-                                        y: 0.0,
-                                        bulge: 0.0,
-                                    });
+                                    if let Some(v) = try_f64(ptg.value) {
+                                        verts.push(LwVertex {
+                                            x: v,
+                                            y: 0.0,
+                                            bulge: 0.0,
+                                        });
+                                    }
                                     i += 1;
                                 }
                                 20 => {
-                                    if let Some(last) = verts.last_mut() {
-                                        last.y = parse_f64(pv);
+                                    if let Some(v) = try_f64(ptg.value) {
+                                        if let Some(last) = verts.last_mut() {
+                                            last.y = v;
+                                        }
                                     }
                                     i += 1;
                                 }
                                 42 => {
-                                    if let Some(last) = verts.last_mut() {
-                                        last.bulge = parse_f64(pv);
+                                    if let Some(v) = try_f64(ptg.value) {
+                                        if let Some(last) = verts.last_mut() {
+                                            last.bulge = v;
+                                        }
                                     }
                                     i += 1;
                                 }
                                 97 => {
                                     // Source boundary objects count; skip count + handles (330)
-                                    let skip_objs = parse_i32(pv).max(0) as usize;
+                                    let skip_objs = try_i32(ptg.value).unwrap_or(0).max(0) as usize;
                                     i += 1;
                                     for _ in 0..skip_objs {
-                                        if i < n && rec[i].0 == 330 {
+                                        if i < n && rec[i].code == 330 {
                                             i += 1;
                                         }
                                     }
@@ -1212,30 +2448,45 @@ fn parse_hatch(rec: &[(i32, &str)]) -> EntityKind {
                     } else {
                         // Edge boundary
                         let mut num_edges = 0usize;
-                        if i < n && rec[i].0 == 93 {
-                            num_edges = parse_i32(rec[i].1).max(0) as usize;
+                        if i < n && rec[i].code == 93 {
+                            num_edges = try_i32(rec[i].value).unwrap_or(0).max(0) as usize;
                             i += 1;
                         }
                         let mut edges = Vec::with_capacity(num_edges);
                         for _ in 0..num_edges {
-                            if i >= n || rec[i].0 != 72 {
+                            if i >= n || rec[i].code != 72 {
                                 break;
                             }
-                            let et = parse_i32(rec[i].1);
+                            let et = try_i32(rec[i].value).unwrap_or(0);
                             i += 1;
                             match et {
                                 1 => {
-                                    // Line edge
                                     let mut sx = 0.0;
                                     let mut sy = 0.0;
                                     let mut ex = 0.0;
                                     let mut ey = 0.0;
                                     while i < n {
-                                        match rec[i].0 {
-                                            10 => sx = parse_f64(rec[i].1),
-                                            20 => sy = parse_f64(rec[i].1),
-                                            11 => ex = parse_f64(rec[i].1),
-                                            21 => ey = parse_f64(rec[i].1),
+                                        match rec[i].code {
+                                            10 => {
+                                                if let Some(v) = try_f64(rec[i].value) {
+                                                    sx = v;
+                                                }
+                                            }
+                                            20 => {
+                                                if let Some(v) = try_f64(rec[i].value) {
+                                                    sy = v;
+                                                }
+                                            }
+                                            11 => {
+                                                if let Some(v) = try_f64(rec[i].value) {
+                                                    ex = v;
+                                                }
+                                            }
+                                            21 => {
+                                                if let Some(v) = try_f64(rec[i].value) {
+                                                    ey = v;
+                                                }
+                                            }
                                             _ => break,
                                         }
                                         i += 1;
@@ -1246,7 +2497,6 @@ fn parse_hatch(rec: &[(i32, &str)]) -> EntityKind {
                                     });
                                 }
                                 2 => {
-                                    // Circular arc edge
                                     let mut cx = 0.0;
                                     let mut cy = 0.0;
                                     let mut r = 0.0;
@@ -1254,13 +2504,37 @@ fn parse_hatch(rec: &[(i32, &str)]) -> EntityKind {
                                     let mut ea = 360.0;
                                     let mut ccw = true;
                                     while i < n {
-                                        match rec[i].0 {
-                                            10 => cx = parse_f64(rec[i].1),
-                                            20 => cy = parse_f64(rec[i].1),
-                                            40 => r = parse_f64(rec[i].1),
-                                            50 => sa = parse_f64(rec[i].1),
-                                            51 => ea = parse_f64(rec[i].1),
-                                            73 => ccw = parse_i32(rec[i].1) != 0,
+                                        match rec[i].code {
+                                            10 => {
+                                                if let Some(v) = try_f64(rec[i].value) {
+                                                    cx = v;
+                                                }
+                                            }
+                                            20 => {
+                                                if let Some(v) = try_f64(rec[i].value) {
+                                                    cy = v;
+                                                }
+                                            }
+                                            40 => {
+                                                if let Some(v) = try_f64(rec[i].value) {
+                                                    r = v;
+                                                }
+                                            }
+                                            50 => {
+                                                if let Some(v) = try_f64(rec[i].value) {
+                                                    sa = v;
+                                                }
+                                            }
+                                            51 => {
+                                                if let Some(v) = try_f64(rec[i].value) {
+                                                    ea = v;
+                                                }
+                                            }
+                                            73 => {
+                                                if let Some(v) = try_i32(rec[i].value) {
+                                                    ccw = v != 0;
+                                                }
+                                            }
                                             _ => break,
                                         }
                                         i += 1;
@@ -1274,7 +2548,6 @@ fn parse_hatch(rec: &[(i32, &str)]) -> EntityKind {
                                     });
                                 }
                                 3 => {
-                                    // Elliptic arc edge
                                     let mut cx = 0.0;
                                     let mut cy = 0.0;
                                     let mut mx = 1.0;
@@ -1284,15 +2557,47 @@ fn parse_hatch(rec: &[(i32, &str)]) -> EntityKind {
                                     let mut ea = 360.0;
                                     let mut ccw = true;
                                     while i < n {
-                                        match rec[i].0 {
-                                            10 => cx = parse_f64(rec[i].1),
-                                            20 => cy = parse_f64(rec[i].1),
-                                            11 => mx = parse_f64(rec[i].1),
-                                            21 => my = parse_f64(rec[i].1),
-                                            40 => ratio = parse_f64(rec[i].1),
-                                            50 => sa = parse_f64(rec[i].1),
-                                            51 => ea = parse_f64(rec[i].1),
-                                            73 => ccw = parse_i32(rec[i].1) != 0,
+                                        match rec[i].code {
+                                            10 => {
+                                                if let Some(v) = try_f64(rec[i].value) {
+                                                    cx = v;
+                                                }
+                                            }
+                                            20 => {
+                                                if let Some(v) = try_f64(rec[i].value) {
+                                                    cy = v;
+                                                }
+                                            }
+                                            11 => {
+                                                if let Some(v) = try_f64(rec[i].value) {
+                                                    mx = v;
+                                                }
+                                            }
+                                            21 => {
+                                                if let Some(v) = try_f64(rec[i].value) {
+                                                    my = v;
+                                                }
+                                            }
+                                            40 => {
+                                                if let Some(v) = try_f64(rec[i].value) {
+                                                    ratio = v;
+                                                }
+                                            }
+                                            50 => {
+                                                if let Some(v) = try_f64(rec[i].value) {
+                                                    sa = v;
+                                                }
+                                            }
+                                            51 => {
+                                                if let Some(v) = try_f64(rec[i].value) {
+                                                    ea = v;
+                                                }
+                                            }
+                                            73 => {
+                                                if let Some(v) = try_i32(rec[i].value) {
+                                                    ccw = v != 0;
+                                                }
+                                            }
                                             _ => break,
                                         }
                                         i += 1;
@@ -1307,28 +2612,51 @@ fn parse_hatch(rec: &[(i32, &str)]) -> EntityKind {
                                     });
                                 }
                                 4 => {
-                                    // Spline edge
                                     let mut degree = 3usize;
                                     let mut knots = Vec::new();
                                     let mut ctrl: Vec<Point2> = Vec::new();
                                     let mut weights = Vec::new();
                                     let mut fits: Vec<Point2> = Vec::new();
                                     while i < n {
-                                        match rec[i].0 {
-                                            94 => degree = parse_i32(rec[i].1).max(1) as usize,
-                                            73 | 74 | 95 | 96 | 97 => {}
-                                            40 => knots.push(parse_f64(rec[i].1)),
-                                            10 => ctrl.push(Point2::new(parse_f64(rec[i].1), 0.0)),
-                                            20 => {
-                                                if let Some(p) = ctrl.last_mut() {
-                                                    p.y = parse_f64(rec[i].1);
+                                        match rec[i].code {
+                                            94 => {
+                                                if let Some(v) = try_i32(rec[i].value) {
+                                                    degree = v.max(1) as usize;
                                                 }
                                             }
-                                            42 => weights.push(parse_f64(rec[i].1)),
-                                            11 => fits.push(Point2::new(parse_f64(rec[i].1), 0.0)),
+                                            73 | 74 | 95 | 96 | 97 => {}
+                                            40 => {
+                                                if let Some(v) = try_f64(rec[i].value) {
+                                                    knots.push(v);
+                                                }
+                                            }
+                                            10 => {
+                                                if let Some(v) = try_f64(rec[i].value) {
+                                                    ctrl.push(Point2::new(v, 0.0));
+                                                }
+                                            }
+                                            20 => {
+                                                if let Some(v) = try_f64(rec[i].value) {
+                                                    if let Some(p) = ctrl.last_mut() {
+                                                        p.y = v;
+                                                    }
+                                                }
+                                            }
+                                            42 => {
+                                                if let Some(v) = try_f64(rec[i].value) {
+                                                    weights.push(v);
+                                                }
+                                            }
+                                            11 => {
+                                                if let Some(v) = try_f64(rec[i].value) {
+                                                    fits.push(Point2::new(v, 0.0));
+                                                }
+                                            }
                                             21 => {
-                                                if let Some(p) = fits.last_mut() {
-                                                    p.y = parse_f64(rec[i].1);
+                                                if let Some(v) = try_f64(rec[i].value) {
+                                                    if let Some(p) = fits.last_mut() {
+                                                        p.y = v;
+                                                    }
                                                 }
                                             }
                                             12 | 22 | 13 | 23 => {}
@@ -1347,11 +2675,11 @@ fn parse_hatch(rec: &[(i32, &str)]) -> EntityKind {
                                 _ => break,
                             }
                         }
-                        if i < n && rec[i].0 == 97 {
-                            let skip_objs = parse_i32(rec[i].1).max(0) as usize;
+                        if i < n && rec[i].code == 97 {
+                            let skip_objs = try_i32(rec[i].value).unwrap_or(0).max(0) as usize;
                             i += 1;
                             for _ in 0..skip_objs {
-                                if i < n && rec[i].0 == 330 {
+                                if i < n && rec[i].code == 330 {
                                     i += 1;
                                 }
                             }
@@ -1379,31 +2707,58 @@ fn parse_hatch(rec: &[(i32, &str)]) -> EntityKind {
 
 fn parse_objects(
     stream: &mut PairStream<'_>,
+    sec_line: usize,
     layouts: &mut Vec<LayoutObject>,
-    warnings: &mut Vec<String>,
+    errors: &mut Vec<ParseErrorItem>,
 ) {
-    while let Some((c, v)) = stream.next() {
-        let vt = v.trim();
-        if c == 0 && vt == "ENDSEC" {
+    while let Some(tag) = stream.next() {
+        let vt = tag.value.trim();
+        if tag.code == 0 && vt == "ENDSEC" {
             return;
         }
-        if c == 0 && vt == "EOF" {
-            warnings.push("OBJECTS section missing ENDSEC".to_string());
+        if tag.code == 0 && vt == "EOF" {
+            push_error(
+                errors,
+                ParseErrorItem {
+                    handle: None,
+                    group_code: Some(0),
+                    line: tag.value_line,
+                    value: "EOF".to_string(),
+                    message: format!(
+                        "Unclosed OBJECTS section (started at line {sec_line}): missing ENDSEC before EOF at line {}",
+                        tag.value_line
+                    ),
+                },
+            );
             return;
         }
-        if c == 0 && vt.eq_ignore_ascii_case("LAYOUT") {
+        if tag.code == 0 {
             let rec = stream.collect_record();
-            if let Some(ly) = build_layout_object(&rec) {
-                layouts.push(ly);
+            let obj_type = vt.to_ascii_uppercase();
+            validate_record_tags(&rec, &obj_type, None, errors);
+            if obj_type == "LAYOUT" {
+                if let Some(ly) = build_layout_object(&rec) {
+                    layouts.push(ly);
+                }
             }
-        } else if c == 0 {
-            let _ = stream.collect_record();
         }
     }
-    warnings.push("Unterminated OBJECTS section".to_string());
+    push_error(
+        errors,
+        ParseErrorItem {
+            handle: None,
+            group_code: Some(0),
+            line: stream.last_line,
+            value: String::new(),
+            message: format!(
+                "Unclosed OBJECTS section (started at line {sec_line}): missing ENDSEC before end of file at line {}",
+                stream.last_line
+            ),
+        },
+    );
 }
 
-fn build_layout_object(rec: &[(i32, &str)]) -> Option<LayoutObject> {
+fn build_layout_object(rec: &[Tag<'_>]) -> Option<LayoutObject> {
     let mut handle = String::new();
     let mut name = String::new();
     let mut block_record_handle = String::new();
@@ -1412,18 +2767,30 @@ fn build_layout_object(rec: &[(i32, &str)]) -> Option<LayoutObject> {
     let mut taborder = 0;
     let mut subclass = "";
 
-    for &(c, v) in rec {
-        let vt = v.trim();
-        if c == 100 {
+    for &tag in rec {
+        let vt = tag.value.trim();
+        if tag.code == 100 {
             subclass = vt;
             continue;
         }
-        match c {
+        match tag.code {
             5 => handle = vt.to_string(),
-            44 if subclass == "AcDbPlotSettings" => paper_width = parse_f64(vt),
-            45 if subclass == "AcDbPlotSettings" => paper_height = parse_f64(vt),
+            44 if subclass == "AcDbPlotSettings" => {
+                if let Some(v) = try_f64(vt) {
+                    paper_width = v;
+                }
+            }
+            45 if subclass == "AcDbPlotSettings" => {
+                if let Some(v) = try_f64(vt) {
+                    paper_height = v;
+                }
+            }
             1 if subclass == "AcDbLayout" => name = vt.to_string(),
-            71 if subclass == "AcDbLayout" => taborder = parse_i32(vt),
+            71 if subclass == "AcDbLayout" => {
+                if let Some(v) = try_i32(vt) {
+                    taborder = v;
+                }
+            }
             330 if subclass == "AcDbLayout" => block_record_handle = vt.to_string(),
             _ => {}
         }

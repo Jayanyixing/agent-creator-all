@@ -12,6 +12,8 @@ use std::sync::OnceLock;
 struct RawTag {
     code: i32,
     value: String,
+    code_line: usize,
+    value_line: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -60,10 +62,30 @@ impl DxfEntity {
     }
 
     fn handle_raw(&self) -> Option<&str> {
-        self.body_tags()
-            .into_iter()
+        let body = self.body_tags();
+        body.iter()
             .find(|t| t.code == 5)
+            .or_else(|| {
+                if self.dxftype == "DIMSTYLE" {
+                    body.iter().find(|t| t.code == 105)
+                } else {
+                    None
+                }
+            })
             .map(|t| t.value.as_str())
+    }
+
+    fn format_invalid_numeric(&self, kind: &str, tag: &RawTag) -> String {
+        let ctx = match self.handle_raw() {
+            Some(h) if !h.trim().is_empty() => format!("{} (handle {})", self.dxftype, h.trim()),
+            _ => self.dxftype.clone(),
+        };
+        format!(
+            "Invalid DXF {kind} value '{}' for group code {} in {ctx} at line {}",
+            tag.value.trim(),
+            tag.code,
+            tag.value_line
+        )
     }
 
     fn str_group(&self, code: i32) -> Option<&str> {
@@ -73,18 +95,25 @@ impl DxfEntity {
             .map(|t| t.value.as_str())
     }
 
-    fn f64_group(&self, code: i32) -> Option<f64> {
-        self.body_tags()
-            .into_iter()
-            .find(|t| t.code == code)
-            .and_then(|t| t.value.trim().parse::<f64>().ok())
+    fn f64_group(&self, code: i32) -> Result<Option<f64>, String> {
+        let Some(tag) = self.body_tags().into_iter().find(|t| t.code == code) else {
+            return Ok(None);
+        };
+        let v =
+            parse_strict_f64(&tag.value).map_err(|()| self.format_invalid_numeric("float", tag))?;
+        Ok(Some(v))
     }
 
-    fn i32_group(&self, code: i32) -> Option<i32> {
-        self.body_tags()
-            .into_iter()
-            .find(|t| t.code == code)
-            .and_then(|t| t.value.trim().parse::<i32>().ok())
+    fn i32_group(&self, code: i32) -> Result<Option<i32>, String> {
+        let Some(tag) = self.body_tags().into_iter().find(|t| t.code == code) else {
+            return Ok(None);
+        };
+        let v = tag
+            .value
+            .trim()
+            .parse::<i32>()
+            .map_err(|_| self.format_invalid_numeric("integer", tag))?;
+        Ok(Some(v))
     }
 
     fn layer(&self) -> &str {
@@ -92,9 +121,9 @@ impl DxfEntity {
     }
 
     fn point(&self, x_code: i32, y_code: i32, z_code: i32) -> Result<[f64; 3], String> {
-        let x = finite_f64(self.f64_group(x_code).unwrap_or(0.0))?;
-        let y = finite_f64(self.f64_group(y_code).unwrap_or(0.0))?;
-        let z = finite_f64(self.f64_group(z_code).unwrap_or(0.0))?;
+        let x = self.f64_group(x_code)?.unwrap_or(0.0);
+        let y = self.f64_group(y_code)?.unwrap_or(0.0);
+        let z = self.f64_group(z_code)?.unwrap_or(0.0);
         Ok([x, y, z])
     }
 
@@ -111,7 +140,7 @@ impl DxfEntity {
         s
     }
 
-    fn acad_dstyle_overrides(&self) -> HashMap<i32, String> {
+    fn acad_dstyle_overrides(&self) -> Result<HashMap<i32, &RawTag>, String> {
         let mut out = HashMap::new();
         let mut i = 0;
         let tags = &self.tags;
@@ -137,9 +166,11 @@ impl DxfEntity {
                                     }
                                 }
                                 if depth == 1 && i + 1 < tags.len() && tags[i].code == 1070 {
-                                    if let Ok(dimvar_code) = tags[i].value.trim().parse::<i32>() {
-                                        out.insert(dimvar_code, tags[i + 1].value.clone());
-                                    }
+                                    let dimvar_code =
+                                        tags[i].value.trim().parse::<i32>().map_err(|_| {
+                                            self.format_invalid_numeric("integer", &tags[i])
+                                        })?;
+                                    out.insert(dimvar_code, &tags[i + 1]);
                                     i += 2;
                                 } else {
                                     i += 1;
@@ -154,7 +185,7 @@ impl DxfEntity {
             }
             i += 1;
         }
-        out
+        Ok(out)
     }
 
     fn normalized_tags(&self) -> Vec<NormTag> {
@@ -185,7 +216,7 @@ fn is_int_group(code: i32) -> bool {
         code,
         60..=79
             | 90..=99
-            | 170..=179
+            | 160..=179
             | 270..=299
             | 370..=389
             | 400..=409
@@ -193,6 +224,19 @@ fn is_int_group(code: i32) -> bool {
             | 440..=459
             | 1060..=1071
     )
+}
+
+fn parse_strict_f64(raw: &str) -> Result<f64, ()> {
+    let v = raw.trim().parse::<f64>().map_err(|_| ())?;
+    if v.is_finite() {
+        Ok(v)
+    } else {
+        Err(())
+    }
+}
+
+fn parse_strict_i64(raw: &str) -> Result<i64, ()> {
+    raw.trim().parse::<i64>().map_err(|_| ())
 }
 
 fn is_handle_group(code: i32) -> bool {
@@ -390,36 +434,147 @@ fn split_dxf_lines(text: &str) -> Vec<&str> {
     out
 }
 
-fn parse_tags(text: &str) -> Result<Vec<RawTag>, String> {
+fn parse_tags(text: &str) -> Result<(Vec<RawTag>, bool, usize), String> {
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     let lines = split_dxf_lines(text);
-    if lines.len() < 2 {
+    let total_lines = lines.len();
+    if total_lines < 2 {
         return Err("Empty or invalid DXF file".to_string());
     }
-    let mut tags = Vec::with_capacity(lines.len() / 2);
+    let mut tags = Vec::with_capacity(total_lines / 2);
+    let mut saw_eof = false;
     let mut i = 0;
-    while i + 1 < lines.len() {
+    while i < total_lines {
+        let code_line = i + 1;
         let code_str = lines[i].trim();
-        if code_str.is_empty() && i + 2 >= lines.len() {
-            break;
+        let code = code_str.parse::<i32>().map_err(|_| {
+            format!(
+                "Invalid DXF group code '{}' at line {}",
+                code_str, code_line
+            )
+        })?;
+        if i + 1 >= total_lines {
+            return Err(format!(
+                "Truncated DXF: unpaired group code {} at line {} (missing value line)",
+                code, code_line
+            ));
         }
-        let code = code_str
-            .parse::<i32>()
-            .map_err(|_| format!("Invalid DXF group code '{}' at line {}", code_str, i + 1))?;
         let val = lines[i + 1].to_string();
+        let value_line = i + 2;
         let is_eof = code == 0 && val.trim() == "EOF";
-        tags.push(RawTag { code, value: val });
+        tags.push(RawTag {
+            code,
+            value: val,
+            code_line,
+            value_line,
+        });
         i += 2;
         if is_eof {
+            saw_eof = true;
             break;
         }
     }
     if tags.is_empty() {
         return Err("Empty DXF tag stream".to_string());
     }
-    Ok(tags)
+    Ok((tags, saw_eof, total_lines))
 }
 
-fn split_into_entities(slice: &[RawTag]) -> Vec<DxfEntity> {
+fn find_chunk_handle<'a>(dxftype: &str, chunk: &'a [RawTag]) -> Option<&'a str> {
+    let mut appdata_depth = 0usize;
+    let mut fallback_105: Option<&str> = None;
+    for t in chunk {
+        if t.code == 1001 {
+            break;
+        }
+        if t.code == 102 {
+            if t.value.starts_with('{') {
+                appdata_depth += 1;
+            } else if t.value == "}" {
+                appdata_depth = appdata_depth.saturating_sub(1);
+            }
+            continue;
+        }
+        if appdata_depth == 0 {
+            if t.code == 5 {
+                return Some(t.value.as_str());
+            }
+            if t.code == 105 && dxftype == "DIMSTYLE" && fallback_105.is_none() {
+                fallback_105 = Some(t.value.as_str());
+            }
+        }
+    }
+    fallback_105
+}
+
+fn validate_tag_numeric(t: &RawTag, context: &str) -> Result<(), String> {
+    if is_float_group(t.code) {
+        parse_strict_f64(&t.value).map_err(|()| {
+            format!(
+                "Invalid DXF float value '{}' for group code {} in {context} at line {}",
+                t.value.trim(),
+                t.code,
+                t.value_line
+            )
+        })?;
+    } else if is_int_group(t.code) {
+        parse_strict_i64(&t.value).map_err(|()| {
+            format!(
+                "Invalid DXF integer value '{}' for group code {} in {context} at line {}",
+                t.value.trim(),
+                t.code,
+                t.value_line
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn validate_section_numeric_tags(sec_name: &str, body: &[RawTag]) -> Result<(), String> {
+    if sec_name == "HEADER" {
+        let mut cur_var: Option<&str> = None;
+        for t in body {
+            if t.code == 9 {
+                cur_var = Some(t.value.trim());
+                continue;
+            }
+            let ctx = match cur_var {
+                Some(v) => format!("HEADER ({v})"),
+                None => "HEADER".to_string(),
+            };
+            validate_tag_numeric(t, &ctx)?;
+        }
+        return Ok(());
+    }
+
+    let mut i = 0;
+    while i < body.len() && body[i].code != 0 {
+        let ctx = format!("section {sec_name}");
+        validate_tag_numeric(&body[i], &ctx)?;
+        i += 1;
+    }
+
+    while i < body.len() {
+        let start = i;
+        let dxftype = body[start].value.trim();
+        i += 1;
+        while i < body.len() && body[i].code != 0 {
+            i += 1;
+        }
+        let chunk = &body[start..i];
+        let handle = find_chunk_handle(dxftype, chunk);
+        let ctx = match handle {
+            Some(h) if !h.trim().is_empty() => format!("{dxftype} (handle {})", h.trim()),
+            _ => format!("{dxftype} in section {sec_name}"),
+        };
+        for t in chunk {
+            validate_tag_numeric(t, &ctx)?;
+        }
+    }
+    Ok(())
+}
+
+fn split_into_entities(slice: &[RawTag]) -> Result<Vec<DxfEntity>, String> {
     let mut raw_entities: Vec<DxfEntity> = Vec::new();
     let mut cur: Option<DxfEntity> = None;
 
@@ -446,22 +601,41 @@ fn split_into_entities(slice: &[RawTag]) -> Vec<DxfEntity> {
     let mut iter = raw_entities.into_iter().peekable();
     while let Some(mut ent) = iter.next() {
         let expects_sub = ent.dxftype == "POLYLINE"
-            || (ent.dxftype == "INSERT" && ent.i32_group(66).unwrap_or(0) != 0);
+            || (ent.dxftype == "INSERT" && ent.i32_group(66)?.unwrap_or(0) != 0);
         if expects_sub {
+            let allowed_sub = if ent.dxftype == "POLYLINE" {
+                "VERTEX"
+            } else {
+                "ATTRIB"
+            };
+            let mut closed = false;
             while let Some(next) = iter.peek() {
-                if next.dxftype == "VERTEX" || next.dxftype == "ATTRIB" {
+                if next.dxftype == allowed_sub {
                     ent.sub_entities.push(iter.next().unwrap());
                 } else if next.dxftype == "SEQEND" {
                     ent.sub_entities.push(iter.next().unwrap());
+                    closed = true;
                     break;
                 } else {
                     break;
                 }
             }
+            if !closed {
+                let h_info = ent
+                    .handle_raw()
+                    .filter(|h| !h.trim().is_empty())
+                    .map(|h| format!(" (handle {})", h.trim()))
+                    .unwrap_or_default();
+                let start_line = ent.tags.first().map(|t| t.code_line).unwrap_or(1);
+                return Err(format!(
+                    "Truncated or malformed DXF: unclosed {}{} at line {} (missing SEQEND)",
+                    ent.dxftype, h_info, start_line
+                ));
+            }
         }
         grouped.push(ent);
     }
-    grouped
+    Ok(grouped)
 }
 
 fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
@@ -471,7 +645,7 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
         return Err("Only text DXF is supported".to_string());
     }
     let decoded = decode_dxf_bytes(&bytes);
-    let tags = parse_tags(&decoded)?;
+    let (tags, saw_eof, total_lines) = parse_tags(&decoded)?;
 
     let mut acadver = "AC1009".to_string();
     let mut insunits: i64 = 0;
@@ -485,159 +659,254 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
     let mut i = 0;
     let mut saw_section = false;
     while i < tags.len() {
-        if tags[i].code == 0 && tags[i].value.trim() == "SECTION" {
-            saw_section = true;
-            if i + 1 >= tags.len() || tags[i + 1].code != 2 {
-                return Err("Malformed DXF SECTION header".to_string());
-            }
-            let sec_name = tags[i + 1].value.trim().to_ascii_uppercase();
-            let body_start = i + 2;
-            let mut body_end = body_start;
-            while body_end < tags.len()
-                && !(tags[body_end].code == 0 && tags[body_end].value.trim() == "ENDSEC")
-            {
-                body_end += 1;
-            }
-            let body = &tags[body_start..body_end];
+        if tags[i].code == 999 {
+            i += 1;
+            continue;
+        }
+        if tags[i].code == 0 && tags[i].value.trim() == "EOF" {
+            break;
+        }
+        if tags[i].code == 0 && tags[i].value.trim() == "ENDSEC" {
+            return Err(format!(
+                "Malformed DXF: unexpected ENDSEC outside SECTION at line {}",
+                tags[i].code_line
+            ));
+        }
+        if tags[i].code != 0 || tags[i].value.trim() != "SECTION" {
+            return Err(format!(
+                "Malformed DXF: unexpected tag ({}, '{}') outside SECTION at line {}",
+                tags[i].code,
+                tags[i].value.trim(),
+                tags[i].code_line
+            ));
+        }
 
-            match sec_name.as_str() {
-                "HEADER" => {
-                    let mut cur_var: Option<&str> = None;
-                    for t in body {
-                        if t.code == 9 {
-                            cur_var = Some(t.value.trim());
-                        } else if let Some(var) = cur_var {
-                            match (var, t.code) {
-                                ("$ACADVER", 1) => acadver = t.value.trim().to_string(),
-                                ("$INSUNITS", 70) => {
-                                    if let Ok(u) = t.value.trim().parse::<i64>() {
-                                        insunits = u;
-                                    }
-                                }
-                                ("$FINGERPRINTGUID", 2) => {
-                                    fingerprint_guid = t.value.trim().to_string();
-                                }
-                                _ => {}
+        saw_section = true;
+        let sec_line = tags[i].code_line;
+        if i + 1 >= tags.len() || tags[i + 1].code != 2 || tags[i + 1].value.trim().is_empty() {
+            return Err(format!("Malformed DXF SECTION header at line {sec_line}"));
+        }
+        let sec_name = tags[i + 1].value.trim().to_ascii_uppercase();
+        let body_start = i + 2;
+        let mut body_end = body_start;
+        let mut found_endsec = false;
+        while body_end < tags.len() {
+            if tags[body_end].code == 0 {
+                let marker = tags[body_end].value.trim();
+                if marker == "ENDSEC" {
+                    found_endsec = true;
+                    break;
+                }
+                if marker == "SECTION" {
+                    return Err(format!(
+                        "Malformed DXF: unclosed SECTION '{}' (opened at line {}), encountered new SECTION at line {}",
+                        sec_name, sec_line, tags[body_end].code_line
+                    ));
+                }
+                if marker == "EOF" {
+                    return Err(format!(
+                        "Truncated DXF: unclosed SECTION '{}' (opened at line {}), missing ENDSEC before EOF at line {}",
+                        sec_name, sec_line, tags[body_end].code_line
+                    ));
+                }
+            }
+            body_end += 1;
+        }
+        if !found_endsec {
+            return Err(format!(
+                "Truncated DXF: unclosed SECTION '{}' (opened at line {}), missing ENDSEC and EOF (ended at line {})",
+                sec_name, sec_line, total_lines
+            ));
+        }
+        let endsec_line = tags[body_end].code_line;
+        let body = &tags[body_start..body_end];
+
+        validate_section_numeric_tags(&sec_name, body)?;
+
+        match sec_name.as_str() {
+            "HEADER" => {
+                let mut cur_var: Option<&str> = None;
+                for t in body {
+                    if t.code == 9 {
+                        cur_var = Some(t.value.trim());
+                    } else if let Some(var) = cur_var {
+                        match (var, t.code) {
+                            ("$ACADVER", 1) => acadver = t.value.trim().to_string(),
+                            ("$INSUNITS", 70) => {
+                                insunits = parse_strict_i64(&t.value).map_err(|()| {
+                                    format!(
+                                        "Invalid DXF integer value '{}' for group code 70 in HEADER ($INSUNITS) at line {}",
+                                        t.value.trim(),
+                                        t.value_line
+                                    )
+                                })?;
                             }
+                            ("$FINGERPRINTGUID", 2) => {
+                                fingerprint_guid = t.value.trim().to_string();
+                            }
+                            _ => {}
                         }
                     }
                 }
-                "TABLES" => {
-                    let mut j = 0;
-                    while j < body.len() {
-                        if body[j].code == 0 && body[j].value.trim() == "TABLE" {
-                            let table_name = if j + 1 < body.len() && body[j + 1].code == 2 {
-                                body[j + 1].value.trim().to_ascii_uppercase()
-                            } else {
-                                String::new()
-                            };
-                            let mut tend = j + 1;
-                            while tend < body.len()
-                                && !(body[tend].code == 0 && body[tend].value.trim() == "ENDTAB")
-                            {
-                                tend += 1;
-                            }
-                            if table_name == "DIMSTYLE" {
-                                let entries = split_into_entities(&body[j + 1..tend]);
-                                for ent in entries {
-                                    if ent.dxftype == "DIMSTYLE" {
-                                        if let Some(name) = ent.str_group(2) {
-                                            let ds = DimStyle {
-                                                dimlfac: ent.f64_group(144).unwrap_or(1.0),
-                                                dimalt: ent.i32_group(170).unwrap_or(0),
-                                                dimlunit: ent.i32_group(277).unwrap_or(2),
-                                            };
-                                            dimstyles.insert(name.to_uppercase(), ds);
-                                        }
-                                    }
-                                }
-                            } else if table_name == "BLOCK_RECORD" {
-                                let entries = split_into_entities(&body[j + 1..tend]);
-                                for ent in entries {
-                                    if ent.dxftype == "BLOCK_RECORD" {
-                                        if let (Some(h), Some(name)) =
-                                            (ent.handle_raw(), ent.str_group(2))
-                                        {
-                                            block_record_names.insert(
-                                                h.trim().to_ascii_uppercase(),
-                                                name.to_string(),
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                            j = tend + 1;
+            }
+            "TABLES" => {
+                let mut j = 0;
+                while j < body.len() {
+                    if body[j].code == 999 {
+                        j += 1;
+                        continue;
+                    }
+                    if body[j].code == 0 && body[j].value.trim() == "ENDTAB" {
+                        return Err(format!(
+                            "Malformed DXF: unexpected ENDTAB outside TABLE at line {}",
+                            body[j].code_line
+                        ));
+                    }
+                    if body[j].code == 0 && body[j].value.trim() == "TABLE" {
+                        let table_line = body[j].code_line;
+                        let table_name = if j + 1 < body.len() && body[j + 1].code == 2 {
+                            body[j + 1].value.trim().to_ascii_uppercase()
                         } else {
-                            j += 1;
+                            String::new()
+                        };
+                        let mut tend = j + 1;
+                        let mut found_endtab = false;
+                        while tend < body.len() {
+                            if body[tend].code == 0 {
+                                let m = body[tend].value.trim();
+                                if m == "ENDTAB" {
+                                    found_endtab = true;
+                                    break;
+                                }
+                                if m == "TABLE" {
+                                    return Err(format!(
+                                        "Malformed DXF: unclosed TABLE '{}' (opened at line {}), encountered new TABLE at line {}",
+                                        table_name, table_line, body[tend].code_line
+                                    ));
+                                }
+                            }
+                            tend += 1;
                         }
+                        if !found_endtab {
+                            return Err(format!(
+                                "Truncated DXF: unclosed TABLE '{}' (opened at line {}), missing ENDTAB before ENDSEC at line {}",
+                                table_name, table_line, endsec_line
+                            ));
+                        }
+                        if table_name == "DIMSTYLE" {
+                            let entries = split_into_entities(&body[j + 1..tend])?;
+                            for ent in entries {
+                                if ent.dxftype == "DIMSTYLE" {
+                                    if let Some(name) = ent.str_group(2) {
+                                        let ds = DimStyle {
+                                            dimlfac: ent.f64_group(144)?.unwrap_or(1.0),
+                                            dimalt: ent.i32_group(170)?.unwrap_or(0),
+                                            dimlunit: ent.i32_group(277)?.unwrap_or(2),
+                                        };
+                                        dimstyles.insert(name.to_uppercase(), ds);
+                                    }
+                                }
+                            }
+                        } else if table_name == "BLOCK_RECORD" {
+                            let entries = split_into_entities(&body[j + 1..tend])?;
+                            for ent in entries {
+                                if ent.dxftype == "BLOCK_RECORD" {
+                                    if let (Some(h), Some(name)) =
+                                        (ent.handle_raw(), ent.str_group(2))
+                                    {
+                                        block_record_names.insert(
+                                            h.trim().to_ascii_uppercase(),
+                                            name.to_string(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        j = tend + 1;
+                    } else {
+                        j += 1;
                     }
                 }
-                "BLOCKS" => {
-                    let ents = split_into_entities(body);
-                    let mut cur_block: Option<DxfBlock> = None;
-                    for ent in ents {
-                        if ent.dxftype == "BLOCK" {
-                            if let Some(prev) = cur_block.take() {
-                                let idx = blocks.len();
-                                block_index_by_upper.insert(prev.name.to_uppercase(), idx);
-                                blocks.push(prev);
-                            }
-                            let name = ent
-                                .str_group(2)
-                                .or_else(|| ent.str_group(3))
-                                .unwrap_or("")
-                                .to_string();
-                            cur_block = Some(DxfBlock {
+            }
+            "BLOCKS" => {
+                let ents = split_into_entities(body)?;
+                let mut cur_block: Option<(DxfBlock, usize)> = None;
+                for ent in ents {
+                    let ent_line = ent.tags.first().map(|t| t.code_line).unwrap_or(sec_line);
+                    if ent.dxftype == "BLOCK" {
+                        if let Some((prev, prev_line)) = cur_block {
+                            return Err(format!(
+                                "Malformed DXF: unclosed BLOCK '{}' (opened at line {}), encountered new BLOCK at line {}",
+                                prev.name, prev_line, ent_line
+                            ));
+                        }
+                        let name = ent
+                            .str_group(2)
+                            .or_else(|| ent.str_group(3))
+                            .unwrap_or("")
+                            .to_string();
+                        cur_block = Some((
+                            DxfBlock {
                                 name,
                                 block_entity: Some(ent),
                                 entities: Vec::new(),
                                 endblk_entity: None,
-                            });
-                        } else if ent.dxftype == "ENDBLK" {
-                            if let Some(mut blk) = cur_block.take() {
-                                blk.endblk_entity = Some(ent);
-                                let idx = blocks.len();
-                                block_index_by_upper.insert(blk.name.to_uppercase(), idx);
-                                blocks.push(blk);
-                            }
-                        } else if let Some(blk) = cur_block.as_mut() {
-                            blk.entities.push(ent);
-                        }
-                    }
-                    if let Some(prev) = cur_block {
+                            },
+                            ent_line,
+                        ));
+                    } else if ent.dxftype == "ENDBLK" {
+                        let Some((mut blk, _)) = cur_block.take() else {
+                            return Err(format!(
+                                "Malformed DXF: unexpected ENDBLK without matching BLOCK at line {ent_line}"
+                            ));
+                        };
+                        blk.endblk_entity = Some(ent);
                         let idx = blocks.len();
-                        block_index_by_upper.insert(prev.name.to_uppercase(), idx);
-                        blocks.push(prev);
+                        block_index_by_upper.insert(blk.name.to_uppercase(), idx);
+                        blocks.push(blk);
+                    } else if let Some((blk, _)) = cur_block.as_mut() {
+                        blk.entities.push(ent);
+                    } else {
+                        return Err(format!(
+                            "Malformed DXF: unexpected entity '{}' outside BLOCK in BLOCKS section at line {ent_line}",
+                            ent.dxftype
+                        ));
                     }
                 }
-                "ENTITIES" => {
-                    loose_entities = split_into_entities(body);
+                if let Some((prev, prev_line)) = cur_block {
+                    return Err(format!(
+                        "Truncated DXF: unclosed BLOCK '{}' (opened at line {}), missing ENDBLK before ENDSEC at line {}",
+                        prev.name, prev_line, endsec_line
+                    ));
                 }
-                _ => {}
             }
-
-            i = if body_end < tags.len() {
-                body_end + 1
-            } else {
-                body_end
-            };
-        } else {
-            i += 1;
+            "ENTITIES" => {
+                loose_entities = split_into_entities(body)?;
+            }
+            _ => {}
         }
+
+        i = body_end + 1;
     }
 
     if !saw_section {
         return Err("No DXF SECTION found".to_string());
     }
+    if !saw_eof {
+        return Err(format!(
+            "Truncated DXF: missing required (0, EOF) marker at end of file (line {total_lines})"
+        ));
+    }
 
     // Place ENTITIES into their owning layout block (*Model_Space / *Paper_Space*).
     for ent in loose_entities {
+        let is_paperspace = ent.i32_group(67)?.unwrap_or(0) == 1;
         let owner_block = ent
             .str_group(330)
             .and_then(|h| block_record_names.get(&h.trim().to_ascii_uppercase()))
             .cloned()
             .unwrap_or_else(|| {
-                if ent.i32_group(67).unwrap_or(0) == 1 {
+                if is_paperspace {
                     "*Paper_Space".to_string()
                 } else {
                     "*Model_Space".to_string()
@@ -951,7 +1220,7 @@ fn linear_dimension(
     entity: &DxfEntity,
     tolerance: f64,
 ) -> Result<(f64, bool), String> {
-    let dimtype = entity.i32_group(70).unwrap_or(0) & 15;
+    let dimtype = entity.i32_group(70)?.unwrap_or(0) & 15;
     if dimtype != 0 && dimtype != 1 {
         return Err("Only rotated and aligned model-space DIMENSION supported".to_string());
     }
@@ -961,35 +1230,35 @@ fn linear_dimension(
     let measured = if dimtype == 1 {
         finite_f64(dist3d(p1, p2))?
     } else {
-        let angle_rad = entity.f64_group(50).unwrap_or(0.0).to_radians();
+        let angle_rad = entity.f64_group(50)?.unwrap_or(0.0).to_radians();
         let extrusion = [
-            entity.f64_group(210).unwrap_or(0.0),
-            entity.f64_group(220).unwrap_or(0.0),
-            entity.f64_group(230).unwrap_or(1.0),
+            entity.f64_group(210)?.unwrap_or(0.0),
+            entity.f64_group(220)?.unwrap_or(0.0),
+            entity.f64_group(230)?.unwrap_or(1.0),
         ];
         finite_f64(linear_measurement(p1, p2, angle_rad, extrusion))?
     };
 
     let style_name = entity.str_group(3).unwrap_or("STANDARD");
     let mut style = doc.dimstyle(style_name);
-    let overrides = entity.acad_dstyle_overrides();
-    if let Some(v) = overrides
-        .get(&144)
-        .and_then(|s| s.trim().parse::<f64>().ok())
-    {
-        style.dimlfac = v;
+    let overrides = entity.acad_dstyle_overrides()?;
+    if let Some(tag) = overrides.get(&144) {
+        style.dimlfac = parse_strict_f64(&tag.value)
+            .map_err(|()| entity.format_invalid_numeric("float", tag))?;
     }
-    if let Some(v) = overrides
-        .get(&170)
-        .and_then(|s| s.trim().parse::<i32>().ok())
-    {
-        style.dimalt = v;
+    if let Some(tag) = overrides.get(&170) {
+        style.dimalt = tag
+            .value
+            .trim()
+            .parse::<i32>()
+            .map_err(|_| entity.format_invalid_numeric("integer", tag))?;
     }
-    if let Some(v) = overrides
-        .get(&277)
-        .and_then(|s| s.trim().parse::<i32>().ok())
-    {
-        style.dimlunit = v;
+    if let Some(tag) = overrides.get(&277) {
+        style.dimlunit = tag
+            .value
+            .trim()
+            .parse::<i32>()
+            .map_err(|_| entity.format_invalid_numeric("integer", tag))?;
     }
 
     let factor = finite_f64(style.dimlfac)?;
@@ -1195,12 +1464,25 @@ fn run_rules(doc: &DxfDoc, contract: &Value, findings: &mut Vec<Value>) -> Resul
                         continue;
                     }
                 },
-                ("radius", "ARC" | "CIRCLE") => match entity
-                    .f64_group(40)
-                    .ok_or_else(|| "Missing radius".to_string())
-                    .and_then(finite_f64)
-                {
-                    Ok(r) => (json_f64(r), (r - exp_num).abs() <= tol),
+                ("radius", "ARC" | "CIRCLE") => match entity.f64_group(40) {
+                    Ok(Some(r)) => match finite_f64(r) {
+                        Ok(r) => (json_f64(r), (r - exp_num).abs() <= tol),
+                        Err(e) => {
+                            item.insert("status".to_string(), Value::String("pending".to_string()));
+                            item.insert("reason".to_string(), Value::String(e));
+                            findings.push(Value::Object(item));
+                            continue;
+                        }
+                    },
+                    Ok(None) => {
+                        item.insert("status".to_string(), Value::String("pending".to_string()));
+                        item.insert(
+                            "reason".to_string(),
+                            Value::String("Missing radius".to_string()),
+                        );
+                        findings.push(Value::Object(item));
+                        continue;
+                    }
                     Err(e) => {
                         item.insert("status".to_string(), Value::String("pending".to_string()));
                         item.insert("reason".to_string(), Value::String(e));
@@ -1261,10 +1543,18 @@ fn run_rules(doc: &DxfDoc, contract: &Value, findings: &mut Vec<Value>) -> Resul
                         continue;
                     }
                 },
-                ("closed", "LWPOLYLINE" | "POLYLINE") => {
-                    let actual = (entity.i32_group(70).unwrap_or(0) & 1) != 0;
-                    (Value::Bool(actual), actual == exp_bool)
-                }
+                ("closed", "LWPOLYLINE" | "POLYLINE") => match entity.i32_group(70) {
+                    Ok(flags) => {
+                        let actual = (flags.unwrap_or(0) & 1) != 0;
+                        (Value::Bool(actual), actual == exp_bool)
+                    }
+                    Err(e) => {
+                        item.insert("status".to_string(), Value::String("pending".to_string()));
+                        item.insert("reason".to_string(), Value::String(e));
+                        findings.push(Value::Object(item));
+                        continue;
+                    }
+                },
                 _ => {
                     item.insert("status".to_string(), Value::String("failed".to_string()));
                     item.insert(
@@ -1790,5 +2080,164 @@ mod tests {
         let bin = dir.path().join("bin.dxf");
         fs::write(&bin, b"AutoCAD Binary DXF\r\n\x1a\x00").unwrap();
         assert!(read_dxf(&bin).is_err());
+    }
+
+    fn r2018_line_dxf(start_x: &str) -> String {
+        format!(
+            "  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1032\n  9\n$INSUNITS\n 70\n4\n  0\nENDSEC\n\
+  0\nSECTION\n  2\nENTITIES\n\
+  0\nLINE\n  5\n2F\n  8\n0\n 10\n{start_x}\n 20\n0.0\n 30\n0.0\n 11\n3000.0\n 21\n0.0\n 31\n0.0\n\
+  0\nENDSEC\n\
+  0\nEOF\n"
+        )
+    }
+
+    #[test]
+    fn r2018_line_valid_corrupted_x_and_truncated_audit_matrix() {
+        let dir = TempDir::new().unwrap();
+        let rules = dir.path().join("rules.json");
+        fs::write(
+            &rules,
+            json!({
+                "units": 4,
+                "checks": [
+                    {"kind": "length", "handle": "2F", "expected": 3000, "tolerance": 0.1},
+                    {"kind": "endpoints", "handle": "2F", "expected": [[0, 0], [3000, 0]], "tolerance": 0.1}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Row 1: complete valid R2018 DXF -> PASS (exit 0)
+        let valid_path = dir.path().join("valid.dxf");
+        fs::write(&valid_path, r2018_line_dxf("0.0")).unwrap();
+        assert_eq!(
+            run(&[
+                "check".to_string(),
+                valid_path.to_string_lossy().to_string(),
+                "--rules".to_string(),
+                rules.to_string_lossy().to_string(),
+            ]),
+            0
+        );
+
+        // Row 2: start X corrupted to invalid string -> exit 2 (pending) citing handle, code 10, raw value, line number
+        let bad_x_content = r2018_line_dxf("bad_x");
+        let expected_line = bad_x_content.lines().position(|l| l == "bad_x").unwrap() + 1;
+        let bad_x_path = dir.path().join("bad_x.dxf");
+        fs::write(&bad_x_path, &bad_x_content).unwrap();
+        let err = read_dxf(&bad_x_path).unwrap_err();
+        assert!(err.contains("2F"), "missing handle in: {err}");
+        assert!(
+            err.contains("group code 10"),
+            "missing group code in: {err}"
+        );
+        assert!(err.contains("bad_x"), "missing raw value in: {err}");
+        assert!(
+            err.contains(&format!("line {expected_line}")),
+            "missing line {expected_line} in: {err}"
+        );
+        assert_eq!(
+            run(&[
+                "check".to_string(),
+                bad_x_path.to_string_lossy().to_string(),
+                "--rules".to_string(),
+                rules.to_string_lossy().to_string(),
+            ]),
+            2
+        );
+
+        // Also reject NaN and inf in coordinate fields
+        for nonfinite in ["NaN", "inf", "-inf"] {
+            let p = dir.path().join(format!("{nonfinite}.dxf"));
+            fs::write(&p, r2018_line_dxf(nonfinite)).unwrap();
+            let e = read_dxf(&p).unwrap_err();
+            assert!(e.contains("2F") && e.contains("group code 10"), "{e}");
+        }
+
+        // Row 3: truncated right after the LINE (missing ENDSEC and EOF) -> exit 2 (pending)
+        let valid_text = r2018_line_dxf("0.0");
+        let trunc_idx = valid_text.rfind("  0\nENDSEC").unwrap();
+        let trunc_path = dir.path().join("truncated.dxf");
+        fs::write(&trunc_path, &valid_text[..trunc_idx]).unwrap();
+        let trunc_err = read_dxf(&trunc_path).unwrap_err();
+        assert!(
+            trunc_err.contains("ENDSEC") && trunc_err.contains("line"),
+            "unexpected trunc err: {trunc_err}"
+        );
+        assert_eq!(
+            run(&[
+                "check".to_string(),
+                trunc_path.to_string_lossy().to_string(),
+                "--rules".to_string(),
+                rules.to_string_lossy().to_string(),
+            ]),
+            2
+        );
+    }
+
+    #[test]
+    fn rejects_unpaired_lines_and_broken_section_block_seqend_framing() {
+        let dir = TempDir::new().unwrap();
+
+        // Omitted optional Z (30/31) on a valid 2D LINE still parses and passes
+        let omitted_z = "  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1032\n  9\n$INSUNITS\n 70\n4\n  0\nENDSEC\n\
+  0\nSECTION\n  2\nENTITIES\n\
+  0\nLINE\n  5\n2F\n  8\n0\n 10\n0.0\n 20\n0.0\n 11\n3000.0\n 21\n0.0\n\
+  0\nENDSEC\n  0\nEOF\n";
+        let p_z = dir.path().join("omitted_z.dxf");
+        fs::write(&p_z, omitted_z).unwrap();
+        let (doc_z, _) = read_dxf(&p_z).unwrap();
+        assert_eq!(doc_z.modelspace_entities().len(), 1);
+
+        // Unpaired trailing line (group code with missing value)
+        let unpaired = "  0\nSECTION\n  2\nHEADER\n  0\nENDSEC\n 10\n";
+        let p_unp = dir.path().join("unpaired.dxf");
+        fs::write(&p_unp, unpaired).unwrap();
+        let e = read_dxf(&p_unp).unwrap_err();
+        assert!(e.contains("unpaired") && e.contains("line 7"), "{e}");
+
+        // Missing EOF even when ENDSEC is present
+        let no_eof = "  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1032\n  0\nENDSEC\n";
+        let p_no_eof = dir.path().join("no_eof.dxf");
+        fs::write(&p_no_eof, no_eof).unwrap();
+        assert!(read_dxf(&p_no_eof).unwrap_err().contains("EOF"));
+
+        // Unclosed SECTION before another SECTION
+        let nested_sec =
+            "  0\nSECTION\n  2\nHEADER\n  0\nSECTION\n  2\nENTITIES\n  0\nENDSEC\n  0\nEOF\n";
+        let p_nsec = dir.path().join("nested_sec.dxf");
+        fs::write(&p_nsec, nested_sec).unwrap();
+        assert!(read_dxf(&p_nsec).unwrap_err().contains("unclosed SECTION"));
+
+        // Unclosed BLOCK missing ENDBLK
+        let unclosed_blk =
+            "  0\nSECTION\n  2\nBLOCKS\n  0\nBLOCK\n  5\n21\n  2\nB1\n  0\nENDSEC\n  0\nEOF\n";
+        let p_ublk = dir.path().join("unclosed_blk.dxf");
+        fs::write(&p_ublk, unclosed_blk).unwrap();
+        assert!(read_dxf(&p_ublk).unwrap_err().contains("ENDBLK"));
+
+        // Unclosed POLYLINE missing SEQEND
+        let unclosed_poly = "  0\nSECTION\n  2\nENTITIES\n  0\nPOLYLINE\n  5\n40\n 66\n1\n  0\nVERTEX\n  5\n41\n 10\n0.0\n 20\n0.0\n  0\nENDSEC\n  0\nEOF\n";
+        let p_upoly = dir.path().join("unclosed_poly.dxf");
+        fs::write(&p_upoly, unclosed_poly).unwrap();
+        assert!(read_dxf(&p_upoly).unwrap_err().contains("SEQEND"));
+
+        // Unclosed INSERT(66=1) missing SEQEND
+        let unclosed_ins = "  0\nSECTION\n  2\nENTITIES\n  0\nINSERT\n  5\n50\n  2\nB1\n 66\n1\n  0\nATTRIB\n  5\n51\n  1\nA\n  0\nENDSEC\n  0\nEOF\n";
+        let p_uins = dir.path().join("unclosed_ins.dxf");
+        fs::write(&p_uins, unclosed_ins).unwrap();
+        assert!(read_dxf(&p_uins).unwrap_err().contains("SEQEND"));
+
+        // Properly closed POLYLINE + INSERT(66=1) with SEQEND pass
+        let closed_seq = "  0\nSECTION\n  2\nENTITIES\n\
+  0\nPOLYLINE\n  5\n40\n 66\n1\n  0\nVERTEX\n  5\n41\n 10\n0.0\n 20\n0.0\n  0\nSEQEND\n  5\n42\n\
+  0\nINSERT\n  5\n50\n  2\nB1\n 66\n1\n  0\nATTRIB\n  5\n51\n  1\nA\n  0\nSEQEND\n  5\n52\n\
+  0\nENDSEC\n  0\nEOF\n";
+        let p_cseq = dir.path().join("closed_seq.dxf");
+        fs::write(&p_cseq, closed_seq).unwrap();
+        let (doc_seq, _) = read_dxf(&p_cseq).unwrap();
+        assert_eq!(doc_seq.modelspace_entities().len(), 2);
     }
 }

@@ -178,7 +178,7 @@ pub fn inspect_canvas_tool() -> Value {
 pub fn audit_psd_tool() -> Value {
     json!({
         "name": AUDIT_PSD_TOOL,
-        "description": "Offline zero-Photoshop PSD/PSB structural auditor via ac-tools (layer/group counts, editable text coverage, AI/placeholder/default layer checks). Runs locally without launching Photoshop or Node.",
+        "description": "Offline zero-Photoshop PSD/PSB structural auditor via ac-tools (layer/group counts, editable text coverage, off-canvas/zero-bounds text checks, AI/placeholder/default layer checks, and minimal container/Image Data validation). Runs locally without launching Photoshop or Node. Audit scope is layer_inventory_and_min_container (photoshop_reopen_required=true): passing confirms layer/text inventory and minimal container integrity only — final delivery must still be reopened and verified in Photoshop.",
         "annotations": {
             "readOnlyHint": true,
             "destructiveHint": false,
@@ -508,6 +508,12 @@ pub fn run_audit_psd(args: &Map<String, Value>) -> Value {
                         .is_none_or(|a| a.is_empty());
                 report.insert("passed".into(), Value::Bool(passed));
                 report.insert("exit_code".into(), json!(code));
+                report
+                    .entry("audit_scope".to_string())
+                    .or_insert_with(|| Value::String("layer_inventory_and_min_container".into()));
+                report
+                    .entry("photoshop_reopen_required".to_string())
+                    .or_insert(Value::Bool(true));
                 let val = Value::Object(report);
                 let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".into());
                 return json!({
@@ -643,6 +649,9 @@ mod tests {
         assert_eq!(audit["annotations"]["destructiveHint"], json!(false));
         assert_eq!(audit["annotations"]["idempotentHint"], json!(true));
         assert_eq!(audit["annotations"]["openWorldHint"], json!(false));
+        let audit_desc = audit["description"].as_str().unwrap();
+        assert!(audit_desc.contains("layer_inventory_and_min_container"));
+        assert!(audit_desc.contains("reopened"));
     }
 
     #[test]

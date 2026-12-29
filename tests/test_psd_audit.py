@@ -222,7 +222,37 @@ def _tagged_block(version: int, key: bytes, payload: bytes) -> bytes:
     return b"8BIM" + key + length + payload + pad
 
 
-def _build_binary_psd(version: int, width: int, height: int, layers: list[dict]) -> bytes:
+def _encode_packbits_zeros(row_bytes: int) -> bytes:
+    out = bytearray()
+    rem = row_bytes
+    while rem > 0:
+        chunk = min(rem, 128)
+        if chunk >= 2:
+            out.append(257 - chunk)
+            out.append(0)
+        else:
+            out.append(0)
+            out.append(0)
+        rem -= chunk
+    return bytes(out)
+
+
+def _build_rle_image_data(version: int, channels: int, width: int, height: int) -> bytes:
+    scanline = _encode_packbits_zeros(width)
+    num_scanlines = channels * height
+    fmt = ">I" if version == 2 else ">H"
+    table = struct.pack(fmt, len(scanline)) * num_scanlines
+    return struct.pack(">H", 1) + table + (scanline * num_scanlines)
+
+
+def _build_binary_psd(
+    version: int,
+    width: int,
+    height: int,
+    layers: list[dict],
+    *,
+    image_data: bytes | None = None,
+) -> bytes:
     """Build a valid PSD (v1) or PSB (v2) binary with zero external dependencies."""
     header = struct.pack(">4sH6sHIIHH", b"8BPS", version, b"\x00" * 6, 3, height, width, 8, 3)
     color_data = struct.pack(">I", 0)
@@ -278,7 +308,8 @@ def _build_binary_psd(version: int, width: int, height: int, layers: list[dict])
         )
         layer_section = struct.pack(">Q" if version == 2 else ">I", len(section_body)) + section_body
 
-    return header + color_data + img_res + layer_section + struct.pack(">H", 0)
+    composite = _build_rle_image_data(version, 3, width, height) if image_data is None else image_data
+    return header + color_data + img_res + layer_section + composite
 
 
 class NativePsdAuditTest(unittest.TestCase):
@@ -302,14 +333,29 @@ class NativePsdAuditTest(unittest.TestCase):
         path.write_text(text, encoding="utf-8-sig")
         return path
 
-    def board_layers(self, *, title_visible=True, title_opacity=255, group_visible=True, group_opacity=255, title_text="入口大厅\r\n一层   平面"):
+    def board_layers(
+        self,
+        *,
+        title_visible=True,
+        title_opacity=255,
+        group_visible=True,
+        group_opacity=255,
+        title_text="入口大厅\r\n一层   平面",
+        title_bounds=(0, 0, 20, 20),
+    ):
         return [
             {"name": "</Layer group>", "divider": 3, "bounds": (0, 0, 0, 0)},
             {"name": "栏网格"},
             {"name": "基线"},
             {"name": "参考线与网格", "divider": 1, "bounds": (0, 0, 0, 0)},
             {"name": "</Layer group>", "divider": 3, "bounds": (0, 0, 0, 0)},
-            {"name": "主标题", "text": title_text, "visible": title_visible, "opacity": title_opacity},
+            {
+                "name": "主标题",
+                "text": title_text,
+                "visible": title_visible,
+                "opacity": title_opacity,
+                "bounds": title_bounds,
+            },
             {"name": "副标题", "text": "入口大厅"},
             {"name": "标题底色", "extra_tags": [(b"SoCo", b"\x00" * 8), (b"vmsk", b"\x00" * 8)], "pixel_data_irrelevant": True},
             {"name": "标题区", "divider": 1, "visible": group_visible, "opacity": group_opacity, "bounds": (0, 0, 0, 0)},
@@ -337,6 +383,8 @@ class NativePsdAuditTest(unittest.TestCase):
                 self.assertEqual(code, 0)
                 self.assertEqual(report["fail"], [])
                 self.assertEqual(report["warn"], [])
+                self.assertEqual(report["audit_scope"], "layer_inventory_and_min_container")
+                self.assertTrue(report["photoshop_reopen_required"])
                 self.assertEqual(report["counts"]["groups"], 3)
                 self.assertEqual(report["counts"]["layers"], 8)
                 self.assertEqual(report["counts"]["text"], 2)
@@ -410,6 +458,100 @@ class NativePsdAuditTest(unittest.TestCase):
         self.assertEqual(report["counts"]["adjustments"], 0)
         self.assertTrue(any("没有调整图层或蒙版" in m for m in report["warn"]))
         self.assertTrue(any("空图层" in m and "标题区/空像素层" in m for m in report["warn"]))
+
+    def test_off_canvas_and_zero_bounds_text_not_counted_and_warned(self):
+        checklist = self.checklist("入口大厅\n入口大厅\n一层 平面\n")
+
+        # (a) Required title moved completely outside 200x300 canvas
+        for label, bounds in (
+            ("right_outside", (10, 200, 40, 280)),
+            ("left_outside", (10, -80, 40, 0)),
+            ("below_outside", (300, 10, 340, 120)),
+            ("above_outside", (-40, 10, 0, 120)),
+        ):
+            with self.subTest(case=label):
+                path = self.root / f"{label}.psd"
+                path.write_bytes(_build_binary_psd(1, 200, 300, self.board_layers(title_bounds=bounds)))
+                code, report, _ = self.audit(path, checklist)
+                self.assertEqual(code, 1)
+                self.assertTrue(any("'一层 平面' 缺 1 处" in m for m in report["fail"]))
+                self.assertTrue(
+                    any(
+                        "画布外文字图层" in m and "待在 Photoshop 复核" in m and "标题区/主标题" in m
+                        for m in report["warn"]
+                    ),
+                    report["warn"],
+                )
+
+        # (b) Required title with zero bounds (0x0, zero width, zero height)
+        for label, bounds in (
+            ("zero_0x0", (0, 0, 0, 0)),
+            ("zero_width", (10, 50, 40, 50)),
+            ("zero_height", (10, 50, 10, 120)),
+        ):
+            with self.subTest(case=label):
+                path = self.root / f"{label}.psd"
+                path.write_bytes(_build_binary_psd(1, 200, 300, self.board_layers(title_bounds=bounds)))
+                code, report, _ = self.audit(path, checklist)
+                self.assertEqual(code, 1)
+                self.assertTrue(any("'一层 平面' 缺 1 处" in m for m in report["fail"]))
+                self.assertTrue(
+                    any(
+                        "空边界文字图层" in m and "待在 Photoshop 复核" in m and "标题区/主标题" in m
+                        for m in report["warn"]
+                    ),
+                    report["warn"],
+                )
+
+    def test_truncated_after_layer_mask_and_image_data_validation(self):
+        checklist = self.checklist("入口大厅\n一层 平面\n入口大厅\n")
+        layers = self.board_layers()
+
+        # 1. Truncated right after Layer & Mask Info (0 bytes of Image Data) -> exit code 2!
+        trunc_lm = self.root / "trunc_after_lm.psd"
+        trunc_lm.write_bytes(_build_binary_psd(1, 20, 30, layers, image_data=b""))
+        code, report, stderr = self.audit(trunc_lm, checklist)
+        self.assertEqual(code, 2)
+        self.assertIsNone(report)
+        self.assertIn("Image Data", stderr)
+
+        # 2. Raw (0): exact payload passes; 1 byte short -> exit code 2
+        raw_full = struct.pack(">H", 0) + b"\x00" * (3 * 20 * 30)
+        p_raw_ok = self.root / "raw_ok.psd"
+        p_raw_ok.write_bytes(_build_binary_psd(1, 20, 30, layers, image_data=raw_full))
+        code, report, _ = self.audit(p_raw_ok, checklist)
+        self.assertEqual(code, 0)
+        self.assertEqual(report["audit_scope"], "layer_inventory_and_min_container")
+        self.assertTrue(report["photoshop_reopen_required"])
+
+        p_raw_short = self.root / "raw_short.psd"
+        p_raw_short.write_bytes(_build_binary_psd(1, 20, 30, layers, image_data=raw_full[:-1]))
+        code, report, stderr = self.audit(p_raw_short, checklist)
+        self.assertEqual(code, 2)
+        self.assertIsNone(report)
+        self.assertIn("Truncated Raw Image Data", stderr)
+
+        # 3. RLE (1): truncated payload -> exit code 2
+        rle_full = _build_rle_image_data(1, 3, 20, 30)
+        p_rle_short = self.root / "rle_short.psd"
+        p_rle_short.write_bytes(_build_binary_psd(1, 20, 30, layers, image_data=rle_full[:-1]))
+        code, report, stderr = self.audit(p_rle_short, checklist)
+        self.assertEqual(code, 2)
+        self.assertIsNone(report)
+        self.assertIn("Truncated RLE Image Data", stderr)
+
+        # 4. Unknown compression method (> 3) -> exit code 2
+        p_bad_comp = self.root / "bad_comp.psd"
+        p_bad_comp.write_bytes(_build_binary_psd(1, 20, 30, layers, image_data=struct.pack(">H", 4) + b"\x00" * 32))
+        code, report, stderr = self.audit(p_bad_comp, checklist)
+        self.assertEqual(code, 2)
+        self.assertIsNone(report)
+
+        # 5. Text output explicitly notes audit scope and Photoshop reopen requirement
+        text_proc = subprocess.run([sys.executable, str(CLI), str(p_raw_ok), "--expected-text", str(checklist)], capture_output=True, text=True)
+        self.assertEqual(text_proc.returncode, 0, text_proc.stdout + text_proc.stderr)
+        self.assertIn("layer_inventory_and_min_container", text_proc.stdout)
+        self.assertIn("Photoshop", text_proc.stdout)
 
 
 if __name__ == "__main__":

@@ -26,7 +26,7 @@ fn print_help() {
 USAGE:\n\
   sketchup-mcp-rs [--mcp] [--upstream <index.mjs>]     Run unified MCP stdio server (default)\n\
   sketchup-mcp-rs audit <file.skp> [--expected-version V] [--min-bytes N] [--require-thumbnail] [--verify-sdk] [--extract-thumbnail PATH [--overwrite]]\n\
-  sketchup-mcp-rs info <file.skp> [--expected-version V] [--require-thumbnail] [--no-verify-sdk]\n\
+  sketchup-mcp-rs info <file.skp> [--expected-version V] [--require-thumbnail] [--no-verify-sdk] [--bypass-cache]\n\
   sketchup-mcp-rs extract-thumbnail <file.skp> <out.png> [--overwrite]\n\
   sketchup-mcp-rs scenes <file.skp> [--filter REGEX] [--include-hidden-tags]\n\
   sketchup-mcp-rs tags <file.skp> [--filter REGEX] [--include-definitions]\n\
@@ -106,6 +106,7 @@ fn run_cli(args: &[String]) -> i32 {
             let mut expected: Option<String> = None;
             let mut req_thumb = false;
             let mut verify_sdk = true;
+            let mut bypass_cache = false;
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
@@ -115,11 +116,18 @@ fn run_cli(args: &[String]) -> i32 {
                     "--require-thumbnail" => req_thumb = true,
                     "--verify-sdk" => verify_sdk = true,
                     "--no-verify-sdk" => verify_sdk = false,
+                    "--bypass-cache" => bypass_cache = true,
                     other => return Err(format!("Unknown flag: {other}")),
                 }
                 i += 1;
             }
-            let r = headless_info(&skp, expected.as_deref(), req_thumb, verify_sdk)?;
+            let r = headless_info(
+                &skp,
+                expected.as_deref(),
+                req_thumb,
+                verify_sdk,
+                bypass_cache,
+            )?;
             let code = if r.get("ok").and_then(|v| v.as_bool()) == Some(true) {
                 0
             } else {
@@ -417,20 +425,61 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use crate::ffi::{parse_model_version, SUPlane3D, SUPoint3D, SUTransformation};
+    use crate::ffi::{
+        cache_entry_matches, parse_model_version, FileIdentity, SUPlane3D, SUPoint3D,
+        SUTransformation, SketchUpApi,
+    };
     use crate::headless::{
-        audit_skp_container, parse_skp_header, paths_refer_to_same_file, plane_intersects_box_mm,
-        publish_staged_files_with_hook, validate_export_stem, validate_jpeg_bytes,
-        validate_png_bytes,
+        audit_skp_container, headless_info, headless_scenes, parse_skp_header,
+        paths_refer_to_same_file, plane_intersects_box_mm, publish_staged_files_with_hook,
+        read_file_with_verified_identity, validate_export_stem, validate_jpeg_bytes,
+        validate_png_bytes, verify_consistent_file_identity,
     };
     use crate::mcp::SERVER_VERSION;
     use crate::tools::{decorate_stock_tools, HEADLESS_TOOL_NAMES};
     use crate::version::check_expected_version;
     use serde_json::json;
-    use std::fs;
-    use std::io::{Cursor, Write};
-    use std::os::unix::fs::symlink;
+    use std::ffi::{c_char, c_int, CString};
+    use std::fs::{self, OpenOptions};
+    use std::io::{Cursor, Seek, SeekFrom, Write};
+    use std::os::unix::fs::{symlink, MetadataExt};
+    use std::path::Path;
+    use std::thread;
+    use std::time::Duration;
     use tempfile::TempDir;
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct Timespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+
+    extern "C" {
+        fn utimensat(
+            dirfd: c_int,
+            path: *const c_char,
+            times: *const Timespec,
+            flag: c_int,
+        ) -> c_int;
+    }
+
+    fn set_exact_atime_mtime(path: &Path, meta: &fs::Metadata) {
+        const AT_FDCWD: c_int = -2;
+        let c_path = CString::new(path.to_str().unwrap()).unwrap();
+        let times = [
+            Timespec {
+                tv_sec: meta.atime(),
+                tv_nsec: meta.atime_nsec(),
+            },
+            Timespec {
+                tv_sec: meta.mtime(),
+                tv_nsec: meta.mtime_nsec(),
+            },
+        ];
+        let rc = unsafe { utimensat(AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0) };
+        assert_eq!(rc, 0, "utimensat failed for {}", path.display());
+    }
 
     fn make_valid_1x1_png() -> Vec<u8> {
         let mut out = Vec::new();
@@ -793,5 +842,245 @@ mod tests {
             json!(false)
         );
         assert!(efr["inputSchema"]["properties"]["export_sun"].is_object());
+    }
+
+    #[test]
+    fn test_file_identity_and_cache_predicate_invalidation() {
+        let td = TempDir::new().unwrap();
+        let target = td.path().join("model.skp");
+        let payload_a = vec![b'A'; 4096];
+        let payload_b = vec![b'B'; 4096];
+        fs::write(&target, &payload_a).unwrap();
+
+        let orig_meta = fs::metadata(&target).unwrap();
+        let vr1 = read_file_with_verified_identity(&target).unwrap();
+        let id1 = vr1.identity.clone();
+        let sha1 = vr1.sha256.clone();
+
+        // Exact match with matching sha256 hits cache.
+        assert!(cache_entry_matches(
+            &id1,
+            Some(&sha1),
+            &id1,
+            Some(&sha1),
+            false
+        ));
+        // force_fresh (e.g. audit.ok=false or bypass_cache=true) NEVER hits cache.
+        assert!(!cache_entry_matches(
+            &id1,
+            Some(&sha1),
+            &id1,
+            Some(&sha1),
+            true
+        ));
+        // Unhashed cache entry (warmed by non-hashing tool like scenes) NEVER satisfies verified lookup.
+        assert!(!cache_entry_matches(&id1, None, &id1, Some(&sha1), false));
+        // Different sha256 NEVER hits cache even if FileIdentity is identical.
+        assert!(!cache_entry_matches(
+            &id1,
+            Some(&sha1),
+            &id1,
+            Some("deadbeef"),
+            false
+        ));
+        // Different dev, ino, or ctime_ns NEVER hits cache even when path, size, and mtime_ns match.
+        let mut diff_ino = id1.clone();
+        diff_ino.ino = id1.ino.wrapping_add(1);
+        assert!(!cache_entry_matches(
+            &id1,
+            Some(&sha1),
+            &diff_ino,
+            None,
+            false
+        ));
+        let mut diff_ctime = id1.clone();
+        diff_ctime.ctime_ns += 1;
+        assert!(!cache_entry_matches(
+            &id1,
+            Some(&sha1),
+            &diff_ctime,
+            None,
+            false
+        ));
+        let mut diff_dev = id1.clone();
+        diff_dev.dev = id1.dev.wrapping_add(1);
+        assert!(!cache_entry_matches(
+            &id1,
+            Some(&sha1),
+            &diff_dev,
+            None,
+            false
+        ));
+
+        // Mid-read consistency helper rejects fd/path/size changes.
+        assert!(verify_consistent_file_identity(&id1, &id1, &id1, payload_a.len()).is_ok());
+        assert!(verify_consistent_file_identity(&id1, &diff_ctime, &id1, payload_a.len()).is_err());
+        assert!(verify_consistent_file_identity(&id1, &id1, &diff_ino, payload_a.len()).is_err());
+        assert!(verify_consistent_file_identity(&id1, &id1, &id1, payload_a.len() - 1).is_err());
+
+        // Real OS rename-replace with EXACT same size and restored mtime -> different inode & identity.
+        let tmp = td.path().join("replacement.skp");
+        fs::write(&tmp, &payload_b).unwrap();
+        fs::rename(&tmp, &target).unwrap();
+        set_exact_atime_mtime(&target, &orig_meta);
+        let id2 = FileIdentity::from_path(&target).unwrap();
+        assert_eq!(id2.size, id1.size);
+        assert_eq!(id2.mtime_ns, id1.mtime_ns);
+        assert_ne!(id2.ino, id1.ino);
+        assert_ne!(id2, id1);
+
+        // Real OS in-place overwrite (SAME inode) with EXACT same size and restored mtime -> ctime_ns changes.
+        let meta_before = fs::metadata(&target).unwrap();
+        let id3 = FileIdentity::from_path(&target).unwrap();
+        thread::sleep(Duration::from_millis(2));
+        {
+            let mut f = OpenOptions::new().write(true).open(&target).unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f.write_all(&payload_a).unwrap();
+            f.sync_all().unwrap();
+        }
+        set_exact_atime_mtime(&target, &meta_before);
+        let id4 = FileIdentity::from_path(&target).unwrap();
+        assert_eq!(id4.ino, id3.ino, "in-place overwrite must keep same inode");
+        assert_eq!(id4.size, id3.size);
+        assert_eq!(id4.mtime_ns, id3.mtime_ns);
+        assert_ne!(id4.ctime_ns, id3.ctime_ns);
+        assert_ne!(id4, id3);
+    }
+
+    #[test]
+    fn test_headless_info_cache_poisoning_same_size_and_mtime_sdk() {
+        let Ok(api) = SketchUpApi::global() else {
+            return;
+        };
+        api.invalidate_model_cache();
+
+        let td = TempDir::new().unwrap();
+        let skp = td.path().join("cache_guard.skp");
+        api.create_test_skp_file(&skp, 17, 14).unwrap();
+        let valid_bytes = fs::read(&skp).unwrap();
+        let orig_meta = fs::metadata(&skp).unwrap();
+
+        // Build unreadable 2020 SKP with the EXACT SAME byte length as the valid SKP.
+        let bad_hdr = "\u{feff}\u{0eff}SketchUp Model\u{feff}{20.2.172}VFF";
+        let mut corrupt_2020: Vec<u8> = bad_hdr
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        corrupt_2020.resize(valid_bytes.len(), 0x55);
+        assert_eq!(corrupt_2020.len(), valid_bytes.len());
+
+        // 1. Initial verified read populates cache; second read hits verified cache; bypass_cache misses.
+        let r1 = headless_info(&skp, None, false, true, false).unwrap();
+        assert_eq!(r1["ok"], json!(true));
+        assert_eq!(r1["cache_hit"], json!(false));
+        assert_eq!(r1["sdk_verified"], json!(true));
+        assert_eq!(r1["audit"]["container"]["sdk_verified"], json!(true));
+        assert_eq!(r1["statistics"]["edges"], json!(17));
+        let valid_sha = r1["audit"]["sha256"].as_str().unwrap().to_string();
+
+        let r2 = headless_info(&skp, None, false, true, false).unwrap();
+        assert_eq!(r2["ok"], json!(true));
+        assert_eq!(r2["cache_hit"], json!(true));
+        assert_eq!(r2["sdk_verified"], json!(true));
+        assert_eq!(r2["statistics"]["edges"], json!(17));
+
+        let r_bypass = headless_info(&skp, None, false, true, true).unwrap();
+        assert_eq!(r_bypass["ok"], json!(true));
+        assert_eq!(r_bypass["cache_hit"], json!(false));
+        assert_eq!(r_bypass["sdk_verified"], json!(true));
+
+        // Re-warm cache before attack 1.
+        let _ = headless_info(&skp, None, false, true, false).unwrap();
+        assert_eq!(
+            headless_info(&skp, None, false, true, false).unwrap()["cache_hit"],
+            json!(true)
+        );
+
+        // 2. Attack A: Rename-replace (different inode) with EXACT SAME byte size & mtime.
+        let tmp_bad = td.path().join("bad_replace.skp");
+        fs::write(&tmp_bad, &corrupt_2020).unwrap();
+        fs::rename(&tmp_bad, &skp).unwrap();
+        set_exact_atime_mtime(&skp, &orig_meta);
+        let rep_meta = fs::metadata(&skp).unwrap();
+        assert_eq!(rep_meta.len(), orig_meta.len());
+        assert_eq!(rep_meta.mtime(), orig_meta.mtime());
+        assert_eq!(rep_meta.mtime_nsec(), orig_meta.mtime_nsec());
+        assert_ne!(rep_meta.ino(), orig_meta.ino());
+
+        let r_bad_rep = headless_info(&skp, None, false, true, false).unwrap();
+        assert_eq!(r_bad_rep["ok"], json!(false), "{r_bad_rep}");
+        assert_eq!(r_bad_rep["cache_hit"], json!(false), "{r_bad_rep}");
+        assert_eq!(r_bad_rep["sdk_verified"], json!(false), "{r_bad_rep}");
+        assert_eq!(
+            r_bad_rep["audit"]["container"]["sdk_verified"],
+            json!(false),
+            "{r_bad_rep}"
+        );
+        assert_eq!(r_bad_rep["audit"]["ok"], json!(false), "{r_bad_rep}");
+        assert_ne!(
+            r_bad_rep["audit"]["sha256"].as_str().unwrap(),
+            valid_sha.as_str()
+        );
+        assert!(
+            r_bad_rep.get("statistics").is_none(),
+            "old model statistics must NEVER be returned: {r_bad_rep}"
+        );
+        // Stale cache entry must have been evicted so subsequent scenes call also fails.
+        assert!(headless_scenes(&skp, None, true, false, 200).is_err());
+
+        // 3. Attack B: In-place overwrite (SAME inode) with EXACT SAME byte size & mtime.
+        fs::write(&skp, &valid_bytes).unwrap();
+        let _ = headless_info(&skp, None, false, true, false).unwrap();
+        assert_eq!(
+            headless_info(&skp, None, false, true, false).unwrap()["cache_hit"],
+            json!(true)
+        );
+        let valid_meta = fs::metadata(&skp).unwrap();
+        thread::sleep(Duration::from_millis(2));
+        {
+            let mut f = OpenOptions::new().write(true).open(&skp).unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f.write_all(&corrupt_2020).unwrap();
+            f.sync_all().unwrap();
+        }
+        set_exact_atime_mtime(&skp, &valid_meta);
+        let inp_meta = fs::metadata(&skp).unwrap();
+        assert_eq!(inp_meta.ino(), valid_meta.ino());
+        assert_eq!(inp_meta.len(), valid_meta.len());
+        assert_eq!(inp_meta.mtime(), valid_meta.mtime());
+        assert_eq!(inp_meta.mtime_nsec(), valid_meta.mtime_nsec());
+
+        let r_bad_inp = headless_info(&skp, None, false, true, false).unwrap();
+        assert_eq!(r_bad_inp["ok"], json!(false), "{r_bad_inp}");
+        assert_eq!(r_bad_inp["cache_hit"], json!(false), "{r_bad_inp}");
+        assert_eq!(r_bad_inp["sdk_verified"], json!(false), "{r_bad_inp}");
+        assert_eq!(
+            r_bad_inp["audit"]["container"]["sdk_verified"],
+            json!(false),
+            "{r_bad_inp}"
+        );
+        assert!(
+            r_bad_inp.get("statistics").is_none(),
+            "old model statistics must NEVER be returned on in-place overwrite: {r_bad_inp}"
+        );
+        assert!(headless_scenes(&skp, None, true, false, 200).is_err());
+
+        // 4. Non-hashing cache warmup via headless_scenes MUST NOT satisfy headless_info without reopening.
+        fs::write(&skp, &valid_bytes).unwrap();
+        api.invalidate_model_cache();
+        let sc = headless_scenes(&skp, None, true, false, 200).unwrap();
+        assert_eq!(sc["cache_hit"], json!(false));
+        let info_after_scenes = headless_info(&skp, None, false, true, false).unwrap();
+        assert_eq!(info_after_scenes["ok"], json!(true));
+        assert_eq!(info_after_scenes["sdk_verified"], json!(true));
+        assert_eq!(
+            info_after_scenes["cache_hit"],
+            json!(false),
+            "entry warmed without sha256 must force verified reopen"
+        );
+        let info_cached = headless_info(&skp, None, false, true, false).unwrap();
+        assert_eq!(info_cached["cache_hit"], json!(true));
+        assert_eq!(info_cached["sdk_verified"], json!(true));
     }
 }

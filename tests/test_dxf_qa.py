@@ -153,6 +153,66 @@ class DxfQaTest(unittest.TestCase):
         ezdxf.new("R2013").saveas(self.after)
         self.assertEqual(self.diff("pending")["findings"][0]["check"], "lineage")
 
+    def test_r2018_line_valid_corrupted_x_and_truncated_audit_matrix(self):
+        doc = ezdxf.new("R2018")
+        doc.units = 4
+        handle = doc.modelspace().add_line((0, 0), (3000, 0)).dxf.handle
+        valid_path = self.root / "r2018_valid.dxf"
+        doc.saveas(valid_path)
+
+        rules_path = self.root / "r2018_rules.json"
+        rules_path.write_text(
+            json.dumps(
+                {
+                    "units": 4,
+                    "checks": [
+                        {"kind": "length", "handle": handle, "expected": 3000, "tolerance": 0.1},
+                        {
+                            "kind": "endpoints",
+                            "handle": handle,
+                            "expected": [[0, 0], [3000, 0]],
+                            "tolerance": 0.1,
+                        },
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        # Row 1: complete valid R2018 DXF -> PASS (exit 0)
+        self.cli("passed", "check", valid_path, "--rules", rules_path)
+
+        lines = valid_path.read_text(encoding="utf-8").splitlines()
+        handle_idx = lines.index(handle)
+        code10_idx = next(
+            i for i in range(handle_idx, min(handle_idx + 30, len(lines))) if lines[i].strip() == "10"
+        )
+        bad_value_line = code10_idx + 2  # 1-based line number of the corrupted value
+
+        # Row 2: start X corrupted to "bad_x" -> pending (exit 2) citing handle, group code 10, line number
+        bad_lines = list(lines)
+        bad_lines[code10_idx + 1] = "bad_x"
+        bad_path = self.root / "r2018_bad_x.dxf"
+        bad_path.write_text("\n".join(bad_lines) + "\n", encoding="utf-8")
+        bad_res = self.cli("pending", "check", bad_path, "--rules", rules_path)
+        reason = bad_res["findings"][0]["reason"]
+        self.assertIn(handle, reason)
+        self.assertIn("10", reason)
+        self.assertIn("bad_x", reason)
+        self.assertIn(str(bad_value_line), reason)
+
+        # Row 3: truncated right after the LINE (missing ENDSEC and EOF) -> pending (exit 2)
+        endsec_idx = next(
+            i
+            for i in range(handle_idx, len(lines) - 1)
+            if lines[i].strip() == "0" and lines[i + 1].strip() == "ENDSEC"
+        )
+        trunc_path = self.root / "r2018_truncated.dxf"
+        trunc_path.write_text("\n".join(lines[:endsec_idx]) + "\n", encoding="utf-8")
+        trunc_res = self.cli("pending", "check", trunc_path, "--rules", rules_path)
+        self.assertIn("ENDSEC", trunc_res["findings"][0]["reason"])
+
 
 def _synthetic_dxf(
     *,
@@ -287,6 +347,76 @@ class NativeDxfQaTest(unittest.TestCase):
         )
         res3 = self.cli("pending", "diff", self.before, self.after, "--policy", pol2)
         self.assertEqual(res3["findings"][0]["check"], "lineage")
+
+    def test_native_r2018_audit_matrix_and_structural_errors(self):
+        def make_r2018(start_x: str = "0.0") -> str:
+            return (
+                "  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1032\n  9\n$INSUNITS\n 70\n4\n  0\nENDSEC\n"
+                "  0\nSECTION\n  2\nENTITIES\n"
+                f"  0\nLINE\n  5\n2F\n  8\n0\n 10\n{start_x}\n 20\n0.0\n 30\n0.0\n 11\n3000.0\n 21\n0.0\n 31\n0.0\n"
+                "  0\nENDSEC\n  0\nEOF\n"
+            )
+
+        rules_path = self.write_json(
+            "r2018_rules.json",
+            {
+                "units": 4,
+                "checks": [
+                    {"kind": "length", "handle": "2F", "expected": 3000, "tolerance": 0.1},
+                    {"kind": "endpoints", "handle": "2F", "expected": [[0, 0], [3000, 0]], "tolerance": 0.1},
+                ],
+            },
+        )
+
+        # Row 1: complete valid R2018 DXF -> PASS (exit 0)
+        valid = self.root / "r2018_valid.dxf"
+        valid.write_text(make_r2018("0.0"), encoding="utf-8")
+        self.cli("passed", "check", valid, "--rules", rules_path)
+
+        # Row 2: start X corrupted to invalid string -> pending (exit 2) citing handle, code 10, raw value, line number
+        bad_x_text = make_r2018("bad_x")
+        bad_line_no = bad_x_text.splitlines().index("bad_x") + 1
+        bad_x = self.root / "r2018_bad_x.dxf"
+        bad_x.write_text(bad_x_text, encoding="utf-8")
+        res_bad = self.cli("pending", "check", bad_x, "--rules", rules_path)
+        reason = res_bad["findings"][0]["reason"]
+        self.assertIn("2F", reason)
+        self.assertIn("group code 10", reason)
+        self.assertIn("bad_x", reason)
+        self.assertIn(f"line {bad_line_no}", reason)
+
+        # Non-finite float (NaN / inf) also rejected as pending
+        for nonfinite in ("NaN", "inf", "-inf"):
+            p_nf = self.root / f"r2018_{nonfinite}.dxf"
+            p_nf.write_text(make_r2018(nonfinite), encoding="utf-8")
+            self.cli("pending", "check", p_nf, "--rules", rules_path)
+
+        # Row 3: truncated right after the LINE (missing ENDSEC and EOF) -> pending (exit 2)
+        valid_text = make_r2018("0.0")
+        trunc_idx = valid_text.rfind("  0\nENDSEC")
+        trunc = self.root / "r2018_trunc.dxf"
+        trunc.write_text(valid_text[:trunc_idx], encoding="utf-8")
+        res_trunc = self.cli("pending", "check", trunc, "--rules", rules_path)
+        self.assertIn("ENDSEC", res_trunc["findings"][0]["reason"])
+        self.assertIn("line", res_trunc["findings"][0]["reason"])
+
+        # Missing EOF after ENDSEC, unpaired trailing line, unclosed BLOCK, unclosed POLYLINE -> pending (exit 2)
+        for name, content in (
+            ("missing_eof.dxf", valid_text.replace("  0\nEOF\n", "")),
+            ("unpaired.dxf", valid_text.replace("  0\nEOF\n", " 10\n")),
+            (
+                "unclosed_block.dxf",
+                "  0\nSECTION\n  2\nBLOCKS\n  0\nBLOCK\n  5\n21\n  2\nB1\n  0\nENDSEC\n  0\nEOF\n",
+            ),
+            (
+                "unclosed_polyline.dxf",
+                "  0\nSECTION\n  2\nENTITIES\n  0\nPOLYLINE\n  5\n40\n 66\n1\n  0\nVERTEX\n  5\n41\n 10\n0.0\n 20\n0.0\n  0\nENDSEC\n  0\nEOF\n",
+            ),
+        ):
+            with self.subTest(case=name):
+                p = self.root / name
+                p.write_text(content, encoding="utf-8")
+                self.cli("pending", "check", p, "--rules", rules_path)
 
 
 if __name__ == "__main__":

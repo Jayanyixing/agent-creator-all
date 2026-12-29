@@ -1,8 +1,96 @@
 //! Native Rust DXF document data model.
 
 use std::collections::HashMap;
+use std::fmt;
+
+use serde_json::{json, Value};
 
 use crate::dxf::geom::{Point2, Point3};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseErrorItem {
+    pub handle: Option<String>,
+    pub group_code: Option<i32>,
+    pub line: usize,
+    pub value: String,
+    pub message: String,
+}
+
+impl ParseErrorItem {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "handle": self.handle,
+            "group_code": self.group_code,
+            "line": self.line,
+            "value": self.value,
+            "message": self.message,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DxfLoadError {
+    pub message: String,
+    pub parse_errors: Vec<ParseErrorItem>,
+}
+
+impl DxfLoadError {
+    pub fn simple(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            parse_errors: Vec::new(),
+        }
+    }
+
+    pub fn from_parse_errors(source_label: &str, parse_errors: Vec<ParseErrorItem>) -> Self {
+        let count = parse_errors.len();
+        let message = if let Some(first) = parse_errors.first() {
+            if count == 1 {
+                format!("{source_label}: {}", first.message)
+            } else {
+                format!(
+                    "{source_label}: {} (and {} more DXF parse error{})",
+                    first.message,
+                    count - 1,
+                    if count - 1 == 1 { "" } else { "s" }
+                )
+            }
+        } else {
+            format!("{source_label}: invalid DXF")
+        };
+        Self {
+            message,
+            parse_errors,
+        }
+    }
+
+    pub fn to_error_json(&self) -> Value {
+        if self.parse_errors.is_empty() {
+            json!({ "ok": false, "error": self.message })
+        } else {
+            let errs: Vec<Value> = self.parse_errors.iter().map(|e| e.to_json()).collect();
+            json!({
+                "ok": false,
+                "error": self.message,
+                "parse_errors": errs,
+            })
+        }
+    }
+}
+
+impl fmt::Display for DxfLoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for DxfLoadError {}
+
+impl From<String> for DxfLoadError {
+    fn from(message: String) -> Self {
+        Self::simple(message)
+    }
+}
 
 pub const DEFAULT_DXF_VERSION: &str = "R2010";
 pub const DXF_VERSIONS: &[&str] = &["R12", "R2000", "R2004", "R2007", "R2010", "R2013", "R2018"];
@@ -80,6 +168,7 @@ impl Default for Header {
 
 #[derive(Debug, Clone)]
 pub struct Layer {
+    pub handle: String,
     pub name: String,
     /// Raw group 62 color (negative means layer is OFF).
     pub raw_color: i32,
@@ -257,6 +346,35 @@ pub struct TextData {
 }
 
 #[derive(Debug, Clone)]
+pub struct ViewportData {
+    /// Group 10, 20, 30: viewport center in PaperSpace.
+    pub center: Point3,
+    /// Group 40, 41: viewport width & height in PaperSpace.
+    pub width: f64,
+    pub height: f64,
+    /// Group 69: viewport ID (1 = overall PaperSpace view; >= 2 = ModelSpace viewport).
+    pub id: i32,
+    /// Group 68: viewport status (> 0 = active/on; 0 = off; -1 = offscreen/exceeds MAXACTVP).
+    pub status: i32,
+    /// Group 90: viewport status flags (0x1 = perspective, 0x10000 = non-rect clip, 0x20000 = off).
+    pub flags: i32,
+    /// Group 12, 22: view center point in DCS.
+    pub view_center: Point2,
+    /// Group 17, 27, 37: view target point in WCS.
+    pub view_target: Point3,
+    /// Group 16, 26, 36: view direction vector in WCS (default (0, 0, 1)).
+    pub view_direction: Point3,
+    /// Group 45: view height in ModelSpace units.
+    pub view_height: f64,
+    /// Group 51: view twist angle in degrees.
+    pub view_twist_deg: f64,
+    /// Group 331 / 341: per-viewport frozen layer handles or names.
+    pub frozen_layers: Vec<String>,
+    /// Group 340: clipping boundary entity handle (when non-rectangular clip is active).
+    pub clip_entity_handle: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub enum EntityKind {
     Line {
         start: Point3,
@@ -348,12 +466,7 @@ pub enum EntityKind {
     Leader {
         vertices: Vec<Point3>,
     },
-    Viewport {
-        center: Point3,
-        width: f64,
-        height: f64,
-        id: i32,
-    },
+    Viewport(ViewportData),
     Other,
 }
 

@@ -9,8 +9,9 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
+use crate::dxf::model::DxfLoadError;
 use crate::dxf::summary::load_cached;
 use crate::render::raster::render_scene_png_file;
 use crate::render::scene::build_scene;
@@ -50,7 +51,7 @@ impl Default for PreviewOptions {
 pub fn preview(dxf_path: &str, output_path: &str, opts: &PreviewOptions) -> Value {
     match preview_inner(dxf_path, output_path, opts) {
         Ok(v) => v,
-        Err(e) => json!({ "ok": false, "error": e }),
+        Err(e) => e.to_error_json(),
     }
 }
 
@@ -58,26 +59,27 @@ fn preview_inner(
     dxf_path: &str,
     output_path: &str,
     opts: &PreviewOptions,
-) -> Result<Value, String> {
+) -> Result<Value, DxfLoadError> {
     let src = Path::new(dxf_path);
     if !src.is_file() {
-        return Err(format!("DXF file not found: {dxf_path}"));
+        return Err(DxfLoadError::simple(format!(
+            "DXF file not found: {dxf_path}"
+        )));
     }
     if src
         .extension()
         .and_then(|s| s.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("dwg"))
     {
-        return Err(
-            "drawing_preview expects a .dxf file; convert DWG first with autocad_convert."
-                .to_string(),
-        );
+        return Err(DxfLoadError::simple(
+            "drawing_preview expects a .dxf file; convert DWG first with autocad_convert.",
+        ));
     }
 
     let out_path: PathBuf = if output_path.trim().is_empty() {
         let preview_dir = env::temp_dir().join("cadmcp_previews");
         fs::create_dir_all(&preview_dir)
-            .map_err(|e| format!("Failed to create preview dir: {e}"))?;
+            .map_err(|e| DxfLoadError::simple(format!("Failed to create preview dir: {e}")))?;
         let stem = src
             .file_stem()
             .and_then(|s| s.to_str())
@@ -100,30 +102,38 @@ fn preview_inner(
         } else {
             format!(".{ext}")
         };
-        return Err(format!(
+        return Err(DxfLoadError::simple(format!(
             "unknown preview format: '{suffix}' (use .png or .svg)"
-        ));
+        )));
     }
 
     let doc = load_cached(src)?;
-    let scene = build_scene(&doc, &opts.layout, opts.mono)?;
+    let scene = build_scene(&doc, &opts.layout, opts.mono).map_err(DxfLoadError::simple)?;
 
     let written = if ext == "svg" {
-        render_scene_svg_file(&scene, &out_path, opts.stroke_px, opts.display_px)?
+        render_scene_svg_file(&scene, &out_path, opts.stroke_px, opts.display_px)
+            .map_err(DxfLoadError::simple)?
     } else {
-        render_scene_png_file(&scene, &out_path, opts.width_in, opts.height_in, opts.dpi)?
+        render_scene_png_file(&scene, &out_path, opts.width_in, opts.height_in, opts.dpi)
+            .map_err(DxfLoadError::simple)?
     };
 
-    let bytes = fs::metadata(&written)
-        .map(|m| m.len())
-        .map_err(|e| format!("Failed to stat written preview '{written}': {e}"))?;
+    let bytes = fs::metadata(&written).map(|m| m.len()).map_err(|e| {
+        DxfLoadError::simple(format!("Failed to stat written preview '{written}': {e}"))
+    })?;
 
-    Ok(json!({
-        "ok": true,
-        "path": written,
-        "format": ext,
-        "layout": scene.layout_name,
-        "mono": opts.mono,
-        "bytes": bytes,
-    }))
+    let mut out = Map::new();
+    out.insert("ok".into(), json!(true));
+    out.insert("path".into(), json!(written));
+    out.insert("format".into(), json!(ext));
+    out.insert("layout".into(), json!(scene.layout_name));
+    out.insert("mono".into(), json!(opts.mono));
+    out.insert("bytes".into(), json!(bytes));
+    if scene.incomplete {
+        out.insert("incomplete".into(), json!(true));
+    }
+    if !scene.warnings.is_empty() {
+        out.insert("warnings".into(), json!(scene.warnings));
+    }
+    Ok(Value::Object(out))
 }

@@ -651,7 +651,11 @@ impl McpServer {
                     .get("verify_sdk")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
-                headless_info(&p, expected, req_thumb, verify_sdk)
+                let bypass_cache = args
+                    .get("bypass_cache")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                headless_info(&p, expected, req_thumb, verify_sdk, bypass_cache)
             })(),
             "skp_headless_extract_thumbnail" => (|| {
                 let p = req_path("path")?;

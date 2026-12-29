@@ -1,12 +1,16 @@
-//! Converts a DXF layout into flat, color-resolved 2D vector primitives ready for PNG or SVG output.
+//! Converts a DXF layout into flat, color-resolved 2D vector primitives ready for PNG or SVG output,
+//! including full PaperSpace active `VIEWPORT` orthographic projection, per-viewport frozen layers,
+//! and strict viewport clipping regions.
+
+use std::collections::HashSet;
 
 use crate::dxf::colors::{aci_to_rgb, paper_color, true_color_to_rgb};
 use crate::dxf::geom::{
     clean_mtext, decode_dxf_text, ocs_point_to_wcs_2d, tessellate_arc, tessellate_bulge_segment,
-    tessellate_circle, tessellate_ellipse, tessellate_spline, Point2, Transform2D,
+    tessellate_circle, tessellate_ellipse, tessellate_spline, Point2, Point3, Transform2D,
 };
 use crate::dxf::model::{
-    DxfDocument, Entity, EntityKind, HatchBoundary, HatchEdge, Layer, TextData,
+    DxfDocument, Entity, EntityKind, HatchBoundary, HatchEdge, Layer, TextData, ViewportData,
 };
 use crate::dxf::summary::BBox2D;
 
@@ -23,6 +27,40 @@ pub enum TextVAlign {
     Bottom,
     Middle,
     Top,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ClipRect {
+    pub min_x: f64,
+    pub min_y: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+}
+
+impl ClipRect {
+    fn overlaps_bounds(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64, margin: f64) -> bool {
+        max_x >= self.min_x - margin
+            && min_x <= self.max_x + margin
+            && max_y >= self.min_y - margin
+            && min_y <= self.max_y + margin
+    }
+
+    fn overlaps_points(&self, pts: &[Point2], margin: f64) -> bool {
+        if pts.is_empty() {
+            return false;
+        }
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for p in pts {
+            min_x = min_x.min(p.x);
+            min_y = min_y.min(p.y);
+            max_x = max_x.max(p.x);
+            max_y = max_y.max(p.y);
+        }
+        self.overlaps_bounds(min_x, min_y, max_x, max_y, margin)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -59,13 +97,104 @@ pub struct TextPrim {
 }
 
 #[derive(Debug, Clone)]
+pub struct ViewportLayer {
+    pub id_label: String,
+    pub clip_rect: ClipRect,
+    pub polylines: Vec<PolylinePrim>,
+    pub polygons: Vec<PolygonPrim>,
+    pub points: Vec<PointPrim>,
+    pub texts: Vec<TextPrim>,
+}
+
+#[derive(Debug, Clone)]
 pub struct Scene {
     pub layout_name: String,
     pub polylines: Vec<PolylinePrim>,
     pub polygons: Vec<PolygonPrim>,
     pub points: Vec<PointPrim>,
     pub texts: Vec<TextPrim>,
+    pub viewports: Vec<ViewportLayer>,
     pub bbox: BBox2D,
+    pub incomplete: bool,
+    pub warnings: Vec<String>,
+}
+
+struct PrimTarget<'a> {
+    polylines: &'a mut Vec<PolylinePrim>,
+    polygons: &'a mut Vec<PolygonPrim>,
+    points: &'a mut Vec<PointPrim>,
+    texts: &'a mut Vec<TextPrim>,
+    bbox: Option<&'a mut BBox2D>,
+    clip_cull: Option<ClipRect>,
+}
+
+impl PrimTarget<'_> {
+    fn push_polyline(&mut self, pl: PolylinePrim) {
+        if pl.points.len() < 2 {
+            return;
+        }
+        if let Some(clip) = self.clip_cull {
+            if !clip.overlaps_points(&pl.points, 0.5) {
+                return;
+            }
+        }
+        if let Some(ref mut bb) = self.bbox {
+            bb.expand_iter(pl.points.iter().copied());
+        }
+        self.polylines.push(pl);
+    }
+
+    fn push_polygon(&mut self, poly: PolygonPrim) {
+        if poly.loops.is_empty() {
+            return;
+        }
+        if let Some(clip) = self.clip_cull {
+            let any_hit = poly.loops.iter().any(|lp| clip.overlaps_points(lp, 0.5));
+            if !any_hit {
+                return;
+            }
+        }
+        if let Some(ref mut bb) = self.bbox {
+            for lp in &poly.loops {
+                bb.expand_iter(lp.iter().copied());
+            }
+        }
+        self.polygons.push(poly);
+    }
+
+    fn push_point(&mut self, pt: PointPrim) {
+        if let Some(clip) = self.clip_cull {
+            if !clip.overlaps_bounds(pt.pos.x, pt.pos.y, pt.pos.x, pt.pos.y, 1.0) {
+                return;
+            }
+        }
+        if let Some(ref mut bb) = self.bbox {
+            bb.expand(pt.pos);
+        }
+        self.points.push(pt);
+    }
+
+    fn push_text(&mut self, txt: TextPrim) {
+        let corners = text_bbox_corners(
+            txt.pos,
+            &txt.lines,
+            txt.height,
+            txt.rotation_rad,
+            txt.width_factor,
+            txt.halign,
+            txt.valign,
+        );
+        if let Some(clip) = self.clip_cull {
+            let margin = txt.height.abs().max(2.0);
+            if !clip.overlaps_points(&corners, margin) {
+                return;
+            }
+        }
+        if let Some(ref mut bb) = self.bbox {
+            bb.expand_iter(corners);
+        }
+        self.texts.push(txt);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -85,31 +214,315 @@ impl Default for InheritedProps {
     }
 }
 
-/// Build a flattened 2D render scene for the requested layout.
+fn sanitize_svg_id(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+        }
+    }
+    if out.is_empty() {
+        "anon".to_string()
+    } else {
+        out
+    }
+}
+
+/// Compute exact PaperSpace orthographic projection `(Transform2D, z_vec)` for a `VIEWPORT`.
+/// Matches AutoCAD WCS->DCS->PaperSpace projection and `ezdxf.Viewport.get_transformation_matrix()`.
+pub fn compute_viewport_projection(vp: &ViewportData) -> Result<(Transform2D, Point2), String> {
+    if !vp.width.is_finite() || !vp.height.is_finite() || vp.width <= 0.0 || vp.height <= 0.0 {
+        return Err(format!(
+            "invalid viewport PaperSpace dimensions ({} x {})",
+            vp.width, vp.height
+        ));
+    }
+    if (vp.flags & 0x1) != 0 {
+        return Err(
+            "perspective mode (group 90 bit 0x1) is not supported in 2D orthographic preview"
+                .to_string(),
+        );
+    }
+    if !vp.view_height.is_finite() || vp.view_height <= 1e-12 {
+        return Err(format!("invalid view_height ({})", vp.view_height));
+    }
+    let dx = vp.view_direction.x;
+    let dy = vp.view_direction.y;
+    let dz = vp.view_direction.z;
+    let dlen = (dx * dx + dy * dy + dz * dz).sqrt();
+    if !dlen.is_finite() || dlen < 1e-12 {
+        return Err("degenerate zero view_direction vector".to_string());
+    }
+    let z_axis = [dx / dlen, dy / dlen, dz / dlen];
+
+    let (x0, y0) =
+        if (z_axis[2] - 1.0).abs() < 1e-9 && z_axis[0].abs() < 1e-9 && z_axis[1].abs() < 1e-9 {
+            ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+        } else if (z_axis[2] + 1.0).abs() < 1e-9 && z_axis[0].abs() < 1e-9 && z_axis[1].abs() < 1e-9
+        {
+            ([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+        } else {
+            let cx = -z_axis[1];
+            let cy = z_axis[0];
+            let clen = cx.hypot(cy);
+            let x0 = if clen < 1e-12 {
+                [1.0, 0.0, 0.0]
+            } else {
+                [cx / clen, cy / clen, 0.0]
+            };
+            let y0 = [
+                z_axis[1] * x0[2] - z_axis[2] * x0[1],
+                z_axis[2] * x0[0] - z_axis[0] * x0[2],
+                z_axis[0] * x0[1] - z_axis[1] * x0[0],
+            ];
+            (x0, y0)
+        };
+
+    let (sin_t, cos_t) = vp.view_twist_deg.to_radians().sin_cos();
+    let right = [
+        cos_t * x0[0] - sin_t * y0[0],
+        cos_t * x0[1] - sin_t * y0[1],
+        cos_t * x0[2] - sin_t * y0[2],
+    ];
+    let up = [
+        sin_t * x0[0] + cos_t * y0[0],
+        sin_t * x0[1] + cos_t * y0[1],
+        sin_t * x0[2] + cos_t * y0[2],
+    ];
+
+    let s = vp.height / vp.view_height;
+    let dot_t_right =
+        vp.view_target.x * right[0] + vp.view_target.y * right[1] + vp.view_target.z * right[2];
+    let dot_t_up = vp.view_target.x * up[0] + vp.view_target.y * up[1] + vp.view_target.z * up[2];
+
+    let xform = Transform2D {
+        a: s * right[0],
+        b: s * right[1],
+        c: s * up[0],
+        d: s * up[1],
+        tx: vp.center.x - s * (vp.view_center.x + dot_t_right),
+        ty: vp.center.y - s * (vp.view_center.y + dot_t_up),
+    };
+    let z_vec = Point2::new(s * right[2], s * up[2]);
+    Ok((xform, z_vec))
+}
+
+fn build_frozen_layer_set(doc: &DxfDocument, vp: &ViewportData) -> HashSet<String> {
+    let mut frozen = HashSet::new();
+    for entry in &vp.frozen_layers {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Match both direct layer names and soft-pointer layer table handles (331/341)
+        frozen.insert(trimmed.to_ascii_uppercase());
+        for layer in doc.layers.values() {
+            if !layer.handle.is_empty() && layer.handle.eq_ignore_ascii_case(trimmed) {
+                frozen.insert(layer.name.to_ascii_uppercase());
+            }
+        }
+    }
+    frozen
+}
+
+/// Build a flattened 2D render scene for the requested layout (ModelSpace or PaperSpace).
 pub fn build_scene(doc: &DxfDocument, layout_name: &str, mono: bool) -> Result<Scene, String> {
     let (resolved_name, entities) = doc.layout_entities(layout_name)?;
+    let is_model = resolved_name.eq_ignore_ascii_case("Model");
+
     let mut scene = Scene {
         layout_name: resolved_name,
         polylines: Vec::with_capacity(entities.len()),
         polygons: Vec::new(),
         points: Vec::new(),
         texts: Vec::new(),
+        viewports: Vec::new(),
         bbox: BBox2D::default(),
+        incomplete: false,
+        warnings: Vec::new(),
     };
     let mut visited = Vec::new();
     let inherited = InheritedProps::default();
+    let mut ps_viewports: Vec<&Entity> = Vec::new();
 
-    for ent in entities {
-        emit_entity(
-            doc,
-            ent,
-            Transform2D::IDENTITY,
-            &inherited,
-            mono,
-            &mut visited,
-            0,
-            &mut scene,
-        );
+    {
+        let mut target = PrimTarget {
+            polylines: &mut scene.polylines,
+            polygons: &mut scene.polygons,
+            points: &mut scene.points,
+            texts: &mut scene.texts,
+            bbox: Some(&mut scene.bbox),
+            clip_cull: None,
+        };
+        for ent in entities {
+            if !is_model && matches!(ent.kind, EntityKind::Viewport(_)) {
+                ps_viewports.push(ent);
+                continue;
+            }
+            emit_entity(
+                doc,
+                ent,
+                Transform2D::IDENTITY,
+                Point2::new(0.0, 0.0),
+                &inherited,
+                mono,
+                None,
+                &mut visited,
+                0,
+                &mut target,
+            );
+        }
+    }
+
+    if !ps_viewports.is_empty() {
+        // Order viewports by ascending status (matches AutoCAD / ezdxf stacking order)
+        ps_viewports.sort_by_key(|e| match &e.kind {
+            EntityKind::Viewport(vp) => vp.status,
+            _ => 0,
+        });
+
+        let msp_entities = doc.modelspace_entities();
+
+        for (vp_idx, ent) in ps_viewports.into_iter().enumerate() {
+            let EntityKind::Viewport(vp) = &ent.kind else {
+                continue;
+            };
+            // Viewport ID 1 is the overall PaperSpace view -> never draw frame or project ModelSpace
+            if vp.id == 1 {
+                continue;
+            }
+
+            let (_, vp_layer) = resolve_effective_layer(doc, ent, &inherited);
+            if vp_layer.is_some_and(|l| l.is_frozen()) {
+                continue;
+            }
+
+            let has_valid_box = vp.width.is_finite()
+                && vp.height.is_finite()
+                && vp.width > 0.0
+                && vp.height > 0.0
+                && vp.center.is_finite();
+
+            let is_active = vp.id >= 2 && vp.status > 0 && (vp.flags & 0x20000) == 0;
+
+            let clip_rect = if has_valid_box {
+                let hw = 0.5 * vp.width;
+                let hh = 0.5 * vp.height;
+                let rect = ClipRect {
+                    min_x: vp.center.x - hw,
+                    min_y: vp.center.y - hh,
+                    max_x: vp.center.x + hw,
+                    max_y: vp.center.y + hh,
+                };
+                let corners = vec![
+                    Point2::new(rect.min_x, rect.min_y),
+                    Point2::new(rect.max_x, rect.min_y),
+                    Point2::new(rect.max_x, rect.max_y),
+                    Point2::new(rect.min_x, rect.max_y),
+                ];
+
+                // Draw viewport border frame if viewport entity & its layer are ON and visible
+                let draw_border = !ent.common.invisible && vp_layer.is_none_or(|l| l.is_on());
+                if draw_border {
+                    let raw_rgb = resolve_raw_rgb(ent, vp_layer, &inherited);
+                    let border_color = paper_color(raw_rgb, mono);
+                    scene.bbox.expand_iter(corners.iter().copied());
+                    scene.polylines.push(PolylinePrim {
+                        points: corners,
+                        closed: true,
+                        color: border_color,
+                        lineweight_mm: 0.15,
+                    });
+                } else if is_active {
+                    // Viewport border layer is OFF (common in CAD plotting), still frame active viewport area
+                    scene.bbox.expand_iter(corners.iter().copied());
+                }
+                Some(rect)
+            } else {
+                None
+            };
+
+            if !is_active {
+                continue;
+            }
+
+            let vp_desc = if ent.common.handle.is_empty() {
+                format!("VIEWPORT (id={})", vp.id)
+            } else {
+                format!("VIEWPORT (#{}, id={})", ent.common.handle, vp.id)
+            };
+
+            let (vp_xform, vp_z_vec) = match compute_viewport_projection(vp) {
+                Ok(proj) => proj,
+                Err(reason) => {
+                    scene.incomplete = true;
+                    scene.warnings.push(format!(
+                        "Active {vp_desc} projection could not be computed: {reason}"
+                    ));
+                    continue;
+                }
+            };
+
+            let Some(clip_rect) = clip_rect else {
+                scene.incomplete = true;
+                scene
+                    .warnings
+                    .push(format!("Active {vp_desc} has invalid clipping rectangle"));
+                continue;
+            };
+
+            let has_nonrect_flag = (vp.flags & 0x10000) != 0;
+            let has_clip_handle = vp.clip_entity_handle.is_some();
+            if has_nonrect_flag || has_clip_handle {
+                scene.incomplete = true;
+                scene.warnings.push(format!(
+                    "Active {vp_desc} uses unsupported non-rectangular clip boundary (flags=0x{:x}, clip_handle={:?}); rectangular clip fallback applied",
+                    vp.flags, vp.clip_entity_handle
+                ));
+            }
+
+            let frozen_set = build_frozen_layer_set(doc, vp);
+            let mut vp_layer_out = ViewportLayer {
+                id_label: format!(
+                    "vp-{}-{}-{}",
+                    vp.id,
+                    vp_idx,
+                    sanitize_svg_id(&ent.common.handle)
+                ),
+                clip_rect,
+                polylines: Vec::new(),
+                polygons: Vec::new(),
+                points: Vec::new(),
+                texts: Vec::new(),
+            };
+
+            {
+                let mut vp_target = PrimTarget {
+                    polylines: &mut vp_layer_out.polylines,
+                    polygons: &mut vp_layer_out.polygons,
+                    points: &mut vp_layer_out.points,
+                    texts: &mut vp_layer_out.texts,
+                    bbox: None, // Never let clipped ModelSpace entities expand PaperSpace sheet bbox
+                    clip_cull: Some(clip_rect),
+                };
+                for msp_ent in &msp_entities {
+                    emit_entity(
+                        doc,
+                        msp_ent,
+                        vp_xform,
+                        vp_z_vec,
+                        &inherited,
+                        mono,
+                        Some(&frozen_set),
+                        &mut visited,
+                        0,
+                        &mut vp_target,
+                    );
+                }
+            }
+
+            scene.viewports.push(vp_layer_out);
+        }
     }
 
     Ok(scene)
@@ -164,16 +577,23 @@ fn resolve_lineweight_mm(ent: &Entity, layer: Option<&Layer>, inherited: &Inheri
     }
 }
 
+fn apply_pt3(xform: Transform2D, z_vec: Point2, p: Point3) -> Point2 {
+    let xy = xform.apply(p.xy());
+    Point2::new(xy.x + z_vec.x * p.z, xy.y + z_vec.y * p.z)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_entity(
     doc: &DxfDocument,
     ent: &Entity,
     xform: Transform2D,
+    z_vec: Point2,
     inherited: &InheritedProps,
     mono: bool,
+    vp_frozen_layers: Option<&HashSet<String>>,
     visited: &mut Vec<String>,
     depth: usize,
-    scene: &mut Scene,
+    target: &mut PrimTarget<'_>,
 ) {
     if ent.common.invisible || depth > 16 {
         return;
@@ -185,8 +605,12 @@ fn emit_entity(
             return;
         }
     }
-    // Skip Defpoints construction markers inside DIMENSION blocks? Keep visible if user explicitly drew on Defpoints,
-    // except POINTs on Defpoints (which are invisible dimension defpoints in AutoCAD!).
+    if let Some(frozen) = vp_frozen_layers {
+        if frozen.contains(&eff_layer_name.to_ascii_uppercase()) {
+            return;
+        }
+    }
+    // Skip POINTs on Defpoints (invisible dimension defpoints in AutoCAD)
     if eff_layer_name.eq_ignore_ascii_case("Defpoints")
         && matches!(ent.kind, EntityKind::Point { .. })
     {
@@ -201,12 +625,10 @@ fn emit_entity(
 
     match &ent.kind {
         EntityKind::Line { start, end } => {
-            let p0 = xform.apply(start.xy());
-            let p1 = xform.apply(end.xy());
+            let p0 = apply_pt3(xform, z_vec, *start);
+            let p1 = apply_pt3(xform, z_vec, *end);
             if p0.is_finite() && p1.is_finite() {
-                scene.bbox.expand(p0);
-                scene.bbox.expand(p1);
-                scene.polylines.push(PolylinePrim {
+                target.push_polyline(PolylinePrim {
                     points: vec![p0, p1],
                     closed: false,
                     color,
@@ -215,23 +637,25 @@ fn emit_entity(
             }
         }
         EntityKind::Point { location } => {
-            let p = xform.apply(location.xy());
+            let p = apply_pt3(xform, z_vec, *location);
             if p.is_finite() {
-                scene.bbox.expand(p);
-                scene.points.push(PointPrim { pos: p, color });
+                target.push_point(PointPrim { pos: p, color });
             }
         }
         EntityKind::Circle { center, radius } => {
             if *radius > 0.0 && radius.is_finite() {
                 let c = ocs_point_to_wcs_2d(*center, ext);
+                let z_shift = Point2::new(z_vec.x * center.z, z_vec.y * center.z);
                 let pts: Vec<Point2> = tessellate_circle(c, *radius, 48)
                     .into_iter()
-                    .map(|p| xform.apply(p))
+                    .map(|p| {
+                        let q = xform.apply(p);
+                        Point2::new(q.x + z_shift.x, q.y + z_shift.y)
+                    })
                     .filter(|p| p.is_finite())
                     .collect();
                 if pts.len() >= 2 {
-                    scene.bbox.expand_iter(pts.iter().copied());
-                    scene.polylines.push(PolylinePrim {
+                    target.push_polyline(PolylinePrim {
                         points: pts,
                         closed: true,
                         color,
@@ -247,15 +671,18 @@ fn emit_entity(
             end_deg,
         } => {
             if *radius > 0.0 && radius.is_finite() {
+                let z_shift = Point2::new(z_vec.x * center.z, z_vec.y * center.z);
                 let pts: Vec<Point2> =
                     tessellate_arc(center.xy(), *radius, *start_deg, *end_deg, true)
                         .into_iter()
-                        .map(|p| ocs_tf.apply(p))
+                        .map(|p| {
+                            let q = ocs_tf.apply(p);
+                            Point2::new(q.x + z_shift.x, q.y + z_shift.y)
+                        })
                         .filter(|p| p.is_finite())
                         .collect();
                 if pts.len() >= 2 {
-                    scene.bbox.expand_iter(pts.iter().copied());
-                    scene.polylines.push(PolylinePrim {
+                    target.push_polyline(PolylinePrim {
                         points: pts,
                         closed: false,
                         color,
@@ -265,7 +692,9 @@ fn emit_entity(
             }
         }
         EntityKind::LwPolyline {
-            vertices, closed, ..
+            vertices,
+            closed,
+            elevation,
         } => {
             if vertices.len() < 2 {
                 return;
@@ -284,14 +713,17 @@ fn emit_entity(
                     &mut local,
                 );
             }
+            let z_shift = Point2::new(z_vec.x * elevation, z_vec.y * elevation);
             let pts: Vec<Point2> = local
                 .into_iter()
-                .map(|p| ocs_tf.apply(p))
+                .map(|p| {
+                    let q = ocs_tf.apply(p);
+                    Point2::new(q.x + z_shift.x, q.y + z_shift.y)
+                })
                 .filter(|p| p.is_finite())
                 .collect();
             if pts.len() >= 2 {
-                scene.bbox.expand_iter(pts.iter().copied());
-                scene.polylines.push(PolylinePrim {
+                target.push_polyline(PolylinePrim {
                     points: pts,
                     closed: *closed,
                     color,
@@ -307,24 +739,38 @@ fn emit_entity(
             if vertices.len() < 2 {
                 return;
             }
-            let tf = if *is_3d { xform } else { ocs_tf };
             let n = vertices.len();
             let seg_count = if *closed { n } else { n - 1 };
-            let mut local = Vec::with_capacity(n * 2);
-            local.push(vertices[0].0.xy());
-            for i in 0..seg_count {
-                let (p1, b1) = vertices[i];
-                let (p2, _) = vertices[(i + 1) % n];
-                tessellate_bulge_segment(p1.xy(), p2.xy(), b1, &mut local);
-            }
-            let pts: Vec<Point2> = local
-                .into_iter()
-                .map(|p| tf.apply(p))
-                .filter(|p| p.is_finite())
-                .collect();
+            let pts: Vec<Point2> = if *is_3d {
+                let mut out = Vec::with_capacity(n + 1);
+                for (p, _) in vertices {
+                    let q = apply_pt3(xform, z_vec, *p);
+                    if q.is_finite() {
+                        out.push(q);
+                    }
+                }
+                out
+            } else {
+                let mut local = Vec::with_capacity(n * 2);
+                local.push(vertices[0].0.xy());
+                for i in 0..seg_count {
+                    let (p1, b1) = vertices[i];
+                    let (p2, _) = vertices[(i + 1) % n];
+                    tessellate_bulge_segment(p1.xy(), p2.xy(), b1, &mut local);
+                }
+                let elev = vertices[0].0.z;
+                let z_shift = Point2::new(z_vec.x * elev, z_vec.y * elev);
+                local
+                    .into_iter()
+                    .map(|p| {
+                        let q = ocs_tf.apply(p);
+                        Point2::new(q.x + z_shift.x, q.y + z_shift.y)
+                    })
+                    .filter(|p| p.is_finite())
+                    .collect()
+            };
             if pts.len() >= 2 {
-                scene.bbox.expand_iter(pts.iter().copied());
-                scene.polylines.push(PolylinePrim {
+                target.push_polyline(PolylinePrim {
                     points: pts,
                     closed: *closed,
                     color,
@@ -339,6 +785,7 @@ fn emit_entity(
             start_param,
             end_param,
         } => {
+            let z_shift = Point2::new(z_vec.x * center.z, z_vec.y * center.z);
             let pts: Vec<Point2> = tessellate_ellipse(
                 center.xy(),
                 major.xy(),
@@ -348,13 +795,15 @@ fn emit_entity(
                 true,
             )
             .into_iter()
-            .map(|p| xform.apply(p))
+            .map(|p| {
+                let q = xform.apply(p);
+                Point2::new(q.x + z_shift.x, q.y + z_shift.y)
+            })
             .filter(|p| p.is_finite())
             .collect();
             if pts.len() >= 2 {
-                scene.bbox.expand_iter(pts.iter().copied());
                 let is_full = (end_param - start_param).abs() >= std::f64::consts::TAU - 1e-4;
-                scene.polylines.push(PolylinePrim {
+                target.push_polyline(PolylinePrim {
                     points: pts,
                     closed: is_full,
                     color,
@@ -370,17 +819,21 @@ fn emit_entity(
             weights,
             fit_points,
         } => {
-            let c2: Vec<Point2> = control_points.iter().map(|p| p.xy()).collect();
-            let f2: Vec<Point2> = fit_points.iter().map(|p| p.xy()).collect();
+            let c2: Vec<Point2> = control_points
+                .iter()
+                .map(|p| apply_pt3(xform, z_vec, *p))
+                .collect();
+            let f2: Vec<Point2> = fit_points
+                .iter()
+                .map(|p| apply_pt3(xform, z_vec, *p))
+                .collect();
             let closed = (flags & 1) != 0;
             let pts: Vec<Point2> = tessellate_spline(*degree, knots, &c2, weights, &f2, closed)
                 .into_iter()
-                .map(|p| xform.apply(p))
                 .filter(|p| p.is_finite())
                 .collect();
             if pts.len() >= 2 {
-                scene.bbox.expand_iter(pts.iter().copied());
-                scene.polylines.push(PolylinePrim {
+                target.push_polyline(PolylinePrim {
                     points: pts,
                     closed,
                     color,
@@ -392,30 +845,36 @@ fn emit_entity(
             if points.len() < 3 {
                 return;
             }
-            let tf = if *is_3dface { xform } else { ocs_tf };
+            let map_solid_pt = |p: Point3| -> Point2 {
+                if *is_3dface {
+                    apply_pt3(xform, z_vec, p)
+                } else {
+                    let q = ocs_tf.apply(p.xy());
+                    Point2::new(q.x + z_vec.x * p.z, q.y + z_vec.y * p.z)
+                }
+            };
             let ordered: Vec<Point2> = if !is_3dface && points.len() >= 4 {
                 // DXF SOLID/TRACE bow-tie order -> perimeter (0, 1, 3, 2)
                 vec![
-                    tf.apply(points[0].xy()),
-                    tf.apply(points[1].xy()),
-                    tf.apply(points[3].xy()),
-                    tf.apply(points[2].xy()),
+                    map_solid_pt(points[0]),
+                    map_solid_pt(points[1]),
+                    map_solid_pt(points[3]),
+                    map_solid_pt(points[2]),
                 ]
             } else {
-                points.iter().map(|p| tf.apply(p.xy())).collect()
+                points.iter().map(|&p| map_solid_pt(p)).collect()
             };
             let pts: Vec<Point2> = ordered.into_iter().filter(|p| p.is_finite()).collect();
             if pts.len() >= 3 {
-                scene.bbox.expand_iter(pts.iter().copied());
                 if *is_3dface {
-                    scene.polylines.push(PolylinePrim {
+                    target.push_polyline(PolylinePrim {
                         points: pts,
                         closed: true,
                         color,
                         lineweight_mm: lw_mm,
                     });
                 } else {
-                    scene.polygons.push(PolygonPrim {
+                    target.push_polygon(PolygonPrim {
                         loops: vec![pts],
                         color,
                         alpha: 255,
@@ -522,27 +981,24 @@ fn emit_entity(
                 }
                 pts.retain(|p| p.is_finite());
                 if pts.len() >= 2 {
-                    scene.bbox.expand_iter(pts.iter().copied());
                     loops.push(pts);
                 }
             }
             if !loops.is_empty() {
                 if *solid_fill {
-                    // Subtle alpha on solid fills so underlying wall/grid lines stay crisp
-                    scene.polygons.push(PolygonPrim {
+                    target.push_polygon(PolygonPrim {
                         loops,
                         color,
                         alpha: 190,
                     });
                 } else {
-                    // Pattern hatch: light translucent wash + crisp boundary loop strokes
-                    scene.polygons.push(PolygonPrim {
+                    target.push_polygon(PolygonPrim {
                         loops: loops.clone(),
                         color,
                         alpha: 42,
                     });
                     for lp in loops {
-                        scene.polylines.push(PolylinePrim {
+                        target.push_polyline(PolylinePrim {
                             points: lp,
                             closed: true,
                             color,
@@ -557,13 +1013,13 @@ fn emit_entity(
             insert,
             xscale,
             yscale,
+            zscale,
             rotation_deg,
             col_count,
             row_count,
             col_spacing,
             row_spacing,
             attribs,
-            ..
         } => {
             if let Some(blk) = doc.find_block(block_name) {
                 let key = blk.name.to_ascii_uppercase();
@@ -579,28 +1035,37 @@ fn emit_entity(
                     let base = Transform2D::translate(-blk.base_point.x, -blk.base_point.y);
                     let sc = Transform2D::scale(*xscale, *yscale);
                     let rot = Transform2D::rotate_deg(*rotation_deg);
+                    let z_shift = Point2::new(
+                        z_vec.x * (insert.z - blk.base_point.z * zscale),
+                        z_vec.y * (insert.z - blk.base_point.z * zscale),
+                    );
+                    let child_z_vec = Point2::new(z_vec.x * zscale, z_vec.y * zscale);
                     for r in 0..rows {
                         for c in 0..cols {
                             let gx = (c as f64) * col_spacing;
                             let gy = (r as f64) * row_spacing;
                             let grid = Transform2D::translate(gx, gy);
                             let ins = Transform2D::translate(insert.x, insert.y);
-                            let child_tf = ocs_tf
+                            let mut child_tf = ocs_tf
                                 .compose(ins)
                                 .compose(rot)
                                 .compose(grid)
                                 .compose(sc)
                                 .compose(base);
+                            child_tf.tx += z_shift.x;
+                            child_tf.ty += z_shift.y;
                             for child in &blk.entities {
                                 emit_entity(
                                     doc,
                                     child,
                                     child_tf,
+                                    child_z_vec,
                                     &child_inherited,
                                     mono,
+                                    vp_frozen_layers,
                                     visited,
                                     depth + 1,
-                                    scene,
+                                    target,
                                 );
                             }
                         }
@@ -609,7 +1074,18 @@ fn emit_entity(
                 }
             }
             for attr in attribs {
-                emit_entity(doc, attr, xform, inherited, mono, visited, depth + 1, scene);
+                emit_entity(
+                    doc,
+                    attr,
+                    xform,
+                    z_vec,
+                    inherited,
+                    mono,
+                    vp_frozen_layers,
+                    visited,
+                    depth + 1,
+                    target,
+                );
             }
         }
         EntityKind::Dimension {
@@ -636,11 +1112,13 @@ fn emit_entity(
                                 doc,
                                 child,
                                 xform,
+                                z_vec,
                                 &child_inherited,
                                 mono,
+                                vp_frozen_layers,
                                 visited,
                                 depth + 1,
-                                scene,
+                                target,
                             );
                         }
                         visited.pop();
@@ -649,22 +1127,18 @@ fn emit_entity(
                 }
             }
             // Fallback geometry when anonymous *D block is absent
-            let p_dim = xform.apply(defpoint.xy());
-            let p_mid = xform.apply(text_midpoint.xy());
+            let p_dim = apply_pt3(xform, z_vec, *defpoint);
+            let p_mid = apply_pt3(xform, z_vec, *text_midpoint);
             if let (Some(p2), Some(p3)) = (defpoint2, defpoint3) {
-                let w2 = xform.apply(p2.xy());
-                let w3 = xform.apply(p3.xy());
-                // Extension + dimension line approximation
-                scene.bbox.expand(w2);
-                scene.bbox.expand(w3);
-                scene.bbox.expand(p_dim);
-                scene.polylines.push(PolylinePrim {
+                let w2 = apply_pt3(xform, z_vec, *p2);
+                let w3 = apply_pt3(xform, z_vec, *p3);
+                target.push_polyline(PolylinePrim {
                     points: vec![w2, p_dim],
                     closed: false,
                     color,
                     lineweight_mm: lw_mm,
                 });
-                scene.polylines.push(PolylinePrim {
+                target.push_polyline(PolylinePrim {
                     points: vec![w3, p_dim],
                     closed: false,
                     color,
@@ -680,8 +1154,7 @@ fn emit_entity(
             };
             if !label.is_empty() && p_mid.is_finite() {
                 let h = 2.5 * xform.scale_approx().max(1e-3);
-                scene.bbox.expand(p_mid);
-                scene.texts.push(TextPrim {
+                target.push_text(TextPrim {
                     lines: vec![label],
                     pos: p_mid,
                     height: h,
@@ -694,7 +1167,7 @@ fn emit_entity(
             }
         }
         EntityKind::Text(td) => {
-            emit_text_entity(td, ocs_tf, color, scene);
+            emit_text_entity(td, ocs_tf, z_vec, color, target);
         }
         EntityKind::MText {
             text,
@@ -709,7 +1182,7 @@ fn emit_entity(
             if lines.iter().all(|l| l.trim().is_empty()) {
                 return;
             }
-            let pos = xform.apply(insert.xy());
+            let pos = apply_pt3(xform, z_vec, *insert);
             if !pos.is_finite() {
                 return;
             }
@@ -736,8 +1209,7 @@ fn emit_entity(
                 9 => (TextHAlign::Right, TextVAlign::Bottom),
                 _ => (TextHAlign::Left, TextVAlign::Top),
             };
-            expand_text_bbox(&mut scene.bbox, pos, &lines, h, rot, 1.0, halign, valign);
-            scene.texts.push(TextPrim {
+            target.push_text(TextPrim {
                 lines,
                 pos,
                 height: h,
@@ -751,12 +1223,11 @@ fn emit_entity(
         EntityKind::Leader { vertices } => {
             let pts: Vec<Point2> = vertices
                 .iter()
-                .map(|p| xform.apply(p.xy()))
+                .map(|p| apply_pt3(xform, z_vec, *p))
                 .filter(|p| p.is_finite())
                 .collect();
             if pts.len() >= 2 {
-                scene.bbox.expand_iter(pts.iter().copied());
-                scene.polylines.push(PolylinePrim {
+                target.push_polyline(PolylinePrim {
                     points: pts,
                     closed: false,
                     color,
@@ -764,44 +1235,27 @@ fn emit_entity(
                 });
             }
         }
-        EntityKind::Viewport {
-            center,
-            width,
-            height,
-            id,
-        } => {
-            if *id != 1 && *width > 0.0 && *height > 0.0 {
-                let hw = 0.5 * width;
-                let hh = 0.5 * height;
-                let pts = vec![
-                    xform.apply(Point2::new(center.x - hw, center.y - hh)),
-                    xform.apply(Point2::new(center.x + hw, center.y - hh)),
-                    xform.apply(Point2::new(center.x + hw, center.y + hh)),
-                    xform.apply(Point2::new(center.x - hw, center.y + hh)),
-                ];
-                scene.bbox.expand_iter(pts.iter().copied());
-                scene.polylines.push(PolylinePrim {
-                    points: pts,
-                    closed: true,
-                    color,
-                    lineweight_mm: 0.15,
-                });
-            }
-        }
-        EntityKind::Other => {}
+        EntityKind::Viewport(_) | EntityKind::Other => {}
     }
 }
 
-fn emit_text_entity(td: &TextData, ocs_tf: Transform2D, color: [u8; 3], scene: &mut Scene) {
+fn emit_text_entity(
+    td: &TextData,
+    ocs_tf: Transform2D,
+    z_vec: Point2,
+    color: [u8; 3],
+    target: &mut PrimTarget<'_>,
+) {
     let cleaned = decode_dxf_text(&td.text);
     if cleaned.trim().is_empty() {
         return;
     }
     let anchor = match td.align {
-        Some(a) if td.halign != 0 || td.valign != 0 => a.xy(),
-        _ => td.insert.xy(),
+        Some(a) if td.halign != 0 || td.valign != 0 => a,
+        _ => td.insert,
     };
-    let pos = ocs_tf.apply(anchor);
+    let pos_xy = ocs_tf.apply(anchor.xy());
+    let pos = Point2::new(pos_xy.x + z_vec.x * anchor.z, pos_xy.y + z_vec.y * anchor.z);
     if !pos.is_finite() {
         return;
     }
@@ -828,8 +1282,7 @@ fn emit_text_entity(td: &TextData, ocs_tf: Transform2D, color: [u8; 3], scene: &
         1.0
     };
     let lines = vec![cleaned];
-    expand_text_bbox(&mut scene.bbox, pos, &lines, h, rot, wf, halign, valign);
-    scene.texts.push(TextPrim {
+    target.push_text(TextPrim {
         lines,
         pos,
         height: h,
@@ -842,8 +1295,7 @@ fn emit_text_entity(td: &TextData, ocs_tf: Transform2D, color: [u8; 3], scene: &
 }
 
 #[allow(clippy::too_many_arguments)]
-fn expand_text_bbox(
-    bbox: &mut BBox2D,
+fn text_bbox_corners(
     pos: Point2,
     lines: &[String],
     height: f64,
@@ -851,7 +1303,7 @@ fn expand_text_bbox(
     width_factor: f64,
     halign: TextHAlign,
     valign: TextVAlign,
-) {
+) -> [Point2; 4] {
     let max_cols = lines
         .iter()
         .map(|l| {
@@ -874,15 +1326,11 @@ fn expand_text_bbox(
         TextVAlign::Top => -total_h,
     };
     let (s, c) = rot.sin_cos();
-    for (lx, ly) in [
-        (x0, y0),
-        (x0 + total_w, y0),
-        (x0 + total_w, y0 + total_h),
-        (x0, y0 + total_h),
-    ] {
-        bbox.expand(Point2::new(
-            pos.x + lx * c - ly * s,
-            pos.y + lx * s + ly * c,
-        ));
-    }
+    let map = |(lx, ly): (f64, f64)| Point2::new(pos.x + lx * c - ly * s, pos.y + lx * s + ly * c);
+    [
+        map((x0, y0)),
+        map((x0 + total_w, y0)),
+        map((x0 + total_w, y0 + total_h)),
+        map((x0, y0 + total_h)),
+    ]
 }

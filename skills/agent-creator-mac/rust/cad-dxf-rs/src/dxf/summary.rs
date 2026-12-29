@@ -2,9 +2,10 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
 
 use serde_json::{json, Map, Value};
 
@@ -12,16 +13,57 @@ use crate::dxf::geom::{
     ocs_point_to_wcs_2d, tessellate_arc, tessellate_bulge_segment, tessellate_circle,
     tessellate_ellipse, tessellate_spline, Point2, Transform2D,
 };
-use crate::dxf::model::{unit_name, DxfDocument, Entity, EntityKind, HatchBoundary, HatchEdge};
-use crate::dxf::parser::parse_file;
+use crate::dxf::model::{
+    unit_name, DxfDocument, DxfLoadError, Entity, EntityKind, HatchBoundary, HatchEdge,
+};
+use crate::dxf::parser::parse_bytes;
 
 const CACHE_CAPACITY: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FileMetaSig {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
+}
+
+impl FileMetaSig {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        let mtime_ns = (meta.mtime() as i128) * 1_000_000_000 + (meta.mtime_nsec() as i128);
+        let ctime_ns = (meta.ctime() as i128) * 1_000_000_000 + (meta.ctime_nsec() as i128);
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+            mtime_ns,
+            ctime_ns,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CacheKey {
     canonical_path: PathBuf,
-    mtime_ns: u128,
+    dev: u64,
+    ino: u64,
     size: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
+}
+
+impl CacheKey {
+    fn new(canonical_path: PathBuf, meta: FileMetaSig) -> Self {
+        Self {
+            canonical_path,
+            dev: meta.dev,
+            ino: meta.ino,
+            size: meta.size,
+            mtime_ns: meta.mtime_ns,
+            ctime_ns: meta.ctime_ns,
+        }
+    }
 }
 
 struct LruCache {
@@ -56,9 +98,9 @@ impl LruCache {
     }
 
     fn insert(&mut self, key: CacheKey, doc: Arc<DxfDocument>) {
-        if let Some(pos) = self.order.iter().position(|k| k == &key) {
-            self.order.remove(pos);
-        } else if self.entries.len() >= CACHE_CAPACITY {
+        // Evict any stale entry for the same canonical path first so replacements don't leak slots
+        self.invalidate_path(&key.canonical_path);
+        if self.entries.len() >= CACHE_CAPACITY {
             if let Some(oldest) = self.order.pop_front() {
                 self.entries.remove(&oldest);
             }
@@ -88,36 +130,78 @@ fn cache() -> &'static Mutex<LruCache> {
     CACHE.get_or_init(|| Mutex::new(LruCache::new()))
 }
 
-fn file_signature(path: &Path) -> Result<CacheKey, String> {
-    let canonical =
-        fs::canonicalize(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let meta =
-        fs::metadata(&canonical).map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
-    let mtime_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    Ok(CacheKey {
-        canonical_path: canonical,
-        mtime_ns,
-        size: meta.len(),
-    })
+fn file_signature(path: &Path) -> Result<CacheKey, DxfLoadError> {
+    let canonical = fs::canonicalize(path)
+        .map_err(|e| DxfLoadError::simple(format!("cannot read {}: {e}", path.display())))?;
+    let meta = fs::metadata(&canonical)
+        .map_err(|e| DxfLoadError::simple(format!("cannot stat {}: {e}", path.display())))?;
+    Ok(CacheKey::new(canonical, FileMetaSig::from_metadata(&meta)))
 }
 
-/// Load a DXF document using the in-memory LRU cache keyed by `(canonical_path, mtime_ns, size)`.
-pub fn load_cached(path: &Path) -> Result<Arc<DxfDocument>, String> {
+/// Open `path`, capture `fstat` BEFORE reading all bytes, then verify `fstat` + path `stat`
+/// AFTER reading (`dev`, `ino`, `size`, `mtime_ns`, `ctime_ns` must match).
+/// Retries once on concurrent mid-read mutation; returns an error if still changing.
+fn read_verified_bytes_with_hook<F>(
+    path: &Path,
+    mut after_read_hook: F,
+) -> Result<(CacheKey, Vec<u8>), DxfLoadError>
+where
+    F: FnMut(&Path, usize),
+{
+    for attempt in 0..2 {
+        let canonical = fs::canonicalize(path)
+            .map_err(|e| DxfLoadError::simple(format!("cannot read {}: {e}", path.display())))?;
+        let mut file = fs::File::open(&canonical)
+            .map_err(|e| DxfLoadError::simple(format!("cannot read {}: {e}", path.display())))?;
+        let pre_meta = file
+            .metadata()
+            .map_err(|e| DxfLoadError::simple(format!("cannot fstat {}: {e}", path.display())))?;
+        let pre_sig = FileMetaSig::from_metadata(&pre_meta);
+
+        let mut bytes = Vec::with_capacity(pre_sig.size.min(64 * 1024 * 1024) as usize);
+        file.read_to_end(&mut bytes)
+            .map_err(|e| DxfLoadError::simple(format!("cannot read {}: {e}", path.display())))?;
+
+        after_read_hook(&canonical, attempt);
+
+        let fd_post_sig = file
+            .metadata()
+            .map(|m| FileMetaSig::from_metadata(&m))
+            .map_err(|e| DxfLoadError::simple(format!("cannot fstat {}: {e}", path.display())))?;
+        let path_post_sig = fs::metadata(&canonical)
+            .map(|m| FileMetaSig::from_metadata(&m))
+            .map_err(|e| DxfLoadError::simple(format!("cannot stat {}: {e}", path.display())))?;
+
+        if (bytes.len() as u64) == pre_sig.size
+            && fd_post_sig == pre_sig
+            && path_post_sig == pre_sig
+        {
+            return Ok((CacheKey::new(canonical, pre_sig), bytes));
+        }
+
+        if attempt == 1 {
+            return Err(DxfLoadError::simple(format!(
+                "DXF file {} changed concurrently during read (pre={pre_sig:?}, fd_post={fd_post_sig:?}, path_post={path_post_sig:?}); refusing to accept or cache inconsistent read",
+                canonical.display()
+            )));
+        }
+    }
+
+    unreachable!("retry loop returns on attempt 0 or 1")
+}
+
+/// Load a DXF document using the in-memory LRU cache keyed by
+/// `(canonical_path, dev, ino, size, mtime_ns, ctime_ns)` with post-read verification.
+pub fn load_cached(path: &Path) -> Result<Arc<DxfDocument>, DxfLoadError> {
     if path
         .extension()
         .and_then(|s| s.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("dwg"))
     {
-        return Err(
+        return Err(DxfLoadError::simple(
             "ezdxf/cad-dxf-rs cannot read DWG directly. Use `autocad_convert` (DWG -> DXF) \
-             or `autocad_run_lisp` / `autocad_live_*` to work directly with DWG."
-                .to_string(),
-        );
+             or `autocad_run_lisp` / `autocad_live_*` to work directly with DWG.",
+        ));
     }
 
     let sig = file_signature(path)?;
@@ -126,9 +210,14 @@ pub fn load_cached(path: &Path) -> Result<Arc<DxfDocument>, String> {
             return Ok(doc);
         }
     }
-    let parsed = Arc::new(parse_file(&sig.canonical_path)?);
+
+    let (verified_key, bytes) = read_verified_bytes_with_hook(path, |_, _| {})?;
+    let parsed = Arc::new(parse_bytes(
+        &bytes,
+        &verified_key.canonical_path.display().to_string(),
+    )?);
     if let Ok(mut guard) = cache().lock() {
-        guard.insert(sig, Arc::clone(&parsed));
+        guard.insert(verified_key, Arc::clone(&parsed));
     }
     Ok(parsed)
 }
@@ -546,17 +635,12 @@ fn accumulate_entity_bbox(
                 bbox.expand(xform.apply(v.xy()));
             }
         }
-        EntityKind::Viewport {
-            center,
-            width,
-            height,
-            id,
-        } => {
-            if *id != 1 && *width > 0.0 && *height > 0.0 {
-                let hw = 0.5 * width;
-                let hh = 0.5 * height;
-                bbox.expand(xform.apply(Point2::new(center.x - hw, center.y - hh)));
-                bbox.expand(xform.apply(Point2::new(center.x + hw, center.y + hh)));
+        EntityKind::Viewport(vp) => {
+            if vp.id != 1 && vp.width > 0.0 && vp.height > 0.0 {
+                let hw = 0.5 * vp.width;
+                let hh = 0.5 * vp.height;
+                bbox.expand(xform.apply(Point2::new(vp.center.x - hw, vp.center.y - hh)));
+                bbox.expand(xform.apply(Point2::new(vp.center.x + hw, vp.center.y + hh)));
             }
         }
         EntityKind::Other => {}
@@ -695,7 +779,7 @@ pub fn summary(
     let p = Path::new(path);
     let doc = match load_cached(p) {
         Ok(d) => d,
-        Err(e) => return json!({ "ok": false, "error": e }),
+        Err(e) => return e.to_error_json(),
     };
 
     let msp = doc.modelspace_entities();
@@ -842,4 +926,35 @@ pub fn summary(
     }
 
     Value::Object(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn post_read_verification_retries_once_and_errors_on_persistent_mutation() {
+        let td = TempDir::new().unwrap();
+        let path = td.path().join("mutating.dxf");
+        fs::write(&path, b"first-version-12345").unwrap();
+
+        // Single mid-read mutation: attempt 0 sees mismatch, attempt 1 reads updated snapshot cleanly
+        let (key, bytes) = read_verified_bytes_with_hook(&path, |p, attempt| {
+            if attempt == 0 {
+                fs::write(p, b"second-version-9999").unwrap();
+            }
+        })
+        .expect("single mid-read mutation should recover on retry");
+        assert_eq!(bytes, b"second-version-9999");
+        assert_eq!(key.size, 19);
+
+        // Persistent mid-read mutation on both attempts: must error, never accept torn snapshot
+        let err = read_verified_bytes_with_hook(&path, |p, attempt| {
+            let payload = format!("changing-attempt-{attempt}-xx");
+            fs::write(p, payload.as_bytes()).unwrap();
+        })
+        .expect_err("persistent mid-read mutation must return error");
+        assert!(err.message.contains("changed concurrently during read"));
+    }
 }

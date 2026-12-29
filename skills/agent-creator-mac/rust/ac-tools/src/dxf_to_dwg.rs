@@ -16,6 +16,19 @@ use std::time::{Duration, Instant};
 
 const DWG_VERSIONS: &[&str] = &["R14", "2000", "2004", "2007", "2010", "2013", "2018"];
 
+fn expected_dwg_magic(version: &str) -> Option<&'static [u8; 6]> {
+    match version {
+        "R14" => Some(b"AC1014"),
+        "2000" => Some(b"AC1015"),
+        "2004" => Some(b"AC1018"),
+        "2007" => Some(b"AC1021"),
+        "2010" => Some(b"AC1024"),
+        "2013" => Some(b"AC1027"),
+        "2018" => Some(b"AC1032"),
+        _ => None,
+    }
+}
+
 // Leading/trailing newlines separate values from the command echoed by AutoCAD.
 const READBACK_LISP: &str = r#"(princ (strcat "\n__CAD_INSUNITS=" (itoa (getvar "INSUNITS")) "\n"))
 (princ (strcat "\n__CAD_TOTAL=" (itoa (if (setq _ss (ssget "_X")) (sslength _ss) 0)) "\n"))
@@ -29,6 +42,11 @@ const READBACK_LISP: &str = r#"(princ (strcat "\n__CAD_INSUNITS=" (itoa (getvar 
 enum ConvertError {
     InputOrEnv(&'static str, String), // exit 2 -> status "error"
     Failed(&'static str, String),     // exit 1 -> status "failed"
+    FailedWithFields {
+        kind: &'static str,
+        message: String,
+        fields: Vec<(&'static str, Value)>,
+    }, // exit 1 -> status "failed" with structured extra fields
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -309,6 +327,17 @@ fn dxf_to_dwg(
     verify: bool,
     timeout: u64,
 ) -> Result<Map<String, Value>, ConvertError> {
+    dxf_to_dwg_with_console(src_dxf, dst_dwg, version, verify, timeout, None)
+}
+
+fn dxf_to_dwg_with_console(
+    src_dxf: &Path,
+    dst_dwg: &Path,
+    version: &str,
+    verify: bool,
+    timeout: u64,
+    console_override: Option<&str>,
+) -> Result<Map<String, Value>, ConvertError> {
     if !has_dwg_ext(dst_dwg) {
         return Err(ConvertError::InputOrEnv(
             "ValueError",
@@ -351,7 +380,7 @@ fn dxf_to_dwg(
             dst_resolved.display().to_string(),
         ));
     }
-    if !DWG_VERSIONS.contains(&version) {
+    let Some(expected_magic_bytes) = expected_dwg_magic(version) else {
         return Err(ConvertError::InputOrEnv(
             "ValueError",
             format!(
@@ -359,9 +388,13 @@ fn dxf_to_dwg(
                 DWG_VERSIONS
             ),
         ));
-    }
+    };
+    let expected_magic = std::str::from_utf8(expected_magic_bytes).unwrap();
 
-    let console = find_accoreconsole()?;
+    let console = match console_override {
+        Some(c) => c.to_string(),
+        None => find_accoreconsole()?,
+    };
 
     // Stage pure-ASCII paths inside TemporaryDirectory so CJK/spaces, existing targets,
     // and AcCoreConsole's working-dir *.log files never touch the project directory.
@@ -396,24 +429,56 @@ fn dxf_to_dwg(
     let out_bytes = out_meta.unwrap().len();
     let mut magic = [0u8; 6];
     let mut f = File::open(&tmp_out).map_err(|e| ConvertError::Failed("OSError", e.to_string()))?;
-    let nread = f
-        .read(&mut magic)
-        .map_err(|e| ConvertError::Failed("OSError", e.to_string()))?;
-    let magic_slice = &magic[..nread];
-    if !magic_slice.starts_with(b"AC10") {
-        return Err(ConvertError::Failed(
-            "RuntimeError",
-            format!("Invalid DWG header {magic_slice:?}"),
-        ));
+    let mut nread = 0usize;
+    while nread < magic.len() {
+        let k = f
+            .read(&mut magic[nread..])
+            .map_err(|e| ConvertError::Failed("OSError", e.to_string()))?;
+        if k == 0 {
+            break;
+        }
+        nread += k;
     }
-
-    let magic_str: String = magic_slice
+    let magic_slice = &magic[..nread];
+    let actual_magic: String = magic_slice
         .iter()
-        .map(|&b| if b.is_ascii() { b as char } else { '\u{FFFD}' })
+        .map(|&b| {
+            if b.is_ascii_graphic() || b == b' ' {
+                b as char
+            } else {
+                '\u{FFFD}'
+            }
+        })
         .collect();
 
+    if magic_slice.len() != 6 || magic_slice != expected_magic_bytes.as_slice() {
+        let message = if magic_slice.len() < 6 {
+            format!(
+                "Truncated DWG header ({} bytes, expected 6): requested_version={version}, expected_magic={expected_magic}, actual_magic={actual_magic:?}",
+                magic_slice.len()
+            )
+        } else if !magic_slice.starts_with(b"AC10") {
+            format!(
+                "Invalid DWG header: requested_version={version}, expected_magic={expected_magic}, actual_magic={actual_magic:?}"
+            )
+        } else {
+            format!(
+                "DWG version mismatch: requested_version={version}, expected_magic={expected_magic}, actual_magic={actual_magic}"
+            )
+        };
+        return Err(ConvertError::FailedWithFields {
+            kind: "RuntimeError",
+            message,
+            fields: vec![
+                ("requested_version", Value::String(version.to_string())),
+                ("expected_magic", Value::String(expected_magic.to_string())),
+                ("actual_magic", Value::String(actual_magic)),
+            ],
+        });
+    }
+
     let mut summary = Map::new();
-    summary.insert("version_magic".to_string(), Value::String(magic_str));
+    summary.insert("version_magic".to_string(), Value::String(actual_magic));
     summary.insert("bytes".to_string(), Value::Number(out_bytes.into()));
 
     if verify {
@@ -629,6 +694,22 @@ pub fn run(args: &[String]) -> u8 {
             );
             (Value::Object(m), 1)
         }
+        Err(ConvertError::FailedWithFields {
+            kind,
+            message,
+            fields,
+        }) => {
+            let mut m = Map::new();
+            m.insert("status".to_string(), Value::String("failed".to_string()));
+            m.insert(
+                "reason".to_string(),
+                Value::String(format!("{kind}: {message}")),
+            );
+            for (k, v) in fields {
+                m.insert(k.to_string(), v);
+            }
+            (Value::Object(m), 1)
+        }
     };
 
     println!("{}", serde_json::to_string_pretty(&result).unwrap());
@@ -690,5 +771,93 @@ mod tests {
             let err = dxf_to_dwg(&src, dst, "2018", true, 10).unwrap_err();
             assert!(matches!(err, ConvertError::InputOrEnv(_, _)));
         }
+    }
+
+    #[test]
+    fn dwg_version_magic_table_is_complete() {
+        let cases = [
+            ("R14", b"AC1014"),
+            ("2000", b"AC1015"),
+            ("2004", b"AC1018"),
+            ("2007", b"AC1021"),
+            ("2010", b"AC1024"),
+            ("2013", b"AC1027"),
+            ("2018", b"AC1032"),
+        ];
+        assert_eq!(cases.len(), DWG_VERSIONS.len());
+        for (ver, expected) in cases {
+            assert_eq!(expected_dwg_magic(ver), Some(expected));
+        }
+        assert_eq!(expected_dwg_magic("1999"), None);
+    }
+
+    #[test]
+    fn rejects_dwg_version_mismatch_and_truncated_header_preserving_existing_file() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("plan.dxf");
+        let dst = dir.path().join("plan.dwg");
+        let sentinel = b"PREVIOUS_DELIVERY_BYTES_KEEP_INTACT";
+        fs::write(&src, b"DXF").unwrap();
+        fs::write(&dst, sentinel).unwrap();
+
+        let make_fake_console = |name: &str, payload: &str| -> PathBuf {
+            let p = dir.path().join(name);
+            let script = format!(
+                "#!/bin/sh\n\
+out=$(sed -n 's/.*\"_.SAVEAS\" \"[^\"]*\" \"\\([^\"]*\\)\".*/\\1/p' \"$4\")\n\
+if [ -n \"$out\" ]; then printf '%s' '{payload}' > \"$out\"; fi\n\
+printf '__CAD_INSUNITS=4\\n__CAD_TOTAL=1\\n__CAD_MODEL=1\\n__CAD_LAYOUT=Model\\n__CAD_LAYOUT_COUNT=1\\n'\n"
+            );
+            fs::write(&p, script).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        // 1. Requested --version 2000 (AC1015) but console writes AC1032 with matching readback
+        let mismatch_bin = make_fake_console("fake_ac1032.sh", "AC1032fake_payload");
+        let err = dxf_to_dwg_with_console(&src, &dst, "2000", true, 10, mismatch_bin.to_str())
+            .unwrap_err();
+        match err {
+            ConvertError::FailedWithFields {
+                message, fields, ..
+            } => {
+                assert!(
+                    message.contains("2000")
+                        && message.contains("AC1015")
+                        && message.contains("AC1032"),
+                    "{message}"
+                );
+                let map: std::collections::HashMap<&str, Value> = fields.into_iter().collect();
+                assert_eq!(map["requested_version"], Value::String("2000".to_string()));
+                assert_eq!(map["expected_magic"], Value::String("AC1015".to_string()));
+                assert_eq!(map["actual_magic"], Value::String("AC1032".to_string()));
+            }
+            other => panic!("expected FailedWithFields, got {other:?}"),
+        }
+        assert_eq!(fs::read(&dst).unwrap(), sentinel);
+
+        // 2. Truncated < 6 byte header (AC10) -> rejected, existing file untouched
+        let short_bin = make_fake_console("fake_short.sh", "AC10");
+        let err =
+            dxf_to_dwg_with_console(&src, &dst, "2018", true, 10, short_bin.to_str()).unwrap_err();
+        match err {
+            ConvertError::FailedWithFields {
+                message, fields, ..
+            } => {
+                assert!(message.contains("Truncated DWG header"), "{message}");
+                let map: std::collections::HashMap<&str, Value> = fields.into_iter().collect();
+                assert_eq!(map["requested_version"], Value::String("2018".to_string()));
+                assert_eq!(map["expected_magic"], Value::String("AC1032".to_string()));
+                assert_eq!(map["actual_magic"], Value::String("AC10".to_string()));
+            }
+            other => panic!("expected FailedWithFields, got {other:?}"),
+        }
+        assert_eq!(fs::read(&dst).unwrap(), sentinel);
+
+        // 3. Matching version 2000 -> AC1015 succeeds and publishes
+        let ok_bin = make_fake_console("fake_ac1015.sh", "AC1015valid_2000_dwg");
+        let ok = dxf_to_dwg_with_console(&src, &dst, "2000", true, 10, ok_bin.to_str()).unwrap();
+        assert_eq!(ok["version_magic"], Value::String("AC1015".to_string()));
+        assert_eq!(fs::read(&dst).unwrap(), b"AC1015valid_2000_dwg");
     }
 }

@@ -1030,3 +1030,580 @@ fn test_mcp_stdio_all_13_tools_and_version_sha() {
     let st = child.wait().unwrap();
     assert!(st.success());
 }
+
+fn minimal_r2018_line_dxf(width: f64, pad_comment: Option<&str>) -> String {
+    let mut s = String::new();
+    if let Some(c) = pad_comment {
+        s.push_str(&format!("999\n{c}\n"));
+    }
+    s.push_str(&format!(
+        concat!(
+            "  0\nSECTION\n  2\nHEADER\n",
+            "  9\n$ACADVER\n  1\nAC1032\n",
+            "  9\n$INSUNITS\n 70\n4\n",
+            "  0\nENDSEC\n",
+            "  0\nSECTION\n  2\nTABLES\n",
+            "  0\nTABLE\n  2\nLAYER\n 70\n1\n",
+            "  0\nLAYER\n  5\n10\n  2\n0\n 70\n0\n 62\n7\n  6\nContinuous\n370\n-3\n290\n1\n",
+            "  0\nENDTAB\n",
+            "  0\nENDSEC\n",
+            "  0\nSECTION\n  2\nENTITIES\n",
+            "  0\nLINE\n  5\n2A0\n  8\n0\n",
+            " 10\n0.0\n 20\n0.0\n 30\n0.0\n",
+            " 11\n{:.1}\n 21\n0.0\n 31\n0.0\n",
+            "  0\nENDSEC\n",
+            "  0\nEOF\n",
+        ),
+        width
+    ));
+    s
+}
+
+#[test]
+fn test_p1_1_strict_dxf_numeric_and_truncation_validation() {
+    let td = TempDir::new().unwrap();
+
+    // Row 1: Complete R2018 DXF with LINE (0,0)->(3000,0) -> ok: true, 0 audit errors
+    let valid_path = td.path().join("valid_r2018.dxf");
+    let valid_text = minimal_r2018_line_dxf(3000.0, None);
+    fs::write(&valid_path, &valid_text).unwrap();
+    let s_ok = summary(valid_path.to_str().unwrap(), true, true, true, true);
+    assert_eq!(s_ok["ok"], true, "{s_ok}");
+    assert_eq!(s_ok["dxfversion"], "AC1032");
+    assert_eq!(s_ok["audit"]["error_count"], 0);
+    assert_eq!(s_ok["extents"]["size"][0], 3000.0);
+
+    // Row 2: Invalid start X ("bad_x") -> summary AND preview return ok: false citing handle, group 10, line
+    let bad_x_text = valid_text.replace(" 10\n0.0\n", " 10\nbad_x\n");
+    let bad_x_line = bad_x_text
+        .lines()
+        .position(|l| l.trim() == "bad_x")
+        .unwrap()
+        + 1;
+    let bad_x_path = td.path().join("bad_x_r2018.dxf");
+    fs::write(&bad_x_path, &bad_x_text).unwrap();
+
+    let s_bad = summary(bad_x_path.to_str().unwrap(), true, true, true, true);
+    assert_eq!(s_bad["ok"], false, "corrupt start X must fail: {s_bad}");
+    let err_msg = s_bad["error"].as_str().unwrap();
+    assert!(err_msg.contains("2A0"), "error must cite handle: {err_msg}");
+    assert!(
+        err_msg.contains("10"),
+        "error must cite group code 10: {err_msg}"
+    );
+    assert!(
+        err_msg.contains(&bad_x_line.to_string()),
+        "error must cite line {bad_x_line}: {err_msg}"
+    );
+    let pe = s_bad["parse_errors"].as_array().unwrap();
+    assert!(!pe.is_empty());
+    assert_eq!(pe[0]["handle"], "2A0");
+    assert_eq!(pe[0]["group_code"], 10);
+    assert_eq!(pe[0]["line"], bad_x_line);
+    assert_eq!(pe[0]["value"], "bad_x");
+
+    let p_bad = preview(
+        bad_x_path.to_str().unwrap(),
+        td.path().join("bad_x.png").to_str().unwrap(),
+        &PreviewOptions::default(),
+    );
+    assert_eq!(p_bad["ok"], false, "preview on bad_x must fail: {p_bad}");
+    assert!(p_bad["parse_errors"].is_array());
+
+    // Row 3: Truncated DXF right after LINE (missing ENDSEC and EOF) -> ok: false for summary & preview
+    let trunc_text = valid_text.split("  0\nENDSEC\n  0\nEOF").next().unwrap();
+    let trunc_path = td.path().join("truncated_r2018.dxf");
+    fs::write(&trunc_path, trunc_text).unwrap();
+
+    let s_trunc = summary(trunc_path.to_str().unwrap(), true, true, true, true);
+    assert_eq!(s_trunc["ok"], false, "truncated DXF must fail: {s_trunc}");
+    let pe_trunc = s_trunc["parse_errors"].as_array().unwrap();
+    assert!(
+        pe_trunc
+            .iter()
+            .any(|e| e["message"].as_str().unwrap_or("").contains("EOF"))
+            && pe_trunc
+                .iter()
+                .any(|e| e["message"].as_str().unwrap_or("").contains("ENDSEC")),
+        "expected missing EOF and ENDSEC parse_errors: {pe_trunc:?}"
+    );
+
+    let p_trunc = preview(
+        trunc_path.to_str().unwrap(),
+        td.path().join("trunc.svg").to_str().unwrap(),
+        &PreviewOptions::default(),
+    );
+    assert_eq!(p_trunc["ok"], false, "{p_trunc}");
+
+    // Additional strict checks: NaN float, unpaired trailing tag, unclosed BLOCK, unclosed POLYLINE
+    for (name, body) in [
+        (
+            "nan_coord.dxf",
+            valid_text.replace(" 10\n0.0\n", " 10\nNaN\n"),
+        ),
+        ("unpaired.dxf", format!("{trunc_text} 10\n")),
+        (
+            "unclosed_block.dxf",
+            concat!(
+                "  0\nSECTION\n  2\nBLOCKS\n",
+                "  0\nBLOCK\n  5\nB1\n  2\nB_OPEN\n 10\n0.0\n 20\n0.0\n",
+                "  0\nLINE\n  5\nB2\n  8\n0\n 10\n0.0\n 20\n0.0\n 11\n10.0\n 21\n0.0\n",
+                "  0\nENDSEC\n  0\nEOF\n",
+            )
+            .to_string(),
+        ),
+        (
+            "unclosed_polyline.dxf",
+            concat!(
+                "  0\nSECTION\n  2\nENTITIES\n",
+                "  0\nPOLYLINE\n  5\nP1\n  8\n0\n 66\n1\n 70\n0\n",
+                "  0\nVERTEX\n  5\nP2\n  8\n0\n 10\n0.0\n 20\n0.0\n",
+                "  0\nENDSEC\n  0\nEOF\n",
+            )
+            .to_string(),
+        ),
+    ] {
+        let p = td.path().join(name);
+        fs::write(&p, body).unwrap();
+        let res = summary(p.to_str().unwrap(), false, false, true, true);
+        assert_eq!(res["ok"], false, "{name} must fail validation: {res}");
+        assert!(
+            res["parse_errors"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty()),
+            "{name} must emit structured parse_errors: {res}"
+        );
+    }
+}
+
+fn set_exact_mtime_ns(path: &Path, mtime_sec: i64, mtime_nsec: i64) {
+    use std::ffi::CString;
+    let c_path = CString::new(path.to_str().unwrap()).unwrap();
+    let times = [
+        libc::timespec {
+            tv_sec: mtime_sec,
+            tv_nsec: mtime_nsec,
+        },
+        libc::timespec {
+            tv_sec: mtime_sec,
+            tv_nsec: mtime_nsec,
+        },
+    ];
+    let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0) };
+    assert_eq!(rc, 0, "utimensat failed");
+}
+
+#[test]
+fn test_p1_2_cache_invalidation_same_size_same_mtime_rename_and_inplace() {
+    use std::os::unix::fs::MetadataExt;
+
+    let td = TempDir::new().unwrap();
+    let target = td.path().join("plan_cache.dxf");
+    let dxf_3000 = minimal_r2018_line_dxf(3000.0, Some("PAD_0000"));
+    let dxf_6000 = minimal_r2018_line_dxf(6000.0, Some("PAD_0000"));
+    let dxf_9000 = minimal_r2018_line_dxf(9000.0, Some("PAD_0000"));
+    assert_eq!(dxf_3000.len(), dxf_6000.len());
+    assert_eq!(dxf_3000.len(), dxf_9000.len());
+
+    fs::write(&target, &dxf_3000).unwrap();
+    let orig_meta = fs::metadata(&target).unwrap();
+    let orig_mtime_sec = orig_meta.mtime();
+    let orig_mtime_nsec = orig_meta.mtime_nsec();
+
+    // Launch ONE persistent cad-dxf-rs MCP process
+    let bin = env!("CARGO_BIN_EXE_cad-dxf-rs");
+    let mut child = Command::new(bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    let mut req_id = 0u64;
+    let mut call_summary = |path: &Path| -> Value {
+        req_id += 1;
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "tools/call",
+            "params": {
+                "name": "drawing_summary",
+                "arguments": { "path": path.to_str().unwrap() }
+            }
+        });
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let resp: Value = serde_json::from_str(line.trim()).unwrap();
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+
+    // 1. Initial query -> 3000.0
+    let s1 = call_summary(&target);
+    assert_eq!(s1["ok"], true, "{s1}");
+    assert_eq!(s1["extents"]["size"][0], 3000.0);
+
+    // 2. Rename-replace with EXACT same byte size and EXACT same mtime (different inode) -> 6000.0
+    let staged = td.path().join("staged_6000.dxf");
+    fs::write(&staged, &dxf_6000).unwrap();
+    set_exact_mtime_ns(&staged, orig_mtime_sec, orig_mtime_nsec);
+    fs::rename(&staged, &target).unwrap();
+    let meta_after_rename = fs::metadata(&target).unwrap();
+    assert_eq!(meta_after_rename.len(), orig_meta.len());
+    assert_eq!(meta_after_rename.mtime(), orig_mtime_sec);
+    assert_eq!(meta_after_rename.mtime_nsec(), orig_mtime_nsec);
+    assert_ne!(meta_after_rename.ino(), orig_meta.ino());
+
+    let s2 = call_summary(&target);
+    assert_eq!(s2["ok"], true, "{s2}");
+    assert_eq!(
+        s2["extents"]["size"][0], 6000.0,
+        "stale cache hit after same-size/same-mtime rename-replace!"
+    );
+
+    // 3. In-place overwrite (SAME inode, SAME byte size, restored EXACT same mtime) -> 9000.0
+    let ino_before_inplace = meta_after_rename.ino();
+    fs::write(&target, &dxf_9000).unwrap();
+    set_exact_mtime_ns(&target, orig_mtime_sec, orig_mtime_nsec);
+    let meta_after_inplace = fs::metadata(&target).unwrap();
+    assert_eq!(meta_after_inplace.ino(), ino_before_inplace);
+    assert_eq!(meta_after_inplace.len(), orig_meta.len());
+    assert_eq!(meta_after_inplace.mtime(), orig_mtime_sec);
+    assert_eq!(meta_after_inplace.mtime_nsec(), orig_mtime_nsec);
+
+    let s3 = call_summary(&target);
+    assert_eq!(s3["ok"], true, "{s3}");
+    assert_eq!(
+        s3["extents"]["size"][0], 9000.0,
+        "stale cache hit after same-size/same-mtime in-place overwrite!"
+    );
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+fn paperspace_active_viewport_dxf(
+    vp_flags: i32,
+    view_height: f64,
+    clip_handle: Option<&str>,
+) -> String {
+    let clip_tag = clip_handle
+        .map(|h| format!("340\n{h}\n"))
+        .unwrap_or_default();
+    format!(
+        concat!(
+            "  0\nSECTION\n  2\nHEADER\n",
+            "  9\n$ACADVER\n  1\nAC1032\n",
+            "  9\n$INSUNITS\n 70\n4\n",
+            "  0\nENDSEC\n",
+            "  0\nSECTION\n  2\nTABLES\n",
+            "  0\nTABLE\n  2\nLAYER\n 70\n4\n",
+            "  0\nLAYER\n  5\n10\n  2\n0\n 70\n0\n 62\n7\n  6\nContinuous\n370\n-3\n290\n1\n",
+            "  0\nLAYER\n  5\n11\n  2\nWALLS\n 70\n0\n 62\n1\n  6\nContinuous\n370\n35\n290\n1\n",
+            "  0\nLAYER\n  5\n12\n  2\nCIRCLES\n 70\n0\n 62\n5\n  6\nContinuous\n370\n25\n290\n1\n",
+            "  0\nLAYER\n  5\n13\n  2\nVP_FROZEN\n 70\n0\n 62\n3\n  6\nContinuous\n370\n35\n290\n1\n",
+            "  0\nENDTAB\n",
+            "  0\nTABLE\n  2\nBLOCK_RECORD\n 70\n2\n",
+            "  0\nBLOCK_RECORD\n  5\n17\n  2\n*Model_Space\n340\n1A\n",
+            "  0\nBLOCK_RECORD\n  5\n8A\n  2\n*Paper_Space0\n340\n8D\n",
+            "  0\nENDTAB\n",
+            "  0\nENDSEC\n",
+            "  0\nSECTION\n  2\nBLOCKS\n",
+            "  0\nBLOCK\n  5\n8B\n330\n8A\n  2\n*Paper_Space0\n 70\n0\n 10\n0.0\n 20\n0.0\n 30\n0.0\n",
+            // A1 outer border (0,0)-(841,594)
+            "  0\nLWPOLYLINE\n  5\n8E\n330\n8A\n 67\n1\n  8\n0\n 90\n4\n 70\n1\n",
+            " 10\n0.0\n 20\n0.0\n 10\n841.0\n 20\n0.0\n 10\n841.0\n 20\n594.0\n 10\n0.0\n 20\n594.0\n",
+            // Overall PaperSpace viewport (id=1 -> MUST NOT project ModelSpace)
+            "  0\nVIEWPORT\n  5\n90\n330\n8A\n 67\n1\n  8\n0\n 10\n420.5\n 20\n297.0\n 40\n841.0\n 41\n594.0\n 68\n1\n 69\n1\n 12\n420.5\n 22\n297.0\n 45\n594.0\n",
+            // Active ModelSpace viewport centered at (420,300), size 500x300, viewing (1500,1000) h=2000
+            "  0\nVIEWPORT\n  5\n91\n330\n8A\n 67\n1\n  8\n0\n",
+            " 10\n420.0\n 20\n300.0\n 30\n0.0\n 40\n500.0\n 41\n300.0\n",
+            " 68\n2\n 69\n2\n 90\n{flags}\n",
+            " 12\n1500.0\n 22\n1000.0\n 16\n0.0\n 26\n0.0\n 36\n1.0\n 17\n0.0\n 27\n0.0\n 37\n0.0\n",
+            " 45\n{vh}\n 51\n0.0\n331\n13\n{clip}",
+            "  0\nENDBLK\n  5\n8C\n",
+            "  0\nENDSEC\n",
+            "  0\nSECTION\n  2\nENTITIES\n",
+            // Inside-viewport LINE, CIRCLE, TEXT
+            "  0\nLINE\n  5\n101\n330\n17\n  8\nWALLS\n 10\n200.0\n 20\n400.0\n 11\n2800.0\n 21\n400.0\n",
+            "  0\nCIRCLE\n  5\n102\n330\n17\n  8\nCIRCLES\n 10\n1500.0\n 20\n1000.0\n 40\n400.0\n",
+            "  0\nTEXT\n  5\n103\n330\n17\n  8\n0\n 10\n900.0\n 20\n700.0\n 40\n160.0\n  1\nVP PLAN LABEL\n",
+            // Viewport-frozen layer LINE (handle 13 = VP_FROZEN -> MUST NOT render inside viewport!)
+            "  0\nLINE\n  5\n104\n330\n17\n  8\nVP_FROZEN\n 10\n200.0\n 20\n1500.0\n 11\n2800.0\n 21\n1500.0\n",
+            // Crossing out-of-viewport LINE (extends far left and right -> MUST be strictly clipped!)
+            "  0\nLINE\n  5\n105\n330\n17\n  8\nWALLS\n 10\n-5000.0\n 20\n1000.0\n 11\n8000.0\n 21\n1000.0\n",
+            // Completely outside-viewport LINE
+            "  0\nLINE\n  5\n106\n330\n17\n  8\nWALLS\n 10\n10000.0\n 20\n10000.0\n 11\n12000.0\n 21\n10000.0\n",
+            "  0\nENDSEC\n",
+            "  0\nSECTION\n  2\nOBJECTS\n",
+            "  0\nLAYOUT\n  5\n1A\n100\nAcDbPlotSettings\n  1\n\n 44\n420.0\n 45\n297.0\n100\nAcDbLayout\n  1\nModel\n 71\n0\n330\n17\n",
+            "  0\nLAYOUT\n  5\n8D\n100\nAcDbPlotSettings\n  1\n\n 44\n841.0\n 45\n594.0\n100\nAcDbLayout\n  1\nA1-VP\n 71\n1\n330\n8A\n",
+            "  0\nENDSEC\n",
+            "  0\nEOF\n",
+        ),
+        flags = vp_flags,
+        vh = view_height,
+        clip = clip_tag
+    )
+}
+
+#[test]
+fn test_p1_3_paperspace_active_viewport_projection_clipping_and_incomplete_warnings() {
+    let td = TempDir::new().unwrap();
+    let dxf_path = td.path().join("a1_vp.dxf");
+    fs::write(&dxf_path, paperspace_active_viewport_dxf(0, 2000.0, None)).unwrap();
+
+    // 1. SVG verification: <clipPath>, <g clip-path=...>, projected paths & text inside, frozen layer absent
+    let svg_path = td.path().join("a1_vp.svg");
+    let r_svg = preview(
+        dxf_path.to_str().unwrap(),
+        svg_path.to_str().unwrap(),
+        &PreviewOptions {
+            layout: "A1-VP".to_string(),
+            ..PreviewOptions::default()
+        },
+    );
+    assert_eq!(r_svg["ok"], true, "{r_svg}");
+    assert!(r_svg.get("incomplete").is_none(), "{r_svg}");
+    let svg_txt = fs::read_to_string(&svg_path).unwrap();
+    assert!(
+        svg_txt.contains("<clipPath id=\"vp-"),
+        "missing <clipPath>: {svg_txt}"
+    );
+    let g_start = svg_txt
+        .find("<g clip-path=\"url(#vp-")
+        .expect("missing <g clip-path=...> group");
+    let g_end = svg_txt[g_start..]
+        .find("</g>")
+        .map(|off| g_start + off)
+        .expect("unclosed <g>");
+    let vp_group = &svg_txt[g_start..g_end];
+    assert!(
+        vp_group.matches("<path ").count() >= 3,
+        "expected projected LINE + CIRCLE + crossing LINE inside clipped group: {vp_group}"
+    );
+    assert!(
+        vp_group.contains("VP PLAN LABEL"),
+        "expected projected TEXT inside clipped group: {vp_group}"
+    );
+    assert!(
+        !vp_group.contains("#1a7f37"),
+        "VP_FROZEN green layer must not render inside viewport: {vp_group}"
+    );
+
+    // 2. PNG verification: ink strictly inside viewport interior, ZERO leaked ink in left/right wings!
+    let png_path = td.path().join("a1_vp.png");
+    let r_png = preview(
+        dxf_path.to_str().unwrap(),
+        png_path.to_str().unwrap(),
+        &PreviewOptions {
+            layout: "A1-VP".to_string(),
+            dpi: 72,
+            width_in: 12.0,
+            height_in: 8.0,
+            ..PreviewOptions::default()
+        },
+    );
+    assert_eq!(r_png["ok"], true, "{r_png}");
+    let (w, h, pixels) = decode_png_pixels(&png_path);
+    let pad_px = ((w.min(h) as f64) * 0.035).clamp(8.0, 96.0);
+    let usable_w = (w as f64) - 2.0 * pad_px;
+    let usable_h = (h as f64) - 2.0 * pad_px;
+    let scale = (usable_w / 841.0).min(usable_h / 594.0);
+    let ox = pad_px + 0.5 * (usable_w - 841.0 * scale);
+    let oy = pad_px + 0.5 * (usable_h - 594.0 * scale);
+    let map = |x: f64, y: f64| -> (i32, i32) {
+        (
+            (ox + x * scale).round() as i32,
+            (oy + (594.0 - y) * scale).round() as i32,
+        )
+    };
+    let (vx0, vy0) = map(170.0, 450.0); // VP top-left
+    let (vx1, vy1) = map(670.0, 150.0); // VP bottom-right
+    let (bx0, by0) = map(0.0, 594.0);
+    let (bx1, by1) = map(841.0, 0.0);
+
+    let pixel_rgb = |x: i32, y: i32| -> (u8, u8, u8) {
+        let idx = ((y as u32 * w + x as u32) * 4) as usize;
+        (pixels[idx], pixels[idx + 1], pixels[idx + 2])
+    };
+
+    let mut interior_ink = 0usize;
+    let mut interior_green = 0usize;
+    for y in (vy0 + 8)..(vy1 - 8) {
+        for x in (vx0 + 8)..(vx1 - 8) {
+            let (r, g, b) = pixel_rgb(x, y);
+            if r < 245 || g < 245 || b < 245 {
+                interior_ink += 1;
+                if g > r.saturating_add(30) && g > b.saturating_add(20) {
+                    interior_green += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        interior_ink > 500,
+        "viewport interior must contain rendered ModelSpace ink, got {interior_ink}"
+    );
+    assert_eq!(
+        interior_green, 0,
+        "viewport-frozen green layer leaked {interior_green} pixels"
+    );
+
+    let mut outside_leak = 0usize;
+    for y in (by0 + 8)..(by1 - 8) {
+        for x in (bx0 + 8)..(vx0 - 8) {
+            let (r, g, b) = pixel_rgb(x, y);
+            if r < 245 || g < 245 || b < 245 {
+                outside_leak += 1;
+            }
+        }
+        for x in (vx1 + 8)..(bx1 - 8) {
+            let (r, g, b) = pixel_rgb(x, y);
+            if r < 245 || g < 245 || b < 245 {
+                outside_leak += 1;
+            }
+        }
+    }
+    assert_eq!(
+        outside_leak, 0,
+        "clipped-out ModelSpace line leaked {outside_leak} ink pixels outside viewport!"
+    );
+
+    // 3. Unsupported active viewports must emit incomplete: true + descriptive warnings
+    for (label, flags, vh, clip) in [
+        ("zero_vh.dxf", 0, 0.0, None),
+        ("perspective.dxf", 0x1, 2000.0, None),
+        ("nonrect.dxf", 0x10000, 2000.0, Some("ABC")),
+    ] {
+        let p = td.path().join(label);
+        fs::write(&p, paperspace_active_viewport_dxf(flags, vh, clip)).unwrap();
+        let res = preview(
+            p.to_str().unwrap(),
+            td.path().join(format!("{label}.svg")).to_str().unwrap(),
+            &PreviewOptions {
+                layout: "A1-VP".to_string(),
+                ..PreviewOptions::default()
+            },
+        );
+        assert_eq!(res["ok"], true, "{label}: {res}");
+        assert_eq!(
+            res["incomplete"], true,
+            "{label} must report incomplete=true: {res}"
+        );
+        assert!(
+            res["warnings"].as_array().is_some_and(|w| !w.is_empty()),
+            "{label} must emit descriptive warnings: {res}"
+        );
+    }
+}
+
+#[test]
+fn test_p1_4_strict_6byte_dwg_version_magic_verification() {
+    let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let td = TempDir::new().unwrap();
+    let src_dxf = td.path().join("in.dxf");
+    fs::write(&src_dxf, minimal_r2018_line_dxf(3000.0, None)).unwrap();
+
+    // Case 1: dwg_version="2000" (expects AC1015) while mock writes AC1032 WITH matching readback
+    let wrong_ver_mock = td.path().join("mock_ac1032_always.sh");
+    write_executable_script(
+        &wrong_ver_mock,
+        r#"#!/bin/sh
+RO=0
+while [ $# -gt 0 ]; do
+  case "$1" in /readonly) RO=1; shift ;; *) shift ;; esac
+done
+if [ "$RO" -eq 0 ]; then
+  printf "AC1032wrongversionpayload" > "out.dwg"
+fi
+echo "__CAD_INSUNITS=4"
+echo "__CAD_TOTAL=1"
+echo "__CAD_MODEL=1"
+echo "__CAD_LAYOUT=Model"
+echo "__CAD_LAYOUT_COUNT=1"
+if [ "$RO" -eq 0 ]; then
+  echo "CADMCP|converted"
+  echo "CADMCP|__DONE__"
+fi
+exit 0
+"#,
+    );
+
+    let dest_dwg = td.path().join("existing.dwg");
+    let orig_bytes = b"AC1015_ORIGINAL_GOOD_2000_DWG";
+    fs::write(&dest_dwg, orig_bytes).unwrap();
+
+    std::env::set_var("CAD_ACCORECONSOLE", &wrong_ver_mock);
+    let res_mismatch = autocad_convert(
+        src_dxf.to_str().unwrap(),
+        dest_dwg.to_str().unwrap(),
+        "2000",
+        true,
+        20,
+    );
+    assert_eq!(res_mismatch["ok"], false, "{res_mismatch}");
+    assert!(res_mismatch["saved"].is_null());
+    assert_eq!(res_mismatch["requested_version"], "2000");
+    assert_eq!(res_mismatch["expected_magic"], "AC1015");
+    assert_eq!(res_mismatch["actual_magic"], "AC1032");
+    assert_eq!(
+        fs::read(&dest_dwg).unwrap(),
+        orig_bytes,
+        "pre-existing DWG must remain byte-identical on version magic mismatch"
+    );
+
+    // Case 2: < 6-byte short header ("AC10", only 4 bytes!) -> must fail & preserve pre-existing DWG
+    let short_mock = td.path().join("mock_short_magic.sh");
+    write_executable_script(
+        &short_mock,
+        r#"#!/bin/sh
+printf "AC10" > "out.dwg"
+echo "CADMCP|converted"
+echo "CADMCP|__DONE__"
+exit 0
+"#,
+    );
+    std::env::set_var("CAD_ACCORECONSOLE", &short_mock);
+    let res_short = autocad_convert(
+        src_dxf.to_str().unwrap(),
+        dest_dwg.to_str().unwrap(),
+        "2018",
+        false,
+        20,
+    );
+    assert_eq!(res_short["ok"], false, "{res_short}");
+    assert!(res_short["saved"].is_null());
+    assert_eq!(res_short["requested_version"], "2018");
+    assert_eq!(res_short["expected_magic"], "AC1032");
+    assert_eq!(res_short["actual_magic"], "AC10");
+    assert_eq!(fs::read(&dest_dwg).unwrap(), orig_bytes);
+
+    // Case 3: Matching AC1015 for dwg_version="2000" -> succeeds cleanly
+    let ok_2000_mock = td.path().join("mock_ac1015.sh");
+    write_executable_script(
+        &ok_2000_mock,
+        r#"#!/bin/sh
+printf "AC1015valid2000payload" > "out.dwg"
+echo "CADMCP|converted"
+echo "CADMCP|__DONE__"
+exit 0
+"#,
+    );
+    std::env::set_var("CAD_ACCORECONSOLE", &ok_2000_mock);
+    let res_ok = autocad_convert(
+        src_dxf.to_str().unwrap(),
+        dest_dwg.to_str().unwrap(),
+        "2000",
+        false,
+        20,
+    );
+    assert_eq!(res_ok["ok"], true, "{res_ok}");
+    assert_eq!(res_ok["version_magic"], "AC1015");
+    assert_eq!(fs::read(&dest_dwg).unwrap(), b"AC1015valid2000payload");
+
+    std::env::remove_var("CAD_ACCORECONSOLE");
+}

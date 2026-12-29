@@ -15,6 +15,8 @@ SKILL = Path("skills/agent-creator-mac")
 PS = SKILL / "mcp/photoshop"
 PS_RS_DIST = ROOT / SKILL / "rust/photoshop-mcp-rs/dist/photoshop-mcp-rs"
 PS_RS_HOME = Path.home() / ".local/bin/photoshop-mcp-rs"
+AC_TOOLS_DIST = ROOT / SKILL / "rust/ac-tools/dist/ac-tools"
+AC_TOOLS_HOME = Path.home() / ".local/bin/ac-tools"
 NODE = shutil.which("node")
 
 # Real 4x4 PNG and 4x4 JPEG fixtures (no Pillow dependency required on macOS system Python 3.9).
@@ -38,6 +40,13 @@ VALID_JPG_B64 = (
 
 def _find_rust_binary() -> Path | None:
     for cand in (PS_RS_DIST, PS_RS_HOME):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _find_ac_tools_binary() -> Path | None:
+    for cand in (AC_TOOLS_DIST, AC_TOOLS_HOME):
         if cand.is_file() and os.access(cand, os.X_OK):
             return cand
     return None
@@ -425,6 +434,8 @@ class PhotoshopRustMCPTest(unittest.TestCase):
                 for native in ("photoshop_inspect_canvas", "photoshop_audit_psd"):
                     self.assertTrue(by_name[native]["annotations"]["readOnlyHint"])
                     self.assertFalse(by_name[native]["annotations"]["destructiveHint"])
+                self.assertIn("layer_inventory_and_min_container", by_name["photoshop_audit_psd"]["description"])
+                self.assertIn("reopened", by_name["photoshop_audit_psd"]["description"])
                 for vis in (
                     "photoshop_execute_script",
                     "photoshop_move_layer",
@@ -580,18 +591,123 @@ esac
                 r_pass = mcp.call_tool("photoshop_audit_psd", {"path": str(pass_psd)})
                 self.assertFalse(r_pass.get("isError", False))
                 self.assertTrue(r_pass["structuredContent"]["passed"])
+                self.assertEqual(r_pass["structuredContent"]["audit_scope"], "layer_inventory_and_min_container")
+                self.assertTrue(r_pass["structuredContent"]["photoshop_reopen_required"])
 
                 # Exit code 1 returns structured JSON report cleanly with passed=False (not isError).
                 r_fail = mcp.call_tool("photoshop_audit_psd", {"path": str(fail_psd)})
                 self.assertFalse(r_fail.get("isError", False))
                 self.assertFalse(r_fail["structuredContent"]["passed"])
+                self.assertEqual(r_fail["structuredContent"]["audit_scope"], "layer_inventory_and_min_container")
+                self.assertTrue(r_fail["structuredContent"]["photoshop_reopen_required"])
                 self.assertEqual(len(r_fail["structuredContent"]["fail"]), 1)
 
                 # Exit code 2 and missing file return isError=True with structured JSON.
                 r_bad = mcp.call_tool("photoshop_audit_psd", {"path": str(bad_psd)})
                 self.assertTrue(r_bad.get("isError"))
+                self.assertFalse(r_bad["structuredContent"]["passed"])
                 r_missing = mcp.call_tool("photoshop_audit_psd", {"path": str(root / "missing.psd")})
                 self.assertTrue(r_missing.get("isError"))
+
+            self.assertFalse(sentinel.exists(), "photoshop_audit_psd must never launch upstream Node")
+
+    def test_photoshop_audit_psd_real_ac_tools_bounds_and_truncation(self) -> None:
+        ac_bin = _find_ac_tools_binary()
+        if ac_bin is None:
+            self.skipTest("requires built ac-tools binary")
+
+        import sys as _sys
+        tests_dir = str(Path(__file__).resolve().parent)
+        if tests_dir not in _sys.path:
+            _sys.path.insert(0, tests_dir)
+        from test_psd_audit import _build_binary_psd, _build_rle_image_data
+
+        def make_layers(title_bounds: tuple[int, int, int, int]) -> list[dict]:
+            return [
+                {"name": "</Layer group>", "divider": 3, "bounds": (0, 0, 0, 0)},
+                {"name": "栏网格"},
+                {"name": "基线"},
+                {"name": "参考线与网格", "divider": 1, "bounds": (0, 0, 0, 0)},
+                {"name": "</Layer group>", "divider": 3, "bounds": (0, 0, 0, 0)},
+                {"name": "主标题", "text": "展板主标题", "bounds": title_bounds},
+                {"name": "副标题", "text": "副标题说明"},
+                {"name": "标题底色"},
+                {"name": "标题区", "divider": 1, "bounds": (0, 0, 0, 0)},
+                {"name": "</Layer group>", "divider": 3, "bounds": (0, 0, 0, 0)},
+                {"name": "总平面图", "extra_tags": [(b"SoLd", b"\x00" * 8)], "has_mask": True},
+                {"name": "立面图"},
+                {"name": "剖面图"},
+                {"name": "技术图纸", "divider": 1, "bounds": (0, 0, 0, 0)},
+            ]
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sentinel = root / "upstream_spawned"
+            trap = root / "trap_upstream.mjs"
+            trap.write_text(
+                f"import fs from 'node:fs'; fs.writeFileSync({json.dumps(str(sentinel))}, '1'); process.exit(99);\n",
+                encoding="utf-8",
+            )
+
+            valid_psd = root / "valid.psd"
+            valid_psd.write_bytes(_build_binary_psd(1, 200, 300, make_layers((10, 10, 40, 150))))
+
+            off_canvas_psd = root / "off_canvas.psd"
+            off_canvas_psd.write_bytes(_build_binary_psd(1, 200, 300, make_layers((10, 220, 40, 290))))
+
+            zero_bounds_psd = root / "zero_bounds.psd"
+            zero_bounds_psd.write_bytes(_build_binary_psd(1, 200, 300, make_layers((0, 0, 0, 0))))
+
+            trunc_after_lm_psd = root / "trunc_after_lm.psd"
+            trunc_after_lm_psd.write_bytes(
+                _build_binary_psd(1, 200, 300, make_layers((10, 10, 40, 150)), image_data=b"")
+            )
+
+            trunc_rle_psd = root / "trunc_rle.psd"
+            rle = _build_rle_image_data(1, 3, 200, 300)
+            trunc_rle_psd.write_bytes(
+                _build_binary_psd(1, 200, 300, make_layers((10, 10, 40, 150)), image_data=rle[:-1])
+            )
+
+            expected = ["展板主标题", "副标题说明"]
+            with _McpSession(
+                self.bin,
+                {"PHOTOSHOP_MCP_UPSTREAM": str(trap), "AC_TOOLS_BIN": str(ac_bin)},
+            ) as mcp:
+                mcp.initialize()
+
+                # 1. Valid layered PSD passes and includes audit scope fields
+                r_ok = mcp.call_tool("photoshop_audit_psd", {"path": str(valid_psd), "expected_text": expected})
+                self.assertFalse(r_ok.get("isError", False))
+                self.assertTrue(r_ok["structuredContent"]["passed"])
+                self.assertEqual(r_ok["structuredContent"]["audit_scope"], "layer_inventory_and_min_container")
+                self.assertTrue(r_ok["structuredContent"]["photoshop_reopen_required"])
+
+                # 2. Off-canvas required title fails coverage and warns
+                r_off = mcp.call_tool("photoshop_audit_psd", {"path": str(off_canvas_psd), "expected_text": expected})
+                self.assertFalse(r_off.get("isError", False))
+                self.assertFalse(r_off["structuredContent"]["passed"])
+                self.assertTrue(any("展板主标题" in m for m in r_off["structuredContent"]["fail"]))
+                self.assertTrue(any("画布外文字图层" in m for m in r_off["structuredContent"]["warn"]))
+
+                # 3. Zero-bounds required title fails coverage and warns
+                r_zero = mcp.call_tool("photoshop_audit_psd", {"path": str(zero_bounds_psd), "expected_text": expected})
+                self.assertFalse(r_zero.get("isError", False))
+                self.assertFalse(r_zero["structuredContent"]["passed"])
+                self.assertTrue(any("展板主标题" in m for m in r_zero["structuredContent"]["fail"]))
+                self.assertTrue(any("空边界文字图层" in m for m in r_zero["structuredContent"]["warn"]))
+
+                # 4. Truncated right after Layer & Mask Info -> isError=True (NEVER passed=True)
+                r_trunc = mcp.call_tool("photoshop_audit_psd", {"path": str(trunc_after_lm_psd), "expected_text": expected})
+                self.assertTrue(r_trunc.get("isError"))
+                self.assertFalse(r_trunc["structuredContent"]["passed"])
+                self.assertEqual(r_trunc["structuredContent"]["exit_code"], 2)
+
+                # 5. Truncated RLE Image Data -> isError=True (NEVER passed=True)
+                r_rle = mcp.call_tool("photoshop_audit_psd", {"path": str(trunc_rle_psd), "expected_text": expected})
+                self.assertTrue(r_rle.get("isError"))
+                self.assertFalse(r_rle["structuredContent"]["passed"])
+                self.assertEqual(r_rle["structuredContent"]["exit_code"], 2)
 
             self.assertFalse(sentinel.exists(), "photoshop_audit_psd must never launch upstream Node")
 

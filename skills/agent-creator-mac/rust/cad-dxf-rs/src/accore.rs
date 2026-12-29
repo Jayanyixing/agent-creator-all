@@ -33,6 +33,20 @@ pub const SENTINEL: &str = "CADMCP|";
 pub const DXF_PRECISION: &str = "16";
 pub const DWG_VERSIONS: &[&str] = &["R14", "2000", "2004", "2007", "2010", "2013", "2018"];
 
+/// Exact 6-byte binary DWG header magic for each supported `dwg_version`.
+pub fn expected_dwg_magic(dwg_version: &str) -> Option<&'static str> {
+    match dwg_version.trim().to_ascii_uppercase().as_str() {
+        "R14" => Some("AC1014"),
+        "2000" | "R2000" => Some("AC1015"),
+        "2004" | "R2004" => Some("AC1018"),
+        "2007" | "R2007" => Some("AC1021"),
+        "2010" | "R2010" => Some("AC1024"),
+        "2013" | "R2013" => Some("AC1027"),
+        "2018" | "R2018" => Some("AC1032"),
+        _ => None,
+    }
+}
+
 const PRELUDE_MAC: &str = r#"(setvar "FILEDIA" 0)
 (setvar "CMDDIA" 0)
 (setq cad-dir "{gdir}/")
@@ -774,6 +788,32 @@ fn run_lisp_in_workdir(accore_bin: &str, code: &str, opts: &RunLispOptions, wdir
             if !meta.is_file() || meta.len() == 0 {
                 return Err(format!("SAVEAS did not produce {out_name}"));
             }
+            let data = fs::read(&out_local)
+                .map_err(|e| format!("cannot read {}: {e}", out_local.display()))?;
+            if ver_upper != "DXF" {
+                let expected = expected_dwg_magic(&ver_upper)
+                    .ok_or_else(|| format!("Unsupported dwg_version '{ver_upper}'"))?;
+                let magic_slice = &data[..data.len().min(6)];
+                let actual_magic = String::from_utf8_lossy(magic_slice).into_owned();
+                res.insert("version_magic".into(), json!(actual_magic));
+                if data.len() < 6
+                    || !magic_slice.starts_with(b"AC10")
+                    || magic_slice != expected.as_bytes()
+                {
+                    res.insert("requested_version".into(), json!(ver_upper));
+                    res.insert("expected_magic".into(), json!(expected));
+                    res.insert("actual_magic".into(), json!(actual_magic));
+                    if data.len() < 6 {
+                        return Err(format!(
+                            "Invalid DWG header magic: staged file too short ({} bytes < 6) for requested_version='{ver_upper}' (expected '{expected}', got '{actual_magic}')",
+                            data.len()
+                        ));
+                    }
+                    return Err(format!(
+                        "Invalid DWG header magic for requested_version='{ver_upper}': expected '{expected}', got '{actual_magic}'"
+                    ));
+                }
+            }
             if opts.verify {
                 let src_rb = parse_readback(&out)?;
                 let dst_rb = readback_drawing(accore_bin, &out_local, wdir, opts.timeout.min(120))?;
@@ -814,16 +854,6 @@ fn run_lisp_in_workdir(accore_bin: &str, code: &str, opts: &RunLispOptions, wdir
                     return Err(format!(
                         "Readback verification mismatch in {diffs:?}: source={src_rb}, output={dst_rb}"
                     ));
-                }
-            }
-            let data = fs::read(&out_local)
-                .map_err(|e| format!("cannot read {}: {e}", out_local.display()))?;
-            if ver_upper != "DXF" {
-                let magic_slice = &data[..data.len().min(6)];
-                let magic_str = String::from_utf8_lossy(magic_slice).into_owned();
-                res.insert("version_magic".into(), json!(magic_str));
-                if !magic_slice.starts_with(b"AC10") {
-                    return Err(format!("Invalid DWG header magic: {magic_slice:?}"));
                 }
             }
             atomic_write_bytes(Path::new(&opts.output_dwg), &data)

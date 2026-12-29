@@ -35,7 +35,8 @@ pub fn headless_tools() -> Vec<Value> {
                     "path": { "type": "string", "description": "Absolute path to .skp file" },
                     "expected_version": { "type": "string", "description": "Optional version assertion (e.g. '2026', '2021+', 'latest', 'current', 'versionless', '2020', '2018')" },
                     "require_thumbnail": { "type": "boolean", "default": false },
-                    "verify_sdk": { "type": "boolean", "default": true, "description": "Open model via SketchUpAPI.framework to verify SDK readability (default: true; false runs container-only audit)" }
+                    "verify_sdk": { "type": "boolean", "default": true, "description": "Open model via SketchUpAPI.framework to verify SDK readability (default: true; false runs container-only audit)" },
+                    "bypass_cache": { "type": "boolean", "default": false, "description": "Bypass in-process SDK model cache and force a fresh SketchUpAPI.framework open (default: false)" }
                 }
             }
         }),

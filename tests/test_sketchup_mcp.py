@@ -3,13 +3,17 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import hashlib
 import json
 import os
 from pathlib import Path
+import queue
 import shutil
 import struct
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 import zipfile
 import zlib
@@ -297,20 +301,164 @@ def _build_scene_and_section_fixture(skp_path: Path) -> dict:
         lib.SUTerminate()
 
 
-def _run_mcp_session(bin_path: Path, requests: list[dict], *, env: dict) -> list[dict]:
-    payload = "\n".join(json.dumps(r) for r in requests) + "\n"
-    proc = subprocess.run(
-        [str(bin_path)],
-        input=payload,
-        env=env,
-        text=True,
-        encoding="utf-8",
-        capture_output=True,
-        timeout=30,
-    )
-    if proc.returncode != 0:
-        raise AssertionError(f"MCP server exited {proc.returncode}:\nstdout={proc.stdout}\nstderr={proc.stderr}")
-    return [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+class _McpSession:
+    """Interactive stdio JSON-RPC MCP client with dedicated stdout/stderr reader threads.
+
+    Continuously drains stdout and stderr in background threads so the child process can
+    never deadlock on full OS pipe buffers (e.g. >64KB tools/list responses), while
+    supporting both strict request-then-response sequencing and persistent multi-step
+    sessions with clean stdin close and bounded subprocess wait.
+    """
+
+    def __init__(self, bin_path: Path, *, env: dict, timeout: float = 30.0) -> None:
+        self.bin_path = bin_path
+        self.timeout = timeout
+        self._proc = subprocess.Popen(
+            [str(bin_path)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            text=True,
+            encoding="utf-8",
+            bufsize=1,
+        )
+        assert self._proc.stdin is not None
+        assert self._proc.stdout is not None
+        assert self._proc.stderr is not None
+
+        self._stdout_q: queue.Queue[str | None] = queue.Queue()
+        self._buffered: list[dict] = []
+        self._stderr_chunks: list[str] = []
+        self._closed = False
+
+        def _drain_stdout() -> None:
+            assert self._proc.stdout is not None
+            try:
+                for line in self._proc.stdout:
+                    self._stdout_q.put(line)
+            except ValueError:
+                pass
+            finally:
+                self._stdout_q.put(None)
+
+        def _drain_stderr() -> None:
+            assert self._proc.stderr is not None
+            try:
+                for line in self._proc.stderr:
+                    self._stderr_chunks.append(line)
+            except ValueError:
+                pass
+
+        self._out_thread = threading.Thread(target=_drain_stdout, daemon=True)
+        self._err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        self._out_thread.start()
+        self._err_thread.start()
+
+    @property
+    def stderr_text(self) -> str:
+        return "".join(self._stderr_chunks)
+
+    def send(self, msg: dict) -> None:
+        assert self._proc.stdin is not None
+        self._proc.stdin.write(json.dumps(msg) + "\n")
+        self._proc.stdin.flush()
+
+    def recv_response(self, expected_id: object, *, timeout: float | None = None) -> dict:
+        for idx, item in enumerate(self._buffered):
+            if item.get("id") == expected_id:
+                return self._buffered.pop(idx)
+        deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError(
+                    f"Timed out waiting for MCP response id={expected_id!r}\nstderr={self.stderr_text}"
+                )
+            try:
+                line = self._stdout_q.get(timeout=rem)
+            except queue.Empty as exc:
+                raise TimeoutError(
+                    f"Timed out waiting for MCP response id={expected_id!r}\nstderr={self.stderr_text}"
+                ) from exc
+            if line is None:
+                rc = self._proc.poll()
+                raise AssertionError(
+                    f"MCP server closed stdout before responding to id={expected_id!r} (rc={rc})\n"
+                    f"stderr={self.stderr_text}"
+                )
+            stripped = line.strip()
+            if not stripped:
+                continue
+            parsed = json.loads(stripped)
+            if parsed.get("id") == expected_id:
+                return parsed
+            self._buffered.append(parsed)
+
+    def request(self, msg: dict, *, timeout: float | None = None) -> dict | None:
+        self.send(msg)
+        if "id" not in msg:
+            return None
+        return self.recv_response(msg["id"], timeout=timeout)
+
+    def close(self, *, check_exit: bool = True, timeout: float = 15.0) -> int:
+        if self._closed:
+            return self._proc.returncode if self._proc.returncode is not None else 0
+        self._closed = True
+        try:
+            if self._proc.stdin is not None and not self._proc.stdin.closed:
+                self._proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            rc = self._proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self._proc.kill()
+            self._proc.wait(timeout=5)
+            self._out_thread.join(timeout=2)
+            self._err_thread.join(timeout=2)
+            for pipe in (self._proc.stdout, self._proc.stderr):
+                try:
+                    if pipe is not None and not pipe.closed:
+                        pipe.close()
+                except OSError:
+                    pass
+            raise AssertionError(
+                f"MCP server failed to exit within {timeout}s after closing stdin\nstderr={self.stderr_text}"
+            )
+        self._out_thread.join(timeout=5)
+        self._err_thread.join(timeout=5)
+        for pipe in (self._proc.stdout, self._proc.stderr):
+            try:
+                if pipe is not None and not pipe.closed:
+                    pipe.close()
+            except OSError:
+                pass
+        if check_exit and rc != 0:
+            raise AssertionError(f"MCP server exited {rc}:\nstderr={self.stderr_text}")
+        return rc
+
+    def __enter__(self) -> "_McpSession":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close(check_exit=(exc_type is None), timeout=15.0 if exc_type is None else 3.0)
+
+
+def _run_mcp_session(
+    bin_path: Path,
+    requests: list[dict],
+    *,
+    env: dict,
+    timeout: float = 30.0,
+) -> list[dict]:
+    responses: list[dict] = []
+    with _McpSession(bin_path, env=env, timeout=timeout) as sess:
+        for req in requests:
+            resp = sess.request(req, timeout=timeout)
+            if resp is not None:
+                responses.append(resp)
+    return responses
 
 
 @unittest.skipUnless(Path(CARGO).is_file(), "requires Rust cargo toolchain")
@@ -1277,6 +1425,357 @@ rl.on('close', () => process.exit(0));
             (dst_su / "src/main.rs").write_text("// stale\n", encoding="utf-8")
             p_changed = subprocess.run(["bash", str(ROOT / "install.sh"), "--client", "codex"], env=env, check=True, capture_output=True, text=True, encoding="utf-8", timeout=30)
             self.assertIn("build_and_install.sh", p_changed.stdout)
+
+    @unittest.skipUnless(SKETCHUP_FW is not None, "requires SketchUpAPI.framework on macOS")
+    def test_r3_p1_skp_cache_poisoning_same_size_and_mtime_persistent_mcp(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            skp = root / "persistent_model.skp"
+            _build_scene_and_section_fixture(skp)
+            valid_bytes = skp.read_bytes()
+            valid_sha = hashlib.sha256(valid_bytes).hexdigest()
+
+            # Build an unreadable legacy 2020 SKP with the EXACT SAME byte length as the valid SKP
+            # (valid UTF-16LE 2020 header + non-zero truncated/corrupt body so container audit alone
+            # stays ok=true with WARN legacy_unverified_body, forcing SDK verification to catch it).
+            bad_2020_hdr = "\ufeff\u0effSketchUp Model\ufeff{20.2.172}VFF".encode("utf-16-le")
+            self.assertGreater(len(valid_bytes), len(bad_2020_hdr) + 1024)
+            corrupt_2020 = bad_2020_hdr + b"\x55" * (len(valid_bytes) - len(bad_2020_hdr))
+            self.assertEqual(len(corrupt_2020), len(valid_bytes))
+            corrupt_sha = hashlib.sha256(corrupt_2020).hexdigest()
+            self.assertNotEqual(corrupt_sha, valid_sha)
+
+            env_headless = dict(os.environ, SKETCHUP_MCP_UPSTREAM=str(root / "missing.mjs"))
+            env_headless.pop("SKETCHUP_MCP_ENHANCED", None)
+
+            with _McpSession(self.bin_path, env=env_headless) as sess:
+                init_resp = sess.request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2025-03-26",
+                            "capabilities": {},
+                            "clientInfo": {"name": "r3-cache-test", "version": "1"},
+                        },
+                    }
+                )
+                assert init_resp is not None
+                self.assertIn("result", init_resp)
+
+                # 1. Warm cache on valid SKP and confirm subsequent verified hit + bypass_cache miss.
+                r1 = sess.request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {"name": "skp_headless_info", "arguments": {"path": str(skp)}},
+                    }
+                )
+                assert r1 is not None
+                self.assertFalse(r1["result"].get("isError", False), r1)
+                p1 = json.loads(r1["result"]["content"][0]["text"])
+                self.assertTrue(p1["ok"])
+                self.assertFalse(p1["cache_hit"])
+                self.assertTrue(p1["sdk_verified"])
+                self.assertTrue(p1["audit"]["container"]["sdk_verified"])
+                self.assertEqual(p1["audit"]["sha256"], valid_sha)
+                orig_edges = p1["statistics"]["edges"]
+                orig_faces = p1["statistics"]["faces"]
+                self.assertGreater(orig_edges, 0)
+                self.assertGreater(orig_faces, 0)
+
+                r2 = sess.request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {"name": "skp_headless_info", "arguments": {"path": str(skp)}},
+                    }
+                )
+                assert r2 is not None
+                self.assertFalse(r2["result"].get("isError", False), r2)
+                p2 = json.loads(r2["result"]["content"][0]["text"])
+                self.assertTrue(p2["ok"])
+                self.assertTrue(p2["cache_hit"])
+                self.assertTrue(p2["sdk_verified"])
+
+                r_bypass = sess.request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "skp_headless_info",
+                            "arguments": {"path": str(skp), "bypass_cache": True},
+                        },
+                    }
+                )
+                assert r_bypass is not None
+                p_bypass = json.loads(r_bypass["result"]["content"][0]["text"])
+                self.assertTrue(p_bypass["ok"])
+                self.assertFalse(p_bypass["cache_hit"])
+                self.assertTrue(p_bypass["sdk_verified"])
+
+                # Re-warm cache before Attack A.
+                sess.request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 5,
+                        "method": "tools/call",
+                        "params": {"name": "skp_headless_info", "arguments": {"path": str(skp)}},
+                    }
+                )
+                r_warm = sess.request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 6,
+                        "method": "tools/call",
+                        "params": {"name": "skp_headless_info", "arguments": {"path": str(skp)}},
+                    }
+                )
+                assert r_warm is not None
+                self.assertTrue(json.loads(r_warm["result"]["content"][0]["text"])["cache_hit"])
+
+                # 2. Attack A: Rename-replace (different inode) with EXACT SAME size & EXACT SAME mtime.
+                st_orig = os.stat(skp)
+                tmp_bad = root / "bad_replace.skp"
+                tmp_bad.write_bytes(corrupt_2020)
+                os.replace(tmp_bad, skp)
+                os.utime(skp, ns=(st_orig.st_atime_ns, st_orig.st_mtime_ns))
+
+                st_rep = os.stat(skp)
+                self.assertNotEqual(st_rep.st_ino, st_orig.st_ino)
+                self.assertEqual(st_rep.st_size, st_orig.st_size)
+                self.assertEqual(st_rep.st_mtime_ns, st_orig.st_mtime_ns)
+
+                r_rep = sess.request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 7,
+                        "method": "tools/call",
+                        "params": {"name": "skp_headless_info", "arguments": {"path": str(skp)}},
+                    }
+                )
+                assert r_rep is not None
+                self.assertTrue(r_rep["result"].get("isError"), f"Rename-replace corrupt 2020 MUST fail: {r_rep}")
+                p_rep = json.loads(r_rep["result"]["content"][0]["text"])
+                self.assertFalse(p_rep["ok"])
+                self.assertFalse(p_rep["cache_hit"])
+                self.assertFalse(p_rep["sdk_verified"])
+                self.assertFalse(p_rep["audit"]["container"]["sdk_verified"])
+                self.assertFalse(p_rep["audit"]["ok"])
+                self.assertEqual(p_rep["audit"]["sha256"], corrupt_sha)
+                self.assertNotIn("statistics", p_rep)
+                self.assertNotIn("counts", p_rep)
+
+                # Stale model must already be evicted so non-hashing tools also fail immediately.
+                r_rep_scenes = sess.request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 8,
+                        "method": "tools/call",
+                        "params": {"name": "skp_headless_scenes", "arguments": {"path": str(skp)}},
+                    }
+                )
+                assert r_rep_scenes is not None
+                self.assertTrue(r_rep_scenes["result"].get("isError"), "Evicted stale model must not serve scenes")
+
+                # 3. Attack B: In-place overwrite (SAME inode!) with EXACT SAME size & EXACT SAME mtime.
+                skp.write_bytes(valid_bytes)
+                sess.request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 9,
+                        "method": "tools/call",
+                        "params": {"name": "skp_headless_info", "arguments": {"path": str(skp)}},
+                    }
+                )
+                r_warm2 = sess.request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 10,
+                        "method": "tools/call",
+                        "params": {"name": "skp_headless_info", "arguments": {"path": str(skp)}},
+                    }
+                )
+                assert r_warm2 is not None
+                p_warm2 = json.loads(r_warm2["result"]["content"][0]["text"])
+                self.assertTrue(p_warm2["cache_hit"])
+                self.assertEqual(p_warm2["statistics"]["edges"], orig_edges)
+
+                st_before = os.stat(skp)
+                time.sleep(0.002)
+                with open(skp, "r+b") as fh:
+                    fh.seek(0)
+                    fh.write(corrupt_2020)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.utime(skp, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+
+                st_after = os.stat(skp)
+                self.assertEqual(st_after.st_ino, st_before.st_ino, "In-place overwrite must keep same inode")
+                self.assertEqual(st_after.st_size, st_before.st_size)
+                self.assertEqual(st_after.st_mtime_ns, st_before.st_mtime_ns)
+
+                r_inp = sess.request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 11,
+                        "method": "tools/call",
+                        "params": {"name": "skp_headless_info", "arguments": {"path": str(skp)}},
+                    }
+                )
+                assert r_inp is not None
+                self.assertTrue(r_inp["result"].get("isError"), f"In-place overwrite corrupt 2020 MUST fail: {r_inp}")
+                p_inp = json.loads(r_inp["result"]["content"][0]["text"])
+                self.assertFalse(p_inp["ok"])
+                self.assertFalse(p_inp["cache_hit"])
+                self.assertFalse(p_inp["sdk_verified"])
+                self.assertFalse(p_inp["audit"]["container"]["sdk_verified"])
+                self.assertFalse(p_inp["audit"]["ok"])
+                self.assertEqual(p_inp["audit"]["sha256"], corrupt_sha)
+                self.assertNotIn("statistics", p_inp)
+                self.assertNotIn("counts", p_inp)
+
+                r_inp_scenes = sess.request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 12,
+                        "method": "tools/call",
+                        "params": {"name": "skp_headless_scenes", "arguments": {"path": str(skp)}},
+                    }
+                )
+                assert r_inp_scenes is not None
+                self.assertTrue(r_inp_scenes["result"].get("isError"), "Evicted stale model must not serve scenes")
+
+                # 4. Cache warmed by non-hashing skp_headless_scenes MUST NOT satisfy skp_headless_info without reopening.
+                skp_warm = root / "scenes_warm_first.skp"
+                skp_warm.write_bytes(valid_bytes)
+                r_sc_warm = sess.request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 13,
+                        "method": "tools/call",
+                        "params": {"name": "skp_headless_scenes", "arguments": {"path": str(skp_warm)}},
+                    }
+                )
+                assert r_sc_warm is not None
+                self.assertFalse(r_sc_warm["result"].get("isError", False), r_sc_warm)
+
+                r_info_after_sc = sess.request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 14,
+                        "method": "tools/call",
+                        "params": {"name": "skp_headless_info", "arguments": {"path": str(skp_warm)}},
+                    }
+                )
+                assert r_info_after_sc is not None
+                p_after_sc = json.loads(r_info_after_sc["result"]["content"][0]["text"])
+                self.assertTrue(p_after_sc["ok"])
+                self.assertTrue(p_after_sc["sdk_verified"])
+                self.assertFalse(
+                    p_after_sc["cache_hit"],
+                    "skp_headless_info must reopen cleanly when cache entry was warmed without sha256",
+                )
+
+                r_info_hit = sess.request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 15,
+                        "method": "tools/call",
+                        "params": {"name": "skp_headless_info", "arguments": {"path": str(skp_warm)}},
+                    }
+                )
+                assert r_info_hit is not None
+                p_hit = json.loads(r_info_hit["result"]["content"][0]["text"])
+                self.assertTrue(p_hit["cache_hit"])
+                self.assertTrue(p_hit["sdk_verified"])
+
+    @unittest.skipUnless(NODE, "requires Node.js for large 60-tool upstream pipe deadlock regression test")
+    def test_r3_p2_large_tools_list_batch_no_pipe_deadlock(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            mock_big = root / "mock_big_tools.mjs"
+            mock_big.write_text(
+                """
+import readline from 'node:readline';
+
+const BIG_DESC = 'D'.repeat(2200);
+const TOOLS = [];
+for (let i = 0; i < 65; i++) {
+  TOOLS.push({
+    name: `stock_tool_${i}`,
+    description: `Tool ${i} ${BIG_DESC}`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        arg_a: { type: 'string', description: 'A'.repeat(200) },
+        arg_b: { type: 'number', description: 'B'.repeat(200) },
+      },
+    },
+  });
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id === undefined) return;
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0', id: msg.id,
+      result: { protocolVersion: '2025-03-26', serverInfo: { name: 'sketchup', version: '1.10.0' }, capabilities: { tools: {} }, instructions: 'big' }
+    }) + '\\n');
+  } else if (msg.method === 'tools/list') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools: TOOLS } }) + '\\n');
+  } else if (msg.method === 'ping') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\\n');
+  }
+});
+rl.on('close', () => process.exit(0));
+""",
+                encoding="utf-8",
+            )
+            env_big = dict(os.environ, SKETCHUP_MCP_UPSTREAM=str(mock_big), SKETCHUP_MCP_NODE=NODE)
+            env_big.pop("SKETCHUP_MCP_ENHANCED", None)
+
+            # 1. Interactive batch helper (_run_mcp_session) with 6 x >160KB tools/list responses.
+            reqs = [
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "pipe-test", "version": "1"},
+                    },
+                }
+            ]
+            for req_id in range(2, 8):
+                reqs.append({"jsonrpc": "2.0", "id": req_id, "method": "tools/list", "params": {}})
+            reqs.append({"jsonrpc": "2.0", "id": 8, "method": "ping", "params": {}})
+
+            resps = _run_mcp_session(self.bin_path, reqs, env=env_big, timeout=20.0)
+            self.assertEqual(len(resps), len(reqs))
+            by_id = {r["id"]: r for r in resps}
+            for req_id in range(2, 8):
+                raw_len = len(json.dumps(by_id[req_id]))
+                self.assertGreater(raw_len, 128 * 1024, f"Expected >128KB tools/list response, got {raw_len}")
+                self.assertGreaterEqual(len(by_id[req_id]["result"]["tools"]), 65)
+
+            # 2. Pipelined burst writes on _McpSession (send all 5 >160KB requests BEFORE reading any)
+            # proves background stdout reader thread drains pipe continuously without deadlocking.
+            with _McpSession(self.bin_path, env=env_big, timeout=20.0) as sess:
+                sess.request(reqs[0])
+                for req_id in range(10, 15):
+                    sess.send({"jsonrpc": "2.0", "id": req_id, "method": "tools/list", "params": {}})
+                for req_id in range(10, 15):
+                    r = sess.recv_response(req_id, timeout=20.0)
+                    self.assertGreaterEqual(len(r["result"]["tools"]), 65)
 
 
 if __name__ == "__main__":

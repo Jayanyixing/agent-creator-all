@@ -8,10 +8,10 @@
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
 use std::ffi::{c_char, c_double, c_int, c_long, c_void, CStr, CString};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
 
 use libloading::Library;
 
@@ -545,10 +545,98 @@ unsafe impl Sync for SketchUpApi {}
 
 static API_INSTANCE: OnceLock<Result<SketchUpApi, String>> = OnceLock::new();
 
+/// Full POSIX file identity used to detect both rename-replace (inode change)
+/// and in-place overwrite with restored mtime (ctime change).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileIdentity {
+    pub canonical_path: PathBuf,
+    pub dev: u64,
+    pub ino: u64,
+    pub size: u64,
+    pub mtime_ns: i128,
+    pub ctime_ns: i128,
+}
+
+impl FileIdentity {
+    pub fn from_metadata(canonical_path: PathBuf, meta: &std::fs::Metadata) -> Self {
+        let mtime_ns = (meta.mtime() as i128) * 1_000_000_000i128 + (meta.mtime_nsec() as i128);
+        let ctime_ns = (meta.ctime() as i128) * 1_000_000_000i128 + (meta.ctime_nsec() as i128);
+        Self {
+            canonical_path,
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+            mtime_ns,
+            ctime_ns,
+        }
+    }
+
+    pub fn from_path(path: &Path) -> Result<Self, String> {
+        let canon = std::fs::canonicalize(path)
+            .map_err(|e| format!("Failed to canonicalize '{}': {e}", path.display()))?;
+        let meta = std::fs::metadata(&canon)
+            .map_err(|e| format!("Failed to stat '{}': {e}", canon.display()))?;
+        Ok(Self::from_metadata(canon, &meta))
+    }
+}
+
+/// Pure cache-hit predicate:
+/// - `force_fresh` (e.g. `bypass_cache=true` or container `audit.ok=false`) NEVER hits cache.
+/// - POSIX `FileIdentity` (`canonical_path`, `dev`, `ino`, `size`, `mtime_ns`, `ctime_ns`) MUST match.
+/// - Whenever `required_sha256` is `Some(hash)`, the cached entry MUST already hold `Some(hash)`
+///   (entries warmed earlier by non-hashing queries such as `scenes` hold `None` and NEVER
+///   satisfy formal `skp_headless_info` verification without reopening).
+pub fn cache_entry_matches(
+    cached_identity: &FileIdentity,
+    cached_sha256: Option<&str>,
+    current_identity: &FileIdentity,
+    required_sha256: Option<&str>,
+    force_fresh: bool,
+) -> bool {
+    if force_fresh {
+        return false;
+    }
+    if cached_identity != current_identity {
+        return false;
+    }
+    if let Some(req) = required_sha256 {
+        if cached_sha256 != Some(req) {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct CacheLookup<'a> {
+    pub expected_identity: Option<&'a FileIdentity>,
+    pub required_sha256: Option<&'a str>,
+    pub force_fresh: bool,
+    pub allow_cache_store: bool,
+}
+
+#[derive(Debug)]
+pub enum CacheLoadError {
+    Io(String),
+    ChangedDuringLoad(String),
+    SdkOpenFailed(String),
+    Callback(String),
+}
+
+impl CacheLoadError {
+    pub fn into_string(self) -> String {
+        match self {
+            Self::Io(s)
+            | Self::ChangedDuringLoad(s)
+            | Self::SdkOpenFailed(s)
+            | Self::Callback(s) => s,
+        }
+    }
+}
+
 struct CachedModel {
-    path: PathBuf,
-    size: u64,
-    mtime: Option<SystemTime>,
+    identity: FileIdentity,
+    sha256: Option<String>,
     model: SUModelRef,
     load_status: c_int,
 }
@@ -861,6 +949,12 @@ impl SketchUpApi {
         }
     }
 
+    pub fn invalidate_model_cache_if_loaded() {
+        if let Some(Ok(api)) = API_INSTANCE.get() {
+            api.invalidate_model_cache();
+        }
+    }
+
     pub fn terminate_if_loaded() {
         if let Some(Ok(api)) = API_INSTANCE.get() {
             if let Ok(mut guard) = MODEL_CACHE.lock() {
@@ -878,47 +972,206 @@ impl SketchUpApi {
         }
     }
 
-    /// Borrow a read-only `SUModelRef` backed by a 1-slot `(canonical_path, size, mtime)` cache.
+    fn evict_slot(&self, slot: &mut Option<CachedModel>) {
+        if let Some(mut prev) = slot.take() {
+            if prev.model.is_valid() {
+                unsafe {
+                    (self.SUModelRelease)(&mut prev.model);
+                }
+            }
+        }
+    }
+
+    /// Borrow a read-only `SUModelRef` backed by a 1-slot cache keyed by full POSIX
+    /// `FileIdentity` (`canonical_path`, `dev`, `ino`, `size`, `mtime_ns`, `ctime_ns`)
+    /// plus optional verified `sha256`.
+    ///
+    /// Guarantees:
+    /// - Evicts stale cache entry BEFORE opening whenever identity, `sha256`, or `force_fresh`
+    ///   demands a fresh SDK load (so a failed SDK open never leaves a poisoned old model behind).
+    /// - Re-stats `path` after `SUModelCreateFromFileWithStatus` and aborts without caching if
+    ///   the file changed mid-open.
+    pub fn with_cached_model_verified<T, F>(
+        &self,
+        path: &Path,
+        opts: CacheLookup<'_>,
+        f: F,
+    ) -> Result<T, CacheLoadError>
+    where
+        F: FnOnce(SUModelRef, c_int, bool) -> Result<T, String>,
+    {
+        let mut slot = MODEL_CACHE
+            .lock()
+            .map_err(|_| CacheLoadError::Io("Internal model cache lock poisoned".to_string()))?;
+
+        let cur_id = match FileIdentity::from_path(path) {
+            Ok(id) => id,
+            Err(e) => {
+                self.evict_slot(&mut slot);
+                return Err(CacheLoadError::Io(e));
+            }
+        };
+
+        if let Some(exp_id) = opts.expected_identity {
+            if &cur_id != exp_id {
+                self.evict_slot(&mut slot);
+                return Err(CacheLoadError::ChangedDuringLoad(format!(
+                    "File '{}' changed between audit read and SDK open (stat identity mismatch)",
+                    path.display()
+                )));
+            }
+        }
+
+        let hit = slot.as_ref().is_some_and(|c| {
+            cache_entry_matches(
+                &c.identity,
+                c.sha256.as_deref(),
+                &cur_id,
+                opts.required_sha256,
+                opts.force_fresh,
+            )
+        });
+
+        if hit {
+            let cached = slot.as_ref().unwrap();
+            return f(cached.model, cached.load_status, true).map_err(CacheLoadError::Callback);
+        }
+
+        // Always evict any previous cached model BEFORE attempting fresh SDK open.
+        self.evict_slot(&mut slot);
+
+        let guard = self
+            .open_model(&cur_id.canonical_path)
+            .map_err(CacheLoadError::SdkOpenFailed)?;
+
+        let after_id = FileIdentity::from_path(path).map_err(CacheLoadError::Io)?;
+        if after_id != cur_id {
+            return Err(CacheLoadError::ChangedDuringLoad(format!(
+                "File '{}' changed while opening via SketchUpAPI.framework (stat identity mismatch)",
+                path.display()
+            )));
+        }
+
+        if opts.allow_cache_store {
+            let model = guard.model;
+            let load_status = guard.load_status;
+            std::mem::forget(guard);
+            *slot = Some(CachedModel {
+                identity: cur_id,
+                sha256: opts.required_sha256.map(String::from),
+                model,
+                load_status,
+            });
+            let cached = slot.as_ref().unwrap();
+            f(cached.model, cached.load_status, false).map_err(CacheLoadError::Callback)
+        } else {
+            f(guard.model, guard.load_status, false).map_err(CacheLoadError::Callback)
+        }
+    }
+
+    /// Borrow a read-only `SUModelRef` backed by the 1-slot full-POSIX-identity cache.
     /// Avoids re-deserializing multi-million-face `.skp` files across consecutive MCP queries.
     pub fn with_cached_model<T, F>(&self, path: &Path, f: F) -> Result<T, String>
     where
         F: FnOnce(SUModelRef, c_int, bool) -> Result<T, String>,
     {
-        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let meta = std::fs::metadata(&canon)
-            .map_err(|e| format!("Failed to stat '{}': {e}", canon.display()))?;
-        let size = meta.len();
-        let mtime = meta.modified().ok();
+        self.with_cached_model_verified(
+            path,
+            CacheLookup {
+                expected_identity: None,
+                required_sha256: None,
+                force_fresh: false,
+                allow_cache_store: true,
+            },
+            f,
+        )
+        .map_err(CacheLoadError::into_string)
+    }
 
-        let mut slot = MODEL_CACHE
-            .lock()
-            .map_err(|_| "Internal model cache lock poisoned".to_string())?;
+    #[cfg(test)]
+    pub fn create_test_skp_file(
+        &self,
+        dest: &Path,
+        num_edges: usize,
+        version_enum: c_int,
+    ) -> Result<(), String> {
+        unsafe {
+            let create_model: unsafe extern "C" fn(*mut SUModelRef) -> c_int = *self
+                ._lib
+                .get(b"SUModelCreate\0")
+                .map_err(|e| format!("Missing SUModelCreate: {e}"))?;
+            let create_edge: unsafe extern "C" fn(
+                *mut SUEdgeRef,
+                *const SUPoint3D,
+                *const SUPoint3D,
+            ) -> c_int = *self
+                ._lib
+                .get(b"SUEdgeCreate\0")
+                .map_err(|e| format!("Missing SUEdgeCreate: {e}"))?;
+            let add_edges: unsafe extern "C" fn(SUEntitiesRef, usize, *const SUEdgeRef) -> c_int =
+                *self
+                    ._lib
+                    .get(b"SUEntitiesAddEdges\0")
+                    .map_err(|e| format!("Missing SUEntitiesAddEdges: {e}"))?;
 
-        let hit = slot
-            .as_ref()
-            .is_some_and(|c| c.path == canon && c.size == size && c.mtime == mtime);
-        if !hit {
-            if let Some(mut prev) = slot.take() {
-                if prev.model.is_valid() {
-                    unsafe {
-                        (self.SUModelRelease)(&mut prev.model);
+            let mut model = SUModelRef::null();
+            let r = create_model(&mut model);
+            if r != SU_ERROR_NONE || !model.is_valid() {
+                return Err(format!("SUModelCreate failed ({})", su_error_name(r)));
+            }
+            let guard = SuModelGuard {
+                api: self,
+                model,
+                load_status: 0,
+            };
+
+            let mut ents = SUEntitiesRef::null();
+            let r = (self.SUModelGetEntities)(guard.model, &mut ents);
+            if r != SU_ERROR_NONE || !ents.is_valid() {
+                return Err(format!("SUModelGetEntities failed ({})", su_error_name(r)));
+            }
+
+            if num_edges > 0 {
+                let mut edges = Vec::with_capacity(num_edges);
+                for i in 0..num_edges {
+                    let mut edge = SUEdgeRef::null();
+                    let p0 = SUPoint3D {
+                        x: (i as f64) * 10.0,
+                        y: 0.0,
+                        z: 0.0,
+                    };
+                    let p1 = SUPoint3D {
+                        x: (i as f64) * 10.0 + 5.0,
+                        y: 10.0,
+                        z: 0.0,
+                    };
+                    let er = create_edge(&mut edge, &p0, &p1);
+                    if er != SU_ERROR_NONE || !edge.is_valid() {
+                        return Err(format!("SUEdgeCreate failed ({})", su_error_name(er)));
                     }
+                    edges.push(edge);
+                }
+                let ar = add_edges(ents, edges.len(), edges.as_ptr());
+                if ar != SU_ERROR_NONE {
+                    return Err(format!("SUEntitiesAddEdges failed ({})", su_error_name(ar)));
                 }
             }
-            let guard = self.open_model(&canon)?;
-            let model = guard.model;
-            let load_status = guard.load_status;
-            std::mem::forget(guard);
-            *slot = Some(CachedModel {
-                path: canon,
-                size,
-                mtime,
-                model,
-                load_status,
-            });
+
+            let dest_str = dest
+                .to_str()
+                .ok_or_else(|| format!("Invalid UTF-8 path: {}", dest.display()))?;
+            let c_dest =
+                CString::new(dest_str).map_err(|_| "Path contains NUL byte".to_string())?;
+            let sr =
+                (self.SUModelSaveToFileWithVersion)(guard.model, c_dest.as_ptr(), version_enum);
+            if sr != SU_ERROR_NONE {
+                return Err(format!(
+                    "SUModelSaveToFileWithVersion failed ({})",
+                    su_error_name(sr)
+                ));
+            }
+            Ok(())
         }
-        let cached = slot.as_ref().unwrap();
-        f(cached.model, cached.load_status, hit)
     }
 
     // ---- Safe Ergonomic Helpers ----
