@@ -391,6 +391,31 @@ class ImageCompareTest(unittest.TestCase):
                 self.assertEqual(json.loads(proc.stderr)["status"], "error")
         self.assertEqual(overlay.read_bytes(), orig_overlay)
 
+        # R17: Truncated progressive JPEG with a COM segment containing decoy 0xFF 0xD9 after first SOS must fail.
+        try:
+            from PIL import Image as _PilImg
+        except ImportError:
+            _PilImg = None
+        if _PilImg is not None:
+            full_jpg = self.root / "prog_full.jpg"
+            im = _PilImg.new("RGB", (32, 32))
+            im.putdata([((x * 8) % 256, (y * 8) % 256, 128) for y in range(32) for x in range(32)])
+            im.save(full_jpg, format="JPEG", progressive=True, quality=85)
+            jb = full_jpg.read_bytes()
+            first_sos = jb.find(b"\xff\xda")
+            second_sos = jb.find(b"\xff\xda", first_sos + 4) if first_sos >= 0 else -1
+            self.assertGreater(second_sos, 0)
+            evil_jpg = self.root / "prog_trunc.jpg"
+            evil_jpg.write_bytes(jb[:second_sos] + b"\xff\xfe\x00\x04\xff\xd9" + jb[second_sos:second_sos + 10])
+            p_ep = subprocess.run(
+                [str(self.tool), "img-compare",
+                 "--reference", str(full_jpg), "--candidate", str(evil_jpg),
+                 "--out", str(self.root / "out_prog_trunc")],
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(p_ep.returncode, 2, p_ep.stdout + p_ep.stderr)
+            self.assertEqual(json.loads(p_ep.stderr)["status"], "error")
+
 
 if __name__ == "__main__":
     unittest.main()

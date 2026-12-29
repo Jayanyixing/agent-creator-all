@@ -78,13 +78,26 @@ def evaluate(report, spec):
             "mm_per_unit": factor, "warnings": sorted(warnings), "measurements": rows}
 
 
+def _read_regular_text(raw: str) -> str:
+    import os, stat
+    if not raw or raw.endswith(("/", os.sep, "/.", "/..")) or raw in (".", ".."):
+        raise ValueError(f"Expected a regular file: {raw!r}")
+    p = Path(raw).expanduser()
+    if not p.is_file():
+        raise ValueError(f"Expected a regular file: {raw!r}")
+    with open(p, "rb", opener=lambda path, flags: os.open(path, flags | getattr(os, "O_NONBLOCK", 0))) as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise ValueError(f"Expected a regular file: {raw!r}")
+        return fh.read().decode("utf-8")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("report", type=Path)
-    parser.add_argument("spec", type=Path)
+    parser.add_argument("report")
+    parser.add_argument("spec")
     args = parser.parse_args()
     try:
-        result = evaluate(json.loads(args.report.read_text()), json.loads(args.spec.read_text()))
+        result = evaluate(json.loads(_read_regular_text(args.report)), json.loads(_read_regular_text(args.spec)))
         print(json.dumps(result, ensure_ascii=False, allow_nan=False, indent=2))
     except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)

@@ -101,6 +101,7 @@ fn write_svg_primitives<F>(
     points: &[PointPrim],
     texts: &[TextPrim],
     pr: f64,
+    svg_scale: f64,
     map_pt: &F,
 ) where
     F: Fn(Point2) -> (f64, f64),
@@ -208,8 +209,9 @@ fn write_svg_primitives<F>(
             TextVAlign::Bottom | TextVAlign::Baseline => "alphabetic",
         };
         let rot_deg = -txt.rotation_rad.to_degrees();
-        let line_step = txt.height * 1.35;
-        if !line_step.is_finite() {
+        let scaled_h = txt.height * svg_scale;
+        let line_step = scaled_h * 1.35;
+        if !scaled_h.is_finite() || !line_step.is_finite() {
             continue;
         }
         let extra_lines = txt.lines.len().saturating_sub(1);
@@ -233,7 +235,7 @@ fn write_svg_primitives<F>(
                 w.signum(),
                 format!(
                     r#" textLength="{:.6}" lengthAdjust="spacingAndGlyphs""#,
-                    w.abs()
+                    (w * svg_scale).abs()
                 ),
             )
         } else {
@@ -265,21 +267,33 @@ fn write_svg_primitives<F>(
             let escaped = xml_escape(line);
             let _ = writeln!(
                 svg,
-                r#"{indent}<text x="{x:.3}" y="{ly:.3}" fill="{hex}" font-size="{:.3}" font-family="Arial Unicode MS, PingFang SC, Helvetica, sans-serif" text-anchor="{anchor}" dominant-baseline="{baseline}"{length_attr}{tf_attr}>{escaped}</text>"#,
-                txt.height
+                r#"{indent}<text x="{x:.3}" y="{ly:.3}" fill="{hex}" font-size="{scaled_h:.3}" font-family="Arial Unicode MS, PingFang SC, Helvetica, sans-serif" text-anchor="{anchor}" dominant-baseline="{baseline}"{length_attr}{tf_attr}>{escaped}</text>"#,
             );
         }
     }
 }
 
-fn svg_viewbox_params(scene: &Scene) -> Result<(f64, f64, f64, f64, f64), String> {
+fn svg_viewbox_params(scene: &Scene) -> Result<(f64, f64, f64, f64, f64, f64), String> {
     let bounds = super::font::preview_bounds(scene);
     if !bounds.has_data {
-        return Ok((297.0, 210.0, 0.0, 210.0, 10.0));
+        return Ok((297.0, 210.0, 0.0, 210.0, 10.0, 1.0));
     }
-    let sx = (bounds.max_x - bounds.min_x).max(1.0);
-    let sy = (bounds.max_y - bounds.min_y).max(1.0);
-    let pad = sx.max(sy) * 0.015 + 1.0;
+    let raw_sx = (bounds.max_x - bounds.min_x).max(0.0);
+    let raw_sy = (bounds.max_y - bounds.min_y).max(0.0);
+    let raw_span = raw_sx.max(raw_sy);
+    let (sx, sy, pad, svg_scale) = if raw_span > 0.0 && raw_span < 1.0 {
+        let sx = raw_sx.max(raw_span * 0.1);
+        let sy = raw_sy.max(raw_span * 0.1);
+        let pad = raw_span * 0.05;
+        let vb_max = (sx + 2.0 * pad).max(sy + 2.0 * pad);
+        let scale = if vb_max > 0.0 { 1000.0 / vb_max } else { 1.0 };
+        (sx * scale, sy * scale, pad * scale, scale)
+    } else {
+        let sx = raw_sx.max(1.0);
+        let sy = raw_sy.max(1.0);
+        let pad = sx.max(sy) * 0.015 + 1.0;
+        (sx, sy, pad, 1.0)
+    };
     let vb_w = sx + 2.0 * pad;
     let vb_h = sy + 2.0 * pad;
     if !(bounds.min_x.is_finite()
@@ -289,20 +303,26 @@ fn svg_viewbox_params(scene: &Scene) -> Result<(f64, f64, f64, f64, f64), String
         && sx.is_finite()
         && sy.is_finite()
         && pad.is_finite()
+        && svg_scale.is_finite()
         && vb_w.is_finite()
         && vb_h.is_finite())
     {
         return Err("Drawing coordinates exceed finite SVG viewBox bounds".into());
     }
-    Ok((vb_w, vb_h, bounds.min_x, bounds.max_y, pad))
+    Ok((vb_w, vb_h, bounds.min_x, bounds.max_y, pad, svg_scale))
 }
 
 /// Render a `Scene` into a clean standalone SVG document string.
 pub fn render_scene_svg_string(scene: &Scene, stroke_px: f64, display_px: f64) -> String {
-    let (vb_w, vb_h, min_x, max_y, pad) =
-        svg_viewbox_params(scene).unwrap_or((297.0, 210.0, 0.0, 210.0, 10.0));
+    let (vb_w, vb_h, min_x, max_y, pad, svg_scale) =
+        svg_viewbox_params(scene).unwrap_or((297.0, 210.0, 0.0, 210.0, 10.0, 1.0));
 
-    let map_pt = |p: Point2| -> (f64, f64) { (pad + (p.x - min_x), pad + (max_y - p.y)) };
+    let map_pt = |p: Point2| -> (f64, f64) {
+        (
+            pad + (p.x - min_x) * svg_scale,
+            pad + (max_y - p.y) * svg_scale,
+        )
+    };
     let pr = (vb_w.max(vb_h) * 0.002).max(0.5);
 
     let vp_prims: usize = scene
@@ -354,6 +374,7 @@ pub fn render_scene_svg_string(scene: &Scene, stroke_px: f64, display_px: f64) -
             &vp.points,
             &vp.texts,
             pr,
+            svg_scale,
             &map_pt,
         );
         let _ = writeln!(svg, "  </g>");
@@ -368,6 +389,7 @@ pub fn render_scene_svg_string(scene: &Scene, stroke_px: f64, display_px: f64) -
         &scene.points,
         &scene.texts,
         pr,
+        svg_scale,
         &map_pt,
     );
 

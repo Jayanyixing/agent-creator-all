@@ -33,11 +33,15 @@ fn is_pdf_delim(b: u8) -> bool {
 
 /// Non-recursive pre-scan of PDF object syntax to prevent `lopdf`'s recursive
 /// parser from overflowing the stack on maliciously nested arrays/dictionaries.
+/// Non-recursive pre-scan of PDF object syntax to prevent `lopdf`'s recursive
+/// parser from overflowing the stack on maliciously nested arrays/dictionaries.
+/// When `stop_at_object_end` is true and the scan stops at the `stream` keyword,
+/// returns `Ok(Some(stream_kw_offset))`; otherwise returns `Ok(None)`.
 fn check_object_nesting(
     bytes: &[u8],
     stop_at_object_end: bool,
     require_balanced: bool,
-) -> Result<()> {
+) -> Result<Option<usize>> {
     let mut i = 0usize;
     let mut depth = 0usize;
     let n = bytes.len();
@@ -122,7 +126,7 @@ fn check_object_nesting(
             for kw in [&b"endobj"[..], &b"stream"[..]] {
                 let end = i + kw.len();
                 if bytes.get(i..end) == Some(kw) && (end == n || is_pdf_delim(bytes[end])) {
-                    return Ok(());
+                    return Ok((kw == b"stream").then_some(i));
                 }
             }
         }
@@ -131,7 +135,7 @@ fn check_object_nesting(
     if require_balanced && depth != 0 {
         return Err("Unbalanced PDF object delimiters".into());
     }
-    Ok(())
+    Ok(None)
 }
 
 // Read one indirect object without loading the document's other streams.
@@ -445,34 +449,109 @@ pub(super) fn load(data: &[u8], budget: &mut usize) -> Result<(Document, Decimal
     let mut r = reader(data);
     r.document = sections(data, budget)?;
     let mut containers = Vec::new();
-    let mut pending = Vec::new();
-    // Pre-scan EVERY Normal object before invoking `r.get_object`, so a forward
-    // indirect reference (such as `/Length 2 0 R` inside object 1) can never reach
-    // `lopdf`'s recursive parser before nesting limits are verified.
-    for entry in r.document.reference_table.entries.values() {
-        let XrefEntry::Normal { offset, .. } = entry else {
-            continue;
-        };
-        let slice = data
-            .get(*offset as usize..)
-            .ok_or("Invalid PDF object offset")?;
-        check_object_nesting(slice, true, false)?;
+    let mut pending: Vec<(ObjectId, usize, usize)> = Vec::new();
+    let mut raw_stream_budget = *budget;
+
+    // Sort all Normal entries by byte offset so we can enforce non-overlapping
+    // byte slots AND pre-scan EVERY Normal object before calling `r.get_object`.
+    let mut ordered: Vec<(u32, u16, usize)> = r
+        .document
+        .reference_table
+        .entries
+        .iter()
+        .filter_map(|(&num, entry)| match entry {
+            XrefEntry::Normal { generation, offset } => Some((num, *generation, *offset as usize)),
+            _ => None,
+        })
+        .collect();
+    ordered.sort_by_key(|&(_, _, off)| off);
+    for w in ordered.windows(2) {
+        if w[0].2 == w[1].2 {
+            return Err("Overlapping PDF object offsets".into());
+        }
     }
-    for (&num, entry) in &r.document.reference_table.entries {
-        let XrefEntry::Normal { generation, offset } = entry else {
-            continue;
+
+    let mut non_stream_entries = Vec::new();
+    let mut stream_entries = Vec::new();
+    for (idx, &(num, generation, offset)) in ordered.iter().enumerate() {
+        let next_offset = ordered.get(idx + 1).map(|t| t.2).unwrap_or(data.len());
+        let slot = data
+            .get(offset..next_offset)
+            .ok_or("Invalid PDF object offset")?;
+        if let Some(stream_rel) = check_object_nesting(slot, true, false)? {
+            // Stream data must close within its own non-overlapping slot before the next object.
+            if !slot[stream_rel..].windows(9).any(|w| w == b"endstream") {
+                return Err("Overlapping or truncated PDF stream".into());
+            }
+            stream_entries.push((num, generation, offset, next_offset, stream_rel));
+        } else {
+            non_stream_entries.push((num, generation, offset));
+        }
+    }
+
+    // Pass 1: load all non-stream Normal objects (including indirect /Length integers).
+    for (num, generation, offset) in non_stream_entries {
+        let id = (num, generation);
+        let obj = r.get_object(id, &mut HashSet::new()).map_err(error)?;
+        decimals.capture(id, &obj, &data[offset..], true)?;
+        r.document.objects.insert(id, obj);
+    }
+
+    // Pass 2: validate each stream's /Length against its non-overlapping byte slot
+    // and raw_stream_budget BEFORE invoking `r.get_object` (preventing overlapping
+    // stream memory amplification).
+    for (num, generation, offset, next_offset, stream_rel) in stream_entries {
+        let id = (num, generation);
+        let mut header_buf = Vec::with_capacity(stream_rel + 8);
+        header_buf.extend_from_slice(&data[offset..offset + stream_rel]);
+        header_buf.extend_from_slice(b"\nendobj");
+        let header_dict = match object_at(&header_buf, id, 0)? {
+            Object::Dictionary(d) => d,
+            _ => return Err("Invalid PDF stream header dictionary".into()),
         };
-        let id = (num, *generation);
+        let mut data_start = offset + stream_rel + 6;
+        if data.get(data_start..data_start + 2) == Some(b"\r\n") {
+            data_start += 2;
+        } else if matches!(data.get(data_start), Some(b'\n' | b'\r')) {
+            data_start += 1;
+        }
+        let max_slot_len = next_offset.saturating_sub(data_start);
+        match header_dict.get(b"Length") {
+            Ok(Object::Integer(n)) => {
+                let len = usize::try_from(*n).map_err(|_| "Invalid PDF stream size")?;
+                if len > max_slot_len {
+                    return Err("Overlapping or truncated PDF stream".into());
+                }
+                debit(&mut raw_stream_budget, len)?;
+            }
+            Ok(Object::Reference(len_id)) => {
+                if let Some(len_obj) = r.document.objects.get(len_id) {
+                    let n = len_obj.as_i64().map_err(error)?;
+                    let len = usize::try_from(n).map_err(|_| "Invalid PDF stream size")?;
+                    if len > max_slot_len {
+                        return Err("Overlapping or truncated PDF stream".into());
+                    }
+                    debit(&mut raw_stream_budget, len)?;
+                }
+            }
+            _ => {
+                debit(&mut raw_stream_budget, max_slot_len)?;
+            }
+        }
+
         let obj = r.get_object(id, &mut HashSet::new()).map_err(error)?;
         if let Object::Stream(s) = &obj {
+            if s.content.len() > max_slot_len {
+                return Err("Overlapping or truncated PDF stream".into());
+            }
             if s.dict.has_type(b"ObjStm") {
                 containers.push(id);
             }
             if let Some(pos) = s.start_position {
-                pending.push((id, pos));
+                pending.push((id, pos, next_offset));
             }
         }
-        decimals.capture(id, &obj, &data[*offset as usize..], true)?;
+        decimals.capture(id, &obj, &data[offset..], true)?;
         r.document.objects.insert(id, obj);
     }
     let mut doc = r.document;
@@ -485,19 +564,39 @@ pub(super) fn load(data: &[u8], budget: &mut usize) -> Result<(Document, Decimal
         if first > s.content.len() || count > first / 2 {
             return Err("Invalid PDF object stream index".into());
         }
-        let mut index = &s.content[..first];
+        // Strictly validate ObjStm index bytes to match `lopdf::ObjectStream::new`
+        // tokenization 1-to-1: only ASCII digits and ASCII whitespace allowed,
+        // and token count must be exactly `2 * count` (no hidden/extra pairs,
+        // no `%` comments, no NUL, no Unicode whitespace).
+        let index_bytes = &s.content[..first];
+        if !index_bytes
+            .iter()
+            .all(|&b| b.is_ascii_digit() || matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'\x0c'))
+        {
+            return Err("Invalid PDF object stream index".into());
+        }
+        let index_str =
+            std::str::from_utf8(index_bytes).map_err(|_| "Invalid PDF object stream index")?;
+        let tokens: Vec<&str> = index_str.split_whitespace().collect();
+        if tokens.len() != count.saturating_mul(2) {
+            return Err("Invalid PDF object stream index".into());
+        }
         let mut members = Vec::with_capacity(count);
         let mut unique_starts = Vec::with_capacity(count);
-        for _ in 0..count {
-            let member = (uint(&mut index)?, 0);
-            let offset = uint(&mut index)? as usize;
+        for pair in tokens.as_chunks::<2>().0 {
+            let obj_num: u32 = pair[0]
+                .parse()
+                .map_err(|_| "Invalid PDF object stream index")?;
+            let offset: usize = pair[1]
+                .parse()
+                .map_err(|_| "Invalid PDF object stream index")?;
             let start = first
                 .checked_add(offset)
                 .ok_or("Invalid compressed object offset")?;
             if start > s.content.len() {
                 return Err("Invalid compressed object offset".into());
             }
-            members.push((member, start));
+            members.push(((obj_num, 0), start));
             unique_starts.push(start);
         }
         unique_starts.sort_unstable();
@@ -529,16 +628,21 @@ pub(super) fn load(data: &[u8], budget: &mut usize) -> Result<(Document, Decimal
             }
         }
     }
-    for (id, pos) in pending {
+    for (id, pos, next_offset) in pending {
         let len = doc
             .get_object(id)
             .and_then(Object::as_stream)
             .and_then(|s| s.dict.get_deref(b"Length", &doc))
             .and_then(Object::as_i64)
             .map_err(error)?;
+        let len_usize: usize = len.try_into().map_err(|_| "Invalid PDF stream size")?;
         let end = pos
-            .checked_add(len.try_into().map_err(|_| "Invalid PDF stream size")?)
+            .checked_add(len_usize)
             .ok_or("Invalid PDF stream size")?;
+        if end > next_offset {
+            return Err("Overlapping or truncated PDF stream".into());
+        }
+        debit(&mut raw_stream_budget, len_usize)?;
         let bytes = data.get(pos..end).ok_or("Truncated PDF stream")?;
         doc.get_object_mut(id)
             .and_then(Object::as_stream_mut)

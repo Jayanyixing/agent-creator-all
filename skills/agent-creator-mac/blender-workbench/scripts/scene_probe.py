@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import stat
 import sys
+import unicodedata
 import uuid
 
 import bpy
@@ -33,10 +34,19 @@ def checked_json(value):
     return json.dumps(value, indent=2, allow_nan=False)
 
 
+def _same_file(a: Path, b: Path) -> bool:
+    a, b = a.resolve(), b.resolve()
+    if a == b or (a.exists() and b.exists() and a.samefile(b)):
+        return True
+    if sys.platform == "darwin":
+        return unicodedata.normalize("NFC", str(a)).casefold() == unicodedata.normalize("NFC", str(b)).casefold()
+    return False
+
+
 def protect_source(*paths):
     if bpy.data.filepath:
-        source = Path(bpy.data.filepath).resolve()
-        if any(path.resolve() == source for path in paths):
+        source = Path(bpy.data.filepath)
+        if any(_same_file(path, source) for path in paths):
             raise ValueError("Probe output must not replace the source Blender file.")
 
 

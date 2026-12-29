@@ -710,6 +710,19 @@ def _in_blender(root):
     with check.assertRaisesRegex(ValueError, "distinct"):
         render(seq_blend, "-o", root / "bad_eye.png", "--eye", "1,2,3", "--target", "1,2,3", "--samples", 1, "--width", 32)
 
+    # R17: non-finite lighting/exposure CLI flags and --sun/--cameras JSON values must raise ValueError.
+    for bad_flag, bad_val in (("--exposure", "nan"), ("--exposure", "inf"), ("--sun-elevation", "nan"), ("--sky-strength", "-1"), ("--sky-strength", "nan")):
+        with check.assertRaises(ValueError):
+            render(seq_blend, "-o", root / "bad_lit.png", "--samples", 1, "--width", 32, bad_flag, bad_val)
+    bad_sun = root / "bad_sun.json"
+    bad_sun.write_text('{"sun_elevation_deg": Infinity, "sun_azimuth_deg": NaN}', encoding="utf-8")
+    with check.assertRaises(ValueError):
+        render(seq_blend, "-o", root / "bad_sun.png", "--sun", bad_sun, "--samples", 1, "--width", 32)
+    bad_cams = root / "bad_cams.json"
+    bad_cams.write_text('[{"name":"BadCam","eye":[NaN,0,0],"target":[0,0,0],"fov":35,"perspective":true}]', encoding="utf-8")
+    with check.assertRaises(ValueError):
+        render(seq_blend, "-o", root / "bad_cam.png", "--cameras", bad_cams, "--samples", 1, "--width", 32)
+
     print("HANDOFF_OK")
 
 

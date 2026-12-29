@@ -83,7 +83,8 @@ fn decode_dxf_bytes(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>, DxfLoadEr
         if code == b"2" && value.eq_ignore_ascii_case(b"HEADER") {
             header = true;
         } else if code == b"0"
-            && (value.eq_ignore_ascii_case(b"ENDSEC") || value.eq_ignore_ascii_case(b"EOF"))
+            && ((header && value.eq_ignore_ascii_case(b"ENDSEC"))
+                || value.eq_ignore_ascii_case(b"EOF"))
         {
             break;
         } else if code == b"9" && header {
@@ -696,16 +697,48 @@ fn parse_header(
             saw_endsec = true;
             break;
         }
+        if tag.code == 999 {
+            continue;
+        }
+        if tag.code == 0 {
+            push_error(
+                errors,
+                ParseErrorItem {
+                    handle: None,
+                    group_code: Some(0),
+                    line: tag.value_line,
+                    value: vt.to_string(),
+                    message: format!(
+                        "Unexpected record '{vt}' inside HEADER section at line {}",
+                        tag.value_line
+                    ),
+                },
+            );
+            continue;
+        }
         if tag.code == 9 {
             current_var = vt.to_ascii_uppercase();
             continue;
         }
+        if current_var.is_empty() {
+            push_error(
+                errors,
+                ParseErrorItem {
+                    handle: None,
+                    group_code: Some(tag.code),
+                    line: tag.value_line,
+                    value: vt.to_string(),
+                    message: format!(
+                        "Unexpected stray tag (group {}) before header variable at line {}",
+                        tag.code, tag.value_line
+                    ),
+                },
+            );
+            validate_tag(tag, "HEADER", None, errors);
+            continue;
+        }
 
-        let ctx = if current_var.is_empty() {
-            "HEADER"
-        } else {
-            current_var.as_str()
-        };
+        let ctx = current_var.as_str();
         validate_tag(tag, ctx, None, errors);
 
         match current_var.as_str() {
@@ -2433,9 +2466,24 @@ fn build_entity(etype: &str, rec: &[Tag<'_>], is_r12: bool) -> Entity {
             let mut text_fields = etype == "TEXT" || is_r12;
             let mut attribute_fields = false;
 
+            let mut appdata_depth = 0usize;
             for &tag in rec {
+                if tag.code == 1001 || (tag.code == 100 && tag.value.trim() == "AcDbXrecord") {
+                    break;
+                }
+                if tag.code == 102 {
+                    let vt = tag.value.trim();
+                    if vt.starts_with('{') {
+                        appdata_depth += 1;
+                    } else if vt == "}" {
+                        appdata_depth = appdata_depth.saturating_sub(1);
+                    }
+                    continue;
+                }
+                if appdata_depth > 0 {
+                    continue;
+                }
                 match tag.code {
-                    100 if is_attr && tag.value.trim() == "AcDbXrecord" => break,
                     // ATTRIB/ATTDEF reuse 71/72 after the AcDbText subclass for
                     // attribute type and record count, not text placement.
                     100 if is_attr => {
@@ -2536,8 +2584,25 @@ fn build_entity(etype: &str, rec: &[Tag<'_>], is_r12: bool) -> Entity {
                         .unwrap_or(body.len());
                     let multiple = body.get(end).is_some_and(|t| t.code == 101);
                     let body = &body[..end];
-                    let mut mtext = build_entity("MTEXT", body, is_r12);
-                    if body.iter().any(|t| t.code == 210) {
+                    let mut body_clean: Vec<Tag<'_>> = Vec::with_capacity(body.len());
+                    let mut bd = 0usize;
+                    for &t in body {
+                        if t.code == 102 {
+                            let vt = t.value.trim();
+                            if vt.starts_with('{') {
+                                bd += 1;
+                            } else if vt == "}" {
+                                bd = bd.saturating_sub(1);
+                            }
+                            continue;
+                        }
+                        if bd == 0 {
+                            body_clean.push(t);
+                        }
+                    }
+                    let parent_extrusion = common.extrusion;
+                    let mut mtext = build_entity("MTEXT", &body_clean, is_r12);
+                    if body_clean.iter().any(|t| t.code == 210) {
                         common.extrusion = mtext.common.extrusion;
                     }
                     if let EntityKind::MText {
@@ -2549,10 +2614,10 @@ fn build_entity(etype: &str, rec: &[Tag<'_>], is_r12: bool) -> Entity {
                         ..
                     } = &mut mtext.kind
                     {
-                        if !body.iter().any(|t| t.code == 10) {
-                            *pos = Transform2D::ocs_to_wcs(insert, common.extrusion);
+                        if !body_clean.iter().any(|t| t.code == 10) {
+                            *pos = Transform2D::ocs_to_wcs(insert, parent_extrusion);
                         }
-                        if !body.iter().any(|t| t.code == 40) {
+                        if !body_clean.iter().any(|t| t.code == 40) {
                             *h = height;
                         }
                         *note = if marker.code == 101
@@ -2561,12 +2626,12 @@ fn build_entity(etype: &str, rec: &[Tag<'_>], is_r12: bool) -> Entity {
                             Some("unknown embedded attribute format")
                         } else if multiple {
                             Some("multiple embedded attribute objects, only the first rendered")
-                        } else if !body.iter().any(|t| t.code == 1)
+                        } else if !body_clean.iter().any(|t| t.code == 1)
                             || (content.is_empty() && !text.is_empty())
                         {
                             Some("incomplete embedded MTEXT attribute data")
                         } else if !(1..=9).contains(attachment)
-                            || body.iter().any(|t| match t.code {
+                            || body_clean.iter().any(|t| match t.code {
                                 72 => !matches!(try_i32(t.value), Some(1 | 5)),
                                 75 => try_i32(t.value) != Some(0),
                                 _ => false,

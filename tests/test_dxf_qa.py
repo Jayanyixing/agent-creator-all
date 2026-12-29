@@ -612,6 +612,50 @@ class NativeDxfQaTest(unittest.TestCase):
                 self.cli("pending", "check", big_int_dxf, "--rules", big_line_rules)
                 self.cli("passed", "check", big_line_dxf, "--rules", big_line_rules)
 
+        # R17: stray non-numeric tags in HEADER/TABLES/BLOCKS/ENTITIES/OBJECTS rejected in Rust & Python,
+        # 1e200 length/dimension & 1e200/0 extrusion never raise ZeroDivisionError, lowercase HEADER & i64 flags match.
+        base_r2013 = (
+            "  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1027\n  9\n$INSUNITS\n 70\n4\n  0\nENDSEC\n"
+            "  0\nSECTION\n  2\nTABLES\n  0\nENDSEC\n"
+            "  0\nSECTION\n  2\nBLOCKS\n  0\nENDSEC\n"
+            "  0\nSECTION\n  2\nENTITIES\n  0\nLINE\n  5\n30\n  8\n0\n 10\n0\n 20\n0\n 11\n10\n 21\n0\n  0\nENDSEC\n"
+            "  0\nSECTION\n  2\nOBJECTS\n  0\nENDSEC\n  0\nEOF\n"
+        )
+        cnt_rules = self.root / "cnt1.json"
+        cnt_rules.write_text(json.dumps({"units": 4, "checks": [{"kind": "count", "type": "LINE", "layer": "0", "expected": 1}]}), encoding="utf-8")
+        for sec in ("HEADER", "TABLES", "BLOCKS", "ENTITIES", "OBJECTS"):
+            bad_s = self.root / f"stray_{sec}.dxf"
+            bad_s.write_text(base_r2013.replace(f"  2\n{sec}\n", f"  2\n{sec}\n  8\nJUNK\n", 1), encoding="utf-8")
+            for disable in ("0", "1"):
+                with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                    self.cli("pending", "check", bad_s, "--rules", cnt_rules)
+
+        # Lowercase 2\nheader + $insunits + i64 flag 70=3000000001 + 1e200 length/dimension/extrusion parity
+        parity_dxf = self.root / "r17_parity.dxf"
+        parity_dxf.write_text(
+            "  0\nSECTION\n  2\nheader\n  9\n$acadver\n  1\nAC1027\n  9\n$insunits\n 70\n4\n  0\nENDSEC\n"
+            "  0\nSECTION\n  2\nENTITIES\n"
+            "  0\nLINE\n  5\n30\n  8\n0\n 10\n0\n 20\n0\n 11\n1e200\n 21\n0\n"
+            "  0\nLWPOLYLINE\n  5\n31\n100\nAcDbEntity\n  8\n0\n100\nAcDbPolyline\n 90\n3\n 70\n3000000001\n 10\n0\n 20\n0\n 10\n10\n 20\n0\n 10\n10\n 20\n10\n"
+            "  0\nDIMENSION\n  5\n35\n100\nAcDbEntity\n  8\n0\n100\nAcDbDimension\n 70\n32\n100\nAcDbAlignedDimension\n 13\n0\n 23\n0\n 33\n0\n 14\n1e200\n 24\n0\n 34\n0\n 50\n0\n 210\n0\n 220\n0\n 230\n1e200\n"
+            "  0\nDIMENSION\n  5\n36\n100\nAcDbEntity\n  8\n0\n100\nAcDbDimension\n 70\n32\n100\nAcDbAlignedDimension\n 13\n0\n 23\n0\n 33\n0\n 14\n3000\n 24\n0\n 34\n0\n 50\n0\n 210\n0\n 220\n0\n 230\n0\n"
+            "  0\nENDSEC\n  0\nEOF\n",
+            encoding="utf-8",
+        )
+        parity_rules = self.root / "r17_parity.json"
+        parity_rules.write_text(json.dumps({
+            "units": 4,
+            "checks": [
+                {"kind": "length", "handle": "30", "expected": 1e200, "tolerance": 1e195},
+                {"kind": "closed", "handle": "31", "expected": True},
+                {"kind": "dimension", "handle": "35", "expected": 1e200, "tolerance": 1e195},
+                {"kind": "dimension", "handle": "36", "expected": 3000.0, "tolerance": 1.0},
+            ],
+        }), encoding="utf-8")
+        for disable in ("0", "1"):
+            with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                self.cli("passed", "check", parity_dxf, "--rules", parity_rules)
+
         for disable in ("0", "1"):
             with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
                 self.cli("pending", "check", f"{gb_dxf}/", "--rules", gb_rules)

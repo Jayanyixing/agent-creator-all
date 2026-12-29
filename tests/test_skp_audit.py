@@ -369,6 +369,35 @@ class SkpAuditTest(unittest.TestCase):
                 self.assertEqual(p_tr.returncode, 1, (force_py, p_tr.stdout, p_tr.stderr))
                 self.assertFalse(json.loads(p_tr.stdout)["ok"])
 
+            # R17: --extract-thumbnail ~/thumb.png expands ~ in BOTH Rust and Python modes,
+            # and a corrupt CRC32 on an ancillary PNG chunk (tEXt) fails in BOTH Rust and Python.
+            valid_png = _make_valid_png()
+            iend_pos = valid_png.rfind(b"\x00\x00\x00\x00IEND")
+            bad_text_chunk = _png_chunk(b"tEXt", b"Key\x00Val")
+            bad_text_chunk = bad_text_chunk[:-4] + bytes(b ^ 0xFF for b in bad_text_chunk[-4:])
+            bad_crc_skp = root / "bad_text_crc.skp"
+            _make_v2021_skp(bad_crc_skp, "26.0.428", thumb_bytes=valid_png[:iend_pos] + bad_text_chunk + valid_png[iend_pos:])
+            for force_py in ("1", "0"):
+                fake_home = root / f"home_{force_py}"
+                fake_cwd = root / f"cwd_{force_py}"
+                fake_home.mkdir()
+                fake_cwd.mkdir()
+                env = dict(os.environ, HOME=str(fake_home), SKP_AUDIT_FORCE_PYTHON=force_py)
+                p_tilde = subprocess.run(
+                    [sys.executable, str(SCRIPT), str(skp), "--min-bytes", "64", "--extract-thumbnail", "~/thumb.png"],
+                    cwd=fake_cwd, env=env, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(p_tilde.returncode, 0, (force_py, p_tilde.stdout, p_tilde.stderr))
+                self.assertTrue((fake_home / "thumb.png").is_file(), (force_py, list(fake_cwd.iterdir())))
+                self.assertFalse((fake_cwd / "~").exists())
+
+                p_crc = subprocess.run(
+                    [sys.executable, str(SCRIPT), str(bad_crc_skp), "--min-bytes", "64", "--require-thumbnail"],
+                    env=env, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(p_crc.returncode, 1, (force_py, p_crc.stdout, p_crc.stderr))
+                self.assertFalse(json.loads(p_crc.stdout)["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

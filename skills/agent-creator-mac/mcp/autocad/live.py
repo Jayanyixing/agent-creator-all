@@ -567,13 +567,13 @@ def snapshot(
             data = frame.read_bytes() if frame.is_file() else b""
             if proc.returncode or not data.startswith(b"\x89PNG\r\n\x1a\n"):
                 return {"ok": False, "error": f"Window capture failed: {proc.stderr.strip()}"}
-            accore.atomic_write_bytes(out_path, data)
+            saved_path = accore.atomic_write_bytes(out_path, data)
         return {
             "ok": True,
             "mode": "window",
             "window_id": wid,
-            "path": out_path,
-            "bytes": Path(out_path).stat().st_size,
+            "path": saved_path,
+            "bytes": Path(saved_path).stat().st_size,
         }
 
     if mode_norm == "dxf_preview":

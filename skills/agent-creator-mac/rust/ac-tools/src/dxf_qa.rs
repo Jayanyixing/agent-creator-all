@@ -106,14 +106,14 @@ impl DxfEntity {
         Ok(Some(v))
     }
 
-    fn i32_group(&self, code: i32) -> Result<Option<i32>, String> {
+    fn i64_group(&self, code: i32) -> Result<Option<i64>, String> {
         let Some(tag) = self.body_tags().into_iter().find(|t| t.code == code) else {
             return Ok(None);
         };
         let v = tag
             .value
             .trim()
-            .parse::<i32>()
+            .parse::<i64>()
             .map_err(|_| self.format_invalid_numeric("integer", tag))?;
         Ok(Some(v))
     }
@@ -273,8 +273,8 @@ fn normalize_tag(t: &RawTag) -> NormTag {
 #[derive(Debug, Clone)]
 struct DimStyle {
     dimlfac: f64,
-    dimalt: i32,
-    dimlunit: i32,
+    dimalt: i64,
+    dimlunit: i64,
 }
 
 impl Default for DimStyle {
@@ -627,6 +627,11 @@ fn split_into_entities(slice: &[RawTag]) -> Result<Vec<DxfEntity>, String> {
             });
         } else if let Some(ent) = cur.as_mut() {
             ent.tags.push(tag.clone());
+        } else if tag.code != 999 {
+            return Err(format!(
+                "Malformed DXF: unexpected stray tag (group {}) outside record at line {}",
+                tag.code, tag.code_line
+            ));
         }
     }
     if let Some(ent) = cur {
@@ -638,7 +643,7 @@ fn split_into_entities(slice: &[RawTag]) -> Result<Vec<DxfEntity>, String> {
     let mut iter = raw_entities.into_iter().peekable();
     while let Some(mut ent) = iter.next() {
         let expects_sub = ent.dxftype == "POLYLINE"
-            || (ent.dxftype == "INSERT" && ent.i32_group(66)?.unwrap_or(0) != 0);
+            || (ent.dxftype == "INSERT" && ent.i64_group(66)?.unwrap_or(0) != 0);
         if expects_sub {
             let allowed_sub = if ent.dxftype == "POLYLINE" {
                 "VERTEX"
@@ -784,11 +789,21 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
 
         match sec_name.as_str() {
             "HEADER" => {
-                let mut cur_var: Option<&str> = None;
+                let mut cur_var: Option<String> = None;
                 for t in body {
+                    if t.code == 999 {
+                        continue;
+                    }
+                    if t.code == 0 {
+                        return Err(format!(
+                            "Malformed DXF: unexpected record '{}' inside HEADER section at line {}",
+                            t.value.trim(),
+                            t.code_line
+                        ));
+                    }
                     if t.code == 9 {
-                        cur_var = Some(t.value.trim());
-                    } else if let Some(var) = cur_var {
+                        cur_var = Some(t.value.trim().to_ascii_uppercase());
+                    } else if let Some(var) = cur_var.as_deref() {
                         match (var, t.code) {
                             ("$ACADVER", 1) => acadver = t.value.trim().to_string(),
                             ("$INSUNITS", 70) => {
@@ -805,6 +820,11 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
                             }
                             _ => {}
                         }
+                    } else {
+                        return Err(format!(
+                            "Malformed DXF: unexpected stray tag (group {}) before header variable at line {}",
+                            t.code, t.code_line
+                        ));
                     }
                 }
             }
@@ -853,21 +873,21 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
                             ));
                         }
                         if table_name == "DIMSTYLE" {
-                            let entries = split_into_entities(&body[j + 1..tend])?;
+                            let entries = split_into_entities(&body[j..tend])?;
                             for ent in entries {
                                 if ent.dxftype == "DIMSTYLE" {
                                     if let Some(name) = ent.str_group(2) {
                                         let ds = DimStyle {
                                             dimlfac: ent.f64_group(144)?.unwrap_or(1.0),
-                                            dimalt: ent.i32_group(170)?.unwrap_or(0),
-                                            dimlunit: ent.i32_group(277)?.unwrap_or(2),
+                                            dimalt: ent.i64_group(170)?.unwrap_or(0),
+                                            dimlunit: ent.i64_group(277)?.unwrap_or(2),
                                         };
                                         dimstyles.insert(name.to_uppercase(), ds);
                                     }
                                 }
                             }
                         } else if table_name == "BLOCK_RECORD" {
-                            let entries = split_into_entities(&body[j + 1..tend])?;
+                            let entries = split_into_entities(&body[j..tend])?;
                             for ent in entries {
                                 if ent.dxftype == "BLOCK_RECORD" {
                                     if let (Some(h), Some(name)) =
@@ -889,7 +909,10 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
                             body[j].code_line
                         ));
                     } else {
-                        j += 1;
+                        return Err(format!(
+                            "Malformed DXF: unexpected stray tag (group {}) outside TABLE in TABLES section at line {}",
+                            body[j].code, body[j].code_line
+                        ));
                     }
                 }
             }
@@ -960,6 +983,9 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
                     }
                 }
             }
+            "OBJECTS" => {
+                let _ = split_into_entities(body)?;
+            }
             _ => {}
         }
 
@@ -977,7 +1003,7 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
 
     // Place ENTITIES into their owning layout block (*Model_Space / *Paper_Space*).
     for ent in loose_entities {
-        let is_paperspace = ent.i32_group(67)?.unwrap_or(0) == 1;
+        let is_paperspace = ent.i64_group(67)?.unwrap_or(0) == 1;
         let owner_block = ent
             .str_group(330)
             .and_then(|h| block_record_names.get(&h.trim().to_ascii_uppercase()))
@@ -1438,7 +1464,7 @@ fn linear_dimension(
     entity: &DxfEntity,
     tolerance: f64,
 ) -> Result<(f64, bool), String> {
-    let dimtype = entity.i32_group(70)?.unwrap_or(0) & 15;
+    let dimtype = entity.i64_group(70)?.unwrap_or(0) & 15;
     if dimtype != 0 && dimtype != 1 {
         return Err("Only rotated and aligned model-space DIMENSION supported".to_string());
     }
@@ -1468,14 +1494,14 @@ fn linear_dimension(
         style.dimalt = tag
             .value
             .trim()
-            .parse::<i32>()
+            .parse::<i64>()
             .map_err(|_| entity.format_invalid_numeric("integer", tag))?;
     }
     if let Some(tag) = overrides.get(&277) {
         style.dimlunit = tag
             .value
             .trim()
-            .parse::<i32>()
+            .parse::<i64>()
             .map_err(|_| entity.format_invalid_numeric("integer", tag))?;
     }
 
@@ -1764,7 +1790,7 @@ fn run_rules(doc: &DxfDoc, contract: &Value, findings: &mut Vec<Value>) -> Resul
                         continue;
                     }
                 },
-                ("closed", "LWPOLYLINE" | "POLYLINE") => match entity.i32_group(70) {
+                ("closed", "LWPOLYLINE" | "POLYLINE") => match entity.i64_group(70) {
                     Ok(flags) => {
                         let actual = (flags.unwrap_or(0) & 1) != 0;
                         (Value::Bool(actual), actual == exp_bool)

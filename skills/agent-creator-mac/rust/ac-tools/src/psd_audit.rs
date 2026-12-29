@@ -1043,7 +1043,9 @@ fn validate_image_data_section<R: Read + Seek>(
     Ok(())
 }
 
-fn build_layer_tree(records: Vec<RawLayerRecord>) -> Vec<LayerNode> {
+const MAX_GROUP_DEPTH: usize = 128;
+
+fn build_layer_tree(records: Vec<RawLayerRecord>) -> Result<Vec<LayerNode>, String> {
     // Match psd-tools PSDImage._unmatched_dividers
     let mut opened: Vec<usize> = Vec::new();
     let mut unmatched: HashSet<usize> = HashSet::new();
@@ -1074,6 +1076,9 @@ fn build_layer_tree(records: Vec<RawLayerRecord>) -> Vec<LayerNode> {
 
         match divider {
             Some(3) => {
+                if group_stack.len() >= MAX_GROUP_DEPTH {
+                    return Err(format!("PSD 图层组嵌套过深（超过 {MAX_GROUP_DEPTH} 层）"));
+                }
                 group_stack.push(Vec::new());
             }
             Some(1 | 2) => {
@@ -1145,7 +1150,7 @@ fn build_layer_tree(records: Vec<RawLayerRecord>) -> Vec<LayerNode> {
         }
     }
 
-    root_layers
+    Ok(root_layers)
 }
 
 fn open_regular(path: &Path) -> Result<File, String> {
@@ -1314,7 +1319,7 @@ fn parse_psd(path: &Path) -> Result<ParsedPsd, String> {
     };
     validate_image_data_section(&mut r, &header_meta, section_end, file_len)?;
 
-    let layers = build_layer_tree(raw_records);
+    let layers = build_layer_tree(raw_records)?;
 
     Ok(ParsedPsd {
         width,

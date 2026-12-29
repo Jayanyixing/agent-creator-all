@@ -645,3 +645,37 @@ print("WEBWALK_BAKE done")
         reps_p = [json.loads(line) for line in p_proto.stdout.splitlines() if line.strip()]
         self.assertEqual([r["error"]["code"] for r in reps_p], [-32700, -32600], reps_p)
         self.assertTrue(all(r["id"] is None for r in reps_p), reps_p)
+
+        # R17: POSIX symlink '..' semantics (<symlink_dir>/.. resolves to real_parent, NOT holder),
+        # <regular_file>/.. fails ENOTDIR, CLI rejects blank/0/invalid-type, and capture_views validates nested views[].
+        sym_root = self.home / "sym_posix_r17"
+        real_parent = sym_root / "real_parent"
+        real_sub = real_parent / "real_target" / "real_sub"
+        holder = sym_root / "holder"
+        real_sub.mkdir(parents=True)
+        holder.mkdir(parents=True)
+        (holder / "regular.txt").write_text("file", encoding="utf-8")
+        sym_dir = holder / "symlink_dir"
+        sym_dir.symlink_to(real_parent / "real_target")
+        self.calls.clear()
+        self.call("export_web_walk", error=True, folder=str(holder / "regular.txt" / ".."), overwrite=True)
+        self.call("capture_views", error=True, views=[{"entity_ids": [1], "fov": 0, "margin": -1}])
+        self.call("capture_views", error=True, views=[{"entity_ids": [1], "direction": [0, 0, 0]}])
+        self.assertEqual(self.calls, [], f"R17 invalid preflights must block before bridge: {self.calls}")
+        # Verify normalize_dir_target resolves <symlink_dir>/.. and <symlink_dir>/real_sub/../.. to real_parent
+        # (and rejects <regular.txt>/..): place an existing file in real_parent to trigger overwrite=false collision!
+        (real_parent / "index.html").write_text("REAL_PARENT_GUARD", encoding="utf-8")
+        for sym_parent_expr in (str(sym_dir / ".."), str(sym_dir / "real_sub" / ".." / "..")):
+            self.call("export_web_walk", error=True, folder=sym_parent_expr, overwrite=False)
+        self.assertEqual((real_parent / "index.html").read_text(encoding="utf-8"), "REAL_PARENT_GUARD")
+        self.assertFalse((holder / "index.html").exists())
+        for bad_cli in (
+            ["export-obj", str(skp_tmp), "--folder", "   "],
+            ["find", str(skp_tmp), "--limit", "0"],
+            ["find", str(skp_tmp), "--type", "InvalidType"],
+            ["hierarchy", str(skp_tmp), "--max-depth", "0"],
+            ["hierarchy", str(skp_tmp), "--max-nodes", "0"],
+            ["tags", str(skp_tmp), "--limit", "0"],
+        ):
+            p_bc = subprocess.run([str(self.binary), *bad_cli], capture_output=True, text=True, timeout=10)
+            self.assertEqual(p_bc.returncode, 2, (bad_cli, p_bc.stdout, p_bc.stderr))

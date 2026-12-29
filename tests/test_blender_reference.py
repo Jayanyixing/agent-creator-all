@@ -376,6 +376,23 @@ def _in_blender(root):
     finally:
         sys.argv = old_argv
 
+    # 6. R17: protect_source() must refuse APFS case-alias overwrite of the source .blend.
+    case_dir = root / "LowerCaseDir"
+    case_dir.mkdir()
+    alias_blend = case_dir / "SCENE-PROBE.JSON"
+    bpy.ops.wm.save_as_mainfile(filepath=str(alias_blend))
+    alias_orig = alias_blend.read_bytes()
+    with check.assertRaisesRegex(ValueError, "source Blender file"):
+        probe["run"](dict(out=root / "lowercasedir", overwrite=True, render=False))
+    check.assertEqual(alias_blend.read_bytes(), alias_orig)
+
+    # 7. R17: check_dimensions.py must fail fast on FIFO inputs with rc=2 JSON.
+    dim_fifo = root / "dim.fifo"
+    os.mkfifo(dim_fifo)
+    p_dim = subprocess.run([sys.executable, str(DIMENSIONS), str(dim_fifo), str(dim_fifo)], capture_output=True, text=True, timeout=5)
+    check.assertEqual(p_dim.returncode, 2, p_dim.stdout + p_dim.stderr)
+    check.assertFalse(json.loads(p_dim.stderr)["ok"])
+
     print("PROBE_OK")
 
 

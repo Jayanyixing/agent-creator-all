@@ -316,6 +316,90 @@ fn safe_outer_clip(clip: ClipRect) -> ClipRect {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn emit_polyline_with_prescale<F>(
+    raw_len: usize,
+    closed: bool,
+    mapped: Vec<Point2>,
+    all_raw_finite: bool,
+    mag: f64,
+    color: [u8; 3],
+    lw_mm: f32,
+    target: &mut PrimTarget<'_>,
+    ent: &Entity,
+    expansion: &mut Expansion,
+    mut map_scaled: F,
+) where
+    F: FnMut(f64, usize) -> Point2,
+{
+    if raw_len < 2 {
+        return;
+    }
+    if mapped.len() == raw_len && mapped.iter().all(|p| p.is_finite()) {
+        target.push_polyline(PolylinePrim {
+            points: mapped,
+            closed,
+            color,
+            lineweight_mm: lw_mm,
+        });
+        return;
+    }
+    if all_raw_finite {
+        if let Some(clip) = target.clip_cull {
+            let inv = 1.0 / (mag.max(1.0) * 4.0);
+            if inv.is_finite() && inv > 0.0 {
+                let mut spts = Vec::with_capacity(raw_len);
+                let mut ok = true;
+                for idx in 0..raw_len {
+                    let p = map_scaled(inv, idx);
+                    if !p.is_finite() {
+                        ok = false;
+                        break;
+                    }
+                    spts.push(p);
+                }
+                if ok && spts.len() >= 2 {
+                    let outer = safe_outer_clip(clip);
+                    let s_outer = ClipRect {
+                        min_x: outer.min_x * inv,
+                        max_x: outer.max_x * inv,
+                        min_y: outer.min_y * inv,
+                        max_y: outer.max_y * inv,
+                    };
+                    let inv_back = 1.0 / inv;
+                    let n = spts.len();
+                    for i in 0..(n - 1 + usize::from(closed)) {
+                        if let Some([c0, c1]) = s_outer.trim_segment(spts[i], spts[(i + 1) % n]) {
+                            let q0 = Point2::new(c0.x * inv_back, c0.y * inv_back);
+                            let q1 = Point2::new(c1.x * inv_back, c1.y * inv_back);
+                            if q0.is_finite() && q1.is_finite() {
+                                target.push_polyline(PolylinePrim {
+                                    points: vec![q0, q1],
+                                    closed: false,
+                                    color,
+                                    lineweight_mm: lw_mm,
+                                });
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        expansion.partial(ent, "coordinates overflowed f64 projection");
+        return;
+    }
+    let finite: Vec<Point2> = mapped.into_iter().filter(|p| p.is_finite()).collect();
+    if finite.len() >= 2 {
+        target.push_polyline(PolylinePrim {
+            points: finite,
+            closed,
+            color,
+            lineweight_mm: lw_mm,
+        });
+    }
+}
+
 fn prescale_and_clip_polygon<F>(
     raw_len: usize,
     clip: ClipRect,
@@ -544,11 +628,18 @@ pub fn compute_viewport_projection(vp: &ViewportData) -> Result<(Transform2D, Po
     let dx = vp.view_direction.x;
     let dy = vp.view_direction.y;
     let dz = vp.view_direction.z;
-    let dlen = (dx * dx + dy * dy + dz * dz).sqrt();
+    let dm = dx.abs().max(dy.abs()).max(dz.abs());
+    if !dm.is_finite() || dm == 0.0 {
+        return Err("degenerate zero view_direction vector".to_string());
+    }
+    let sx = dx / dm;
+    let sy = dy / dm;
+    let sz = dz / dm;
+    let dlen = (sx * sx + sy * sy + sz * sz).sqrt();
     if !dlen.is_finite() || dlen < 1e-12 {
         return Err("degenerate zero view_direction vector".to_string());
     }
-    let z_axis = [dx / dlen, dy / dlen, dz / dlen];
+    let z_axis = [sx / dlen, sy / dlen, sz / dlen];
 
     let (x0, y0) =
         if (z_axis[2] - 1.0).abs() < 1e-9 && z_axis[0].abs() < 1e-9 && z_axis[1].abs() < 1e-9 {
@@ -1005,18 +1096,76 @@ fn emit_entity(
         EntityKind::Circle { center, radius } => {
             if *radius > 0.0 && radius.is_finite() {
                 let plane = ocs_tf.at_height(ocs_z, center.z);
-                let pts: Vec<Point2> = tessellate_circle(center.xy(), *radius, 48)
-                    .into_iter()
-                    .map(|p| plane.apply(p))
-                    .filter(|p| p.is_finite())
-                    .collect();
-                if pts.len() >= 2 {
-                    target.push_polyline(PolylinePrim {
-                        points: pts,
-                        closed: true,
+                let raw = tessellate_circle(center.xy(), *radius, 48);
+                let all_raw_finite = raw.iter().all(|p| p.is_finite()) && center.is_finite();
+                let mapped: Vec<Point2> = raw.iter().map(|&p| plane.apply(p)).collect();
+                if all_raw_finite && !raw.is_empty() {
+                    emit_polyline_with_prescale(
+                        raw.len(),
+                        true,
+                        mapped,
+                        true,
+                        plane.scale_approx(),
                         color,
-                        lineweight_mm: lw_mm,
-                    });
+                        lw_mm,
+                        target,
+                        ent,
+                        expansion,
+                        |inv, idx| {
+                            let sp = Transform2D {
+                                a: plane.a * inv,
+                                b: plane.b * inv,
+                                c: plane.c * inv,
+                                d: plane.d * inv,
+                                tx: plane.tx * inv,
+                                ty: plane.ty * inv,
+                            };
+                            sp.apply(raw[idx])
+                        },
+                    );
+                } else if center.is_finite() {
+                    // center + radius overflowed f64 during tessellation; scale in OCS first.
+                    let inv = 0.25;
+                    let sraw = tessellate_circle(
+                        Point2::new(center.x * inv, center.y * inv),
+                        radius * inv,
+                        48,
+                    );
+                    if !sraw.is_empty() && sraw.iter().all(|p| p.is_finite()) {
+                        let s_plane = Transform2D {
+                            a: plane.a * (1.0 / inv),
+                            b: plane.b * (1.0 / inv),
+                            c: plane.c * (1.0 / inv),
+                            d: plane.d * (1.0 / inv),
+                            tx: plane.tx,
+                            ty: plane.ty,
+                        };
+                        emit_polyline_with_prescale(
+                            sraw.len(),
+                            true,
+                            vec![Point2::new(f64::INFINITY, f64::INFINITY)],
+                            true,
+                            s_plane.scale_approx(),
+                            color,
+                            lw_mm,
+                            target,
+                            ent,
+                            expansion,
+                            |inv2, idx| {
+                                let sp = Transform2D {
+                                    a: s_plane.a * inv2,
+                                    b: s_plane.b * inv2,
+                                    c: s_plane.c * inv2,
+                                    d: s_plane.d * inv2,
+                                    tx: s_plane.tx * inv2,
+                                    ty: s_plane.ty * inv2,
+                                };
+                                sp.apply(sraw[idx])
+                            },
+                        );
+                    } else {
+                        expansion.partial(ent, "circle coordinates overflowed f64 projection");
+                    }
                 }
             }
         }
@@ -1028,19 +1177,77 @@ fn emit_entity(
         } => {
             if *radius > 0.0 && radius.is_finite() {
                 let plane = ocs_tf.at_height(ocs_z, center.z);
-                let pts: Vec<Point2> =
-                    tessellate_arc(center.xy(), *radius, *start_deg, *end_deg, true)
-                        .into_iter()
-                        .map(|p| plane.apply(p))
-                        .filter(|p| p.is_finite())
-                        .collect();
-                if pts.len() >= 2 {
-                    target.push_polyline(PolylinePrim {
-                        points: pts,
-                        closed: false,
+                let raw = tessellate_arc(center.xy(), *radius, *start_deg, *end_deg, true);
+                let all_raw_finite = raw.iter().all(|p| p.is_finite()) && center.is_finite();
+                let mapped: Vec<Point2> = raw.iter().map(|&p| plane.apply(p)).collect();
+                if all_raw_finite && !raw.is_empty() {
+                    emit_polyline_with_prescale(
+                        raw.len(),
+                        false,
+                        mapped,
+                        true,
+                        plane.scale_approx(),
                         color,
-                        lineweight_mm: lw_mm,
-                    });
+                        lw_mm,
+                        target,
+                        ent,
+                        expansion,
+                        |inv, idx| {
+                            let sp = Transform2D {
+                                a: plane.a * inv,
+                                b: plane.b * inv,
+                                c: plane.c * inv,
+                                d: plane.d * inv,
+                                tx: plane.tx * inv,
+                                ty: plane.ty * inv,
+                            };
+                            sp.apply(raw[idx])
+                        },
+                    );
+                } else if center.is_finite() {
+                    let inv = 0.25;
+                    let sraw = tessellate_arc(
+                        Point2::new(center.x * inv, center.y * inv),
+                        radius * inv,
+                        *start_deg,
+                        *end_deg,
+                        true,
+                    );
+                    if !sraw.is_empty() && sraw.iter().all(|p| p.is_finite()) {
+                        let s_plane = Transform2D {
+                            a: plane.a * (1.0 / inv),
+                            b: plane.b * (1.0 / inv),
+                            c: plane.c * (1.0 / inv),
+                            d: plane.d * (1.0 / inv),
+                            tx: plane.tx,
+                            ty: plane.ty,
+                        };
+                        emit_polyline_with_prescale(
+                            sraw.len(),
+                            false,
+                            vec![Point2::new(f64::INFINITY, f64::INFINITY)],
+                            true,
+                            s_plane.scale_approx(),
+                            color,
+                            lw_mm,
+                            target,
+                            ent,
+                            expansion,
+                            |inv2, idx| {
+                                let sp = Transform2D {
+                                    a: s_plane.a * inv2,
+                                    b: s_plane.b * inv2,
+                                    c: s_plane.c * inv2,
+                                    d: s_plane.d * inv2,
+                                    tx: s_plane.tx * inv2,
+                                    ty: s_plane.ty * inv2,
+                                };
+                                sp.apply(sraw[idx])
+                            },
+                        );
+                    } else {
+                        expansion.partial(ent, "arc coordinates overflowed f64 projection");
+                    }
                 }
             }
         }
@@ -1067,19 +1274,31 @@ fn emit_entity(
                 );
             }
             let plane = ocs_tf.at_height(ocs_z, *elevation);
-            let pts: Vec<Point2> = local
-                .into_iter()
-                .map(|p| plane.apply(p))
-                .filter(|p| p.is_finite())
-                .collect();
-            if pts.len() >= 2 {
-                target.push_polyline(PolylinePrim {
-                    points: pts,
-                    closed: *closed,
-                    color,
-                    lineweight_mm: lw_mm,
-                });
-            }
+            let all_raw_finite = local.iter().all(|p| p.is_finite());
+            let mapped: Vec<Point2> = local.iter().map(|&p| plane.apply(p)).collect();
+            emit_polyline_with_prescale(
+                local.len(),
+                *closed,
+                mapped,
+                all_raw_finite,
+                plane.scale_approx(),
+                color,
+                lw_mm,
+                target,
+                ent,
+                expansion,
+                |inv, idx| {
+                    let sp = Transform2D {
+                        a: plane.a * inv,
+                        b: plane.b * inv,
+                        c: plane.c * inv,
+                        d: plane.d * inv,
+                        tx: plane.tx * inv,
+                        ty: plane.ty * inv,
+                    };
+                    sp.apply(local[idx])
+                },
+            );
         }
         EntityKind::Polyline {
             vertices,
@@ -1150,15 +1369,36 @@ fn emit_entity(
             }
             let n = vertices.len();
             let seg_count = if *closed { n } else { n - 1 };
-            let pts: Vec<Point2> = if *is_3d {
-                let mut out = Vec::with_capacity(n + 1);
-                for (p, _) in vertices {
-                    let q = apply_pt3(xform, z_vec, *p);
-                    if q.is_finite() {
-                        out.push(q);
-                    }
-                }
-                out
+            if *is_3d {
+                let all_raw_finite = vertices.iter().all(|(p, _)| p.is_finite());
+                let mapped: Vec<Point2> = vertices
+                    .iter()
+                    .map(|(p, _)| apply_pt3(xform, z_vec, *p))
+                    .collect();
+                emit_polyline_with_prescale(
+                    vertices.len(),
+                    *closed,
+                    mapped,
+                    all_raw_finite,
+                    xform.scale_approx(),
+                    color,
+                    lw_mm,
+                    target,
+                    ent,
+                    expansion,
+                    |inv, idx| {
+                        let sxf = Transform2D {
+                            a: xform.a * inv,
+                            b: xform.b * inv,
+                            c: xform.c * inv,
+                            d: xform.d * inv,
+                            tx: xform.tx * inv,
+                            ty: xform.ty * inv,
+                        };
+                        let sz = Point2::new(z_vec.x * inv, z_vec.y * inv);
+                        apply_pt3(sxf, sz, vertices[idx].0)
+                    },
+                );
             } else {
                 let mut local = Vec::with_capacity(n * 2);
                 local.push(vertices[0].0.xy());
@@ -1168,19 +1408,31 @@ fn emit_entity(
                     tessellate_bulge_segment(p1.xy(), p2.xy(), b1, &mut local);
                 }
                 let plane = ocs_tf.at_height(ocs_z, elevation.unwrap_or(vertices[0].0.z));
-                local
-                    .into_iter()
-                    .map(|p| plane.apply(p))
-                    .filter(|p| p.is_finite())
-                    .collect()
-            };
-            if pts.len() >= 2 {
-                target.push_polyline(PolylinePrim {
-                    points: pts,
-                    closed: *closed,
+                let all_raw_finite = local.iter().all(|p| p.is_finite());
+                let mapped: Vec<Point2> = local.iter().map(|&p| plane.apply(p)).collect();
+                emit_polyline_with_prescale(
+                    local.len(),
+                    *closed,
+                    mapped,
+                    all_raw_finite,
+                    plane.scale_approx(),
                     color,
-                    lineweight_mm: lw_mm,
-                });
+                    lw_mm,
+                    target,
+                    ent,
+                    expansion,
+                    |inv, idx| {
+                        let sp = Transform2D {
+                            a: plane.a * inv,
+                            b: plane.b * inv,
+                            c: plane.c * inv,
+                            d: plane.d * inv,
+                            tx: plane.tx * inv,
+                            ty: plane.ty * inv,
+                        };
+                        sp.apply(local[idx])
+                    },
+                );
             }
         }
         EntityKind::Ellipse {
@@ -1194,26 +1446,96 @@ fn emit_entity(
             let c = xform.project_point(z_vec, *center);
             plane.tx = c.x;
             plane.ty = c.y;
-            let pts: Vec<Point2> = tessellate_ellipse(
-                Point2::new(0.0, 0.0),
-                Point2::new(major.x.hypot(major.y).hypot(major.z), 0.0),
-                *ratio,
-                *start_param,
-                *end_param,
-                true,
-            )
-            .into_iter()
-            .map(|p| plane.apply(p))
-            .filter(|p| p.is_finite())
-            .collect();
-            if pts.len() >= 2 {
-                let is_full = (end_param - start_param).abs() >= std::f64::consts::TAU - 1e-4;
-                target.push_polyline(PolylinePrim {
-                    points: pts,
-                    closed: is_full,
+            let major_len = major.x.hypot(major.y).hypot(major.z);
+            let is_full = (end_param - start_param).abs() >= std::f64::consts::TAU - 1e-4;
+            let minor_len = major_len * ratio.abs();
+            if major_len.is_finite() && minor_len.is_finite() && c.is_finite() {
+                let raw = tessellate_ellipse(
+                    Point2::new(0.0, 0.0),
+                    Point2::new(major_len, 0.0),
+                    *ratio,
+                    *start_param,
+                    *end_param,
+                    true,
+                );
+                let all_raw_finite = raw.iter().all(|p| p.is_finite());
+                let mapped: Vec<Point2> = raw.iter().map(|&p| plane.apply(p)).collect();
+                emit_polyline_with_prescale(
+                    raw.len(),
+                    is_full,
+                    mapped,
+                    all_raw_finite,
+                    plane.scale_approx(),
                     color,
-                    lineweight_mm: lw_mm,
-                });
+                    lw_mm,
+                    target,
+                    ent,
+                    expansion,
+                    |inv, idx| {
+                        let sp = Transform2D {
+                            a: plane.a * inv,
+                            b: plane.b * inv,
+                            c: plane.c * inv,
+                            d: plane.d * inv,
+                            tx: plane.tx * inv,
+                            ty: plane.ty * inv,
+                        };
+                        sp.apply(raw[idx])
+                    },
+                );
+            } else if major.is_finite() && center.is_finite() && ratio.is_finite() {
+                // Pre-scale ellipse axes so `major_len * ratio` stays finite before projection.
+                let axis_scale = (ratio.abs().max(1.0) * 4.0).max(4.0);
+                let a_scaled = (major.x / axis_scale)
+                    .hypot(major.y / axis_scale)
+                    .hypot(major.z / axis_scale);
+                let sraw = tessellate_ellipse(
+                    Point2::new(0.0, 0.0),
+                    Point2::new(a_scaled, 0.0),
+                    *ratio,
+                    *start_param,
+                    *end_param,
+                    true,
+                );
+                if !sraw.is_empty() && sraw.iter().all(|p| p.is_finite()) {
+                    let base_plane = xform.project_plane(z_vec, *major, ext);
+                    let mag = base_plane.scale_approx().max(1.0) * axis_scale;
+                    emit_polyline_with_prescale(
+                        sraw.len(),
+                        is_full,
+                        vec![Point2::new(f64::INFINITY, f64::INFINITY)],
+                        true,
+                        mag,
+                        color,
+                        lw_mm,
+                        target,
+                        ent,
+                        expansion,
+                        |inv, idx| {
+                            let sxf = Transform2D {
+                                a: xform.a * inv,
+                                b: xform.b * inv,
+                                c: xform.c * inv,
+                                d: xform.d * inv,
+                                tx: xform.tx * inv,
+                                ty: xform.ty * inv,
+                            };
+                            let sz = Point2::new(z_vec.x * inv, z_vec.y * inv);
+                            let sc = sxf.project_point(sz, *center);
+                            let sp = Transform2D {
+                                a: base_plane.a * inv * axis_scale,
+                                b: base_plane.b * inv * axis_scale,
+                                c: base_plane.c * inv * axis_scale,
+                                d: base_plane.d * inv * axis_scale,
+                                tx: sc.x,
+                                ty: sc.y,
+                            };
+                            sp.apply(sraw[idx])
+                        },
+                    );
+                } else {
+                    expansion.partial(ent, "ellipse coordinates overflowed f64 projection");
+                }
             }
         }
         EntityKind::Spline {
@@ -1233,17 +1555,78 @@ fn emit_entity(
                 .map(|p| apply_pt3(xform, z_vec, *p))
                 .collect();
             let closed = (flags & 1) != 0;
-            let pts: Vec<Point2> = tessellate_spline(*degree, knots, &c2, weights, &f2, closed)
-                .into_iter()
-                .filter(|p| p.is_finite())
-                .collect();
-            if pts.len() >= 2 {
-                target.push_polyline(PolylinePrim {
-                    points: pts,
-                    closed,
-                    color,
-                    lineweight_mm: lw_mm,
-                });
+            let c_all_fin = c2.iter().all(|p| p.is_finite());
+            let f_all_fin = f2.iter().all(|p| p.is_finite());
+            if c_all_fin && f_all_fin {
+                let pts: Vec<Point2> = tessellate_spline(*degree, knots, &c2, weights, &f2, closed)
+                    .into_iter()
+                    .filter(|p| p.is_finite())
+                    .collect();
+                if pts.len() >= 2 {
+                    target.push_polyline(PolylinePrim {
+                        points: pts,
+                        closed,
+                        color,
+                        lineweight_mm: lw_mm,
+                    });
+                }
+            } else if control_points.iter().all(|p| p.is_finite())
+                && fit_points.iter().all(|p| p.is_finite())
+            {
+                if let Some(clip) = target.clip_cull {
+                    let inv = 1.0 / (xform.scale_approx().max(1.0) * 4.0);
+                    if inv.is_finite() && inv > 0.0 {
+                        let sxf = Transform2D {
+                            a: xform.a * inv,
+                            b: xform.b * inv,
+                            c: xform.c * inv,
+                            d: xform.d * inv,
+                            tx: xform.tx * inv,
+                            ty: xform.ty * inv,
+                        };
+                        let sz = Point2::new(z_vec.x * inv, z_vec.y * inv);
+                        let sc2: Vec<Point2> = control_points
+                            .iter()
+                            .map(|p| apply_pt3(sxf, sz, *p))
+                            .collect();
+                        let sf2: Vec<Point2> =
+                            fit_points.iter().map(|p| apply_pt3(sxf, sz, *p)).collect();
+                        let spts = tessellate_spline(*degree, knots, &sc2, weights, &sf2, closed);
+                        if spts.len() >= 2 && spts.iter().all(|p| p.is_finite()) {
+                            let outer = safe_outer_clip(clip);
+                            let s_outer = ClipRect {
+                                min_x: outer.min_x * inv,
+                                max_x: outer.max_x * inv,
+                                min_y: outer.min_y * inv,
+                                max_y: outer.max_y * inv,
+                            };
+                            let inv_back = 1.0 / inv;
+                            let n = spts.len();
+                            for i in 0..(n - 1 + usize::from(closed)) {
+                                if let Some([p0, p1]) =
+                                    s_outer.trim_segment(spts[i], spts[(i + 1) % n])
+                                {
+                                    let q0 = Point2::new(p0.x * inv_back, p0.y * inv_back);
+                                    let q1 = Point2::new(p1.x * inv_back, p1.y * inv_back);
+                                    if q0.is_finite() && q1.is_finite() {
+                                        target.push_polyline(PolylinePrim {
+                                            points: vec![q0, q1],
+                                            closed: false,
+                                            color,
+                                            lineweight_mm: lw_mm,
+                                        });
+                                    }
+                                }
+                            }
+                        } else {
+                            expansion.partial(ent, "spline coordinates overflowed f64 projection");
+                        }
+                    } else {
+                        expansion.partial(ent, "spline coordinates overflowed f64 projection");
+                    }
+                } else {
+                    expansion.partial(ent, "spline coordinates overflowed f64 projection");
+                }
             }
         }
         EntityKind::Solid { points, is_3dface } => {
@@ -1808,19 +2191,35 @@ fn emit_entity(
             if ent.common.dxftype == "MLINE" {
                 expansion.partial(ent, "centerline only, style offsets omitted");
             }
-            let pts: Vec<Point2> = vertices
+            let all_raw_finite = vertices.iter().all(|p| p.is_finite());
+            let mapped: Vec<Point2> = vertices
                 .iter()
                 .map(|p| apply_pt3(xform, z_vec, *p))
-                .filter(|p| p.is_finite())
                 .collect();
-            if pts.len() >= 2 {
-                target.push_polyline(PolylinePrim {
-                    points: pts,
-                    closed: false,
-                    color,
-                    lineweight_mm: lw_mm,
-                });
-            }
+            emit_polyline_with_prescale(
+                vertices.len(),
+                false,
+                mapped,
+                all_raw_finite,
+                xform.scale_approx(),
+                color,
+                lw_mm,
+                target,
+                ent,
+                expansion,
+                |inv, idx| {
+                    let sxf = Transform2D {
+                        a: xform.a * inv,
+                        b: xform.b * inv,
+                        c: xform.c * inv,
+                        d: xform.d * inv,
+                        tx: xform.tx * inv,
+                        ty: xform.ty * inv,
+                    };
+                    let sz = Point2::new(z_vec.x * inv, z_vec.y * inv);
+                    apply_pt3(sxf, sz, vertices[idx])
+                },
+            );
         }
         EntityKind::Viewport(_) => {}
         EntityKind::Other => expansion.partial(ent, "unsupported entity skipped"),

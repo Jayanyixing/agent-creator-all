@@ -95,16 +95,23 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return ns
 
 
+def _reject_nonfinite_json(token: str):
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
 def _load_sun_angles(sun_path: Path) -> tuple[float, float] | None:
     """Return (elevation_deg, azimuth_deg) from a SketchUp _sun.json if daytime sun is available."""
     try:
-        data = json.loads(sun_path.read_text(encoding="utf-8"))
+        data = json.loads(sun_path.read_text(encoding="utf-8"), parse_constant=_reject_nonfinite_json)
     except (OSError, json.JSONDecodeError):
         return None
     elev = data.get("sun_elevation_deg")
     az = data.get("sun_azimuth_deg")
-    if isinstance(elev, (int, float)) and isinstance(az, (int, float)) and elev > 0.5:
-        return (float(elev), float(az))
+    if isinstance(elev, (int, float)) and isinstance(az, (int, float)):
+        if not (math.isfinite(elev) and math.isfinite(az)):
+            raise ValueError("Sun JSON angles must be finite numbers")
+        if elev > 0.5:
+            return (float(elev), float(az))
     return None
 
 
@@ -153,6 +160,14 @@ def _check_outputs(args, src, live_project):
         raise ValueError("Render samples must be positive")
     if not math.isfinite(args.fov) or not (0.0 < args.fov < 180.0):
         raise ValueError("Camera FOV must be strictly between 0 and 180 degrees")
+    if not math.isfinite(args.sky_strength) or args.sky_strength < 0.0:
+        raise ValueError("--sky-strength must be a non-negative finite number")
+    if not math.isfinite(args.exposure):
+        raise ValueError("--exposure must be a finite number")
+    if args.sun_elevation is not None and not math.isfinite(args.sun_elevation):
+        raise ValueError("--sun-elevation must be a finite number")
+    if args.sun_rotation is not None and not math.isfinite(args.sun_rotation):
+        raise ValueError("--sun-rotation must be a finite number")
     if args.eye and args.target:
         eye = parse_vec3(args.eye)
         target = parse_vec3(args.target)
@@ -628,25 +643,44 @@ def _look_at(obj, eye, target, up, Matrix, Vector) -> None:
 
 
 def _load_cameras(bpy, sc, cams_path: Path, Matrix, Vector):
-    cameras = json.loads(cams_path.read_text(encoding="utf-8"))
+    cameras = json.loads(cams_path.read_text(encoding="utf-8"), parse_constant=_reject_nonfinite_json)
     imported = []
     for c in cameras:
         name = c["name"]
+        eye_v = c["eye"]
+        tgt_v = c["target"]
+        up_v = c.get("up") or (0.0, 0.0, 1.0)
+        for label, vec in (("eye", eye_v), ("target", tgt_v), ("up", up_v)):
+            if not isinstance(vec, (list, tuple)) or len(vec) != 3 or not all(
+                isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in vec
+            ):
+                raise ValueError(f"Camera {name!r} has invalid {label} vector")
+        if math.dist(eye_v, tgt_v) <= 1e-6:
+            raise ValueError(f"Camera {name!r} eye and target must be distinct points")
         data = bpy.data.cameras.new(name)
         data.sensor_fit = "VERTICAL"
-        if c.get("perspective", True) and c.get("fov"):
-            data.angle_y = math.radians(c["fov"])
+        if c.get("perspective", True) and c.get("fov") is not None:
+            fov = c["fov"]
+            if not (isinstance(fov, (int, float)) and not isinstance(fov, bool) and math.isfinite(fov) and 0.0 < fov < 180.0):
+                raise ValueError(f"Camera {name!r} FOV must be finite and in (0, 180)")
+            data.angle_y = math.radians(fov)
         else:
+            hm = c.get("height_mm")
+            if hm is not None and not (isinstance(hm, (int, float)) and not isinstance(hm, bool) and math.isfinite(hm) and hm > 0.0):
+                raise ValueError(f"Camera {name!r} height_mm must be finite and positive")
             data.type = "ORTHO"
-            data.ortho_scale = (c.get("height_mm") or 10000.0) / 1000.0
+            data.ortho_scale = (hm or 10000.0) / 1000.0
         cam = bpy.data.objects.new(name, data)
-        cam["_su_aspect"] = c.get("aspect") or 1.7778
+        aspect = c.get("aspect")
+        if aspect is not None and not (isinstance(aspect, (int, float)) and not isinstance(aspect, bool) and math.isfinite(aspect) and aspect > 0.0):
+            raise ValueError(f"Camera {name!r} aspect must be finite and positive")
+        cam["_su_aspect"] = aspect or 1.7778
         sc.collection.objects.link(cam)
         _look_at(
             cam,
-            Vector(c["eye"]) / 1000.0,
-            Vector(c["target"]) / 1000.0,
-            Vector(c.get("up") or (0.0, 0.0, 1.0)),
+            Vector(eye_v) / 1000.0,
+            Vector(tgt_v) / 1000.0,
+            Vector(up_v),
             Matrix,
             Vector,
         )

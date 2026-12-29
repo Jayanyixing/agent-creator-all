@@ -56,29 +56,74 @@ fn image_limits() -> image::Limits {
     limits
 }
 
-// The decoder may return pixels after an incomplete scan. Check for an
-// end marker in the actual scan, not in an embedded EXIF thumbnail.
+// The decoder may return pixels after an incomplete scan. Walk JPEG markers
+// across all single/progressive scans (skipping length-prefixed APP/COM/etc.
+// segments and byte-stuffed entropy data) to a genuine top-level EOI (0xFF 0xD9).
 fn jpeg_complete(bytes: &[u8]) -> bool {
-    let mut pos = 2;
-    while bytes.get(pos) == Some(&0xff) {
-        pos += 1;
-        while bytes.get(pos) == Some(&0xff) {
+    if bytes.len() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8 {
+        return false;
+    }
+    let mut pos = 2usize;
+    let mut saw_sos = false;
+    while pos < bytes.len() {
+        if bytes[pos] != 0xff {
+            return false;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xff {
             pos += 1;
         }
         let Some(&marker) = bytes.get(pos) else {
             return false;
         };
         pos += 1;
-        let Some(len) = bytes.get(pos..pos + 2) else {
-            return false;
-        };
-        let size = u16::from_be_bytes([len[0], len[1]]) as usize;
-        if size < 2 || pos + size > bytes.len() {
-            return false;
-        }
-        pos += size;
-        if marker == 0xda {
-            return bytes[pos..].windows(2).rev().any(|w| w == [0xff, 0xd9]);
+        match marker {
+            0xd9 => return saw_sos,
+            0x01 | 0xd0..=0xd8 => {}
+            0xda => {
+                let Some(len) = bytes.get(pos..pos + 2) else {
+                    return false;
+                };
+                let size = u16::from_be_bytes([len[0], len[1]]) as usize;
+                if size < 2 || pos + size > bytes.len() {
+                    return false;
+                }
+                pos += size;
+                saw_sos = true;
+                let mut found_next = false;
+                while pos < bytes.len() {
+                    if bytes[pos] != 0xff {
+                        pos += 1;
+                        continue;
+                    }
+                    let marker_start = pos;
+                    while pos < bytes.len() && bytes[pos] == 0xff {
+                        pos += 1;
+                    }
+                    let Some(&next) = bytes.get(pos) else {
+                        return false;
+                    };
+                    if next == 0x00 || (0xd0..=0xd7).contains(&next) {
+                        pos += 1;
+                        continue;
+                    }
+                    pos = marker_start;
+                    found_next = true;
+                    break;
+                }
+                if !found_next {
+                    return false;
+                }
+            }
+            _ => {
+                let Some(len) = bytes.get(pos..pos + 2) else {
+                    return false;
+                };
+                let size = u16::from_be_bytes([len[0], len[1]]) as usize;
+                if size < 2 || pos + size > bytes.len() {
+                    return false;
+                }
+                pos += size;
+            }
         }
     }
     false

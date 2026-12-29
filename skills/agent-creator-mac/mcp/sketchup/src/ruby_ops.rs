@@ -966,11 +966,15 @@ begin
       bb, _, shared, conservative = __frame.call(spec['entity_ids'])
       dkey = (spec['direction'] || 'iso').to_s
       dv = spec['direction'].is_a?(Array) ? spec['direction'].map(&:to_f) : (std_dirs[dkey] ? std_dirs[dkey][0] : std_dirs['iso'][0])
-      vec = Geom::Vector3d.new(dv[0], dv[1], dv[2]).normalize
+      raw_vec = Geom::Vector3d.new(dv[0], dv[1], dv[2])
+      raise ArgumentError, 'direction vector must be non-zero' if raw_vec.length <= 1e-9
+      vec = raw_vec.normalize
       up = vec.z.abs > 0.98 ? Y_AXIS : Z_AXIS
       persp = spec.key?('perspective') ? (spec['perspective'] ? true : false) : (dkey.start_with?('iso') || spec['direction'].is_a?(Array))
       fov = (spec['fov'] || 35.0).to_f
+      raise ArgumentError, "fov must be in [1, 120]" unless fov.finite? && fov >= 1.0 && fov <= 120.0
       margin = (spec['margin'] || 1.25).to_f
+      raise ArgumentError, "margin must be in [1.0, 5.0]" unless margin.finite? && margin >= 1.0 && margin <= 5.0
       ctr = bb.center
       aspect = view.vpheight > 0 ? (view.vpwidth.to_f / view.vpheight) : 1.5
       if persp

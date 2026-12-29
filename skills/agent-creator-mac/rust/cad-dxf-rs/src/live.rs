@@ -824,15 +824,16 @@ pub fn snapshot(
                     Ok(data) if data.starts_with(b"\x89PNG\r\n\x1a\n") => data,
                     _ => return json!({"ok":false,"error":"Window snapshot was not a PNG"}),
                 };
-                if let Err(e) = crate::accore::atomic_write_bytes_raw(&out_path, &data) {
-                    return json!({"ok":false,"error":e});
-                }
+                let saved = match crate::accore::atomic_write_bytes_raw(&out_path, &data) {
+                    Ok(p) => p,
+                    Err(e) => return json!({"ok":false,"error":e}),
+                };
                 let bytes = data.len();
                 return json!({
                     "ok": true,
                     "mode": "window",
                     "window_id": wid,
-                    "path": out_path.to_string_lossy(),
+                    "path": saved,
                     "bytes": bytes,
                 });
             }

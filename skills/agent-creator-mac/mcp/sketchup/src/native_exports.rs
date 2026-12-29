@@ -39,7 +39,7 @@ fn folder(args: &Value) -> Result<PathBuf, String> {
     if !dir.is_absolute() {
         return Err("folder must be an absolute path".into());
     }
-    Ok(crate::headless::normalize_dir_target(&dir))
+    crate::headless::normalize_dir_target(&dir)
 }
 
 fn check_folder(dir: &Path, response: &Value) -> Result<(), String> {

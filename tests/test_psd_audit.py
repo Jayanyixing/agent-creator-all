@@ -948,6 +948,19 @@ class NativePsdAuditTest(unittest.TestCase):
         self.assertIn("layer_inventory_and_min_container", text_proc.stdout)
         self.assertIn("Photoshop", text_proc.stdout)
 
+        # 6. R17: Excessive group nesting (>128) fails cleanly with exit code 2 in both Rust and Python.
+        deep_layers = [{"name": "</Layer group>", "divider": 3, "bounds": (0, 0, 0, 0)} for _ in range(150)]
+        deep_layers.extend({"name": f"G{i}", "divider": 1, "bounds": (0, 0, 0, 0)} for i in range(150))
+        p_deep = self.root / "deep_150.psd"
+        p_deep.write_bytes(_build_binary_psd(1, 20, 30, deep_layers, image_data=raw_full))
+        for disable in AC_MODES:
+            pr_d = subprocess.run(
+                [sys.executable, str(CLI), str(p_deep), "--json"],
+                capture_output=True, text=True, env=dict(os.environ, AC_TOOLS_DISABLE=disable), timeout=15,
+            )
+            self.assertEqual(pr_d.returncode, 2, (disable, pr_d.stdout, pr_d.stderr))
+            self.assertIn("嵌套过深", pr_d.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

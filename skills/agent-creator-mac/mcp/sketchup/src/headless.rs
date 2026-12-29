@@ -123,7 +123,7 @@ fn resolve_output_path(dst: &Path) -> Result<PathBuf, String> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    Ok(normalize_path_best_effort(parent).join(leaf))
+    Ok(normalize_dir_target(parent)?.join(leaf))
 }
 
 /// Atomically publish bytes to `dst` while refusing to alias `src_guard` and honoring `overwrite`.
@@ -226,19 +226,50 @@ pub fn validate_png_bytes(bytes: &[u8]) -> Result<(u32, u32), String> {
     reader
         .finish()
         .map_err(|e| format!("Corrupt or truncated PNG trailing chunks/IEND: {e}"))?;
-    // Ensure no trailing garbage bytes follow the IEND chunk (matching Python skp_audit.py).
+    // Ensure valid CRC32 on EVERY PNG chunk (including ancillary chunks like tEXt)
+    // and no trailing garbage bytes after IEND (matching Python skp_audit.py).
+    fn png_crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                if crc & 1 != 0 {
+                    crc = (crc >> 1) ^ 0xEDB8_8320;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+        !crc
+    }
     let mut pos = PNG_SIG.len();
     let mut seen_iend = false;
     while pos + 12 <= bytes.len() {
         let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
             as usize;
         let ctype = &bytes[pos + 4..pos + 8];
-        let next = pos
-            .checked_add(12)
+        let crc_start = pos
+            .checked_add(8)
             .and_then(|v| v.checked_add(len))
+            .ok_or_else(|| "Corrupt PNG chunk length".to_string())?;
+        let next = crc_start
+            .checked_add(4)
             .ok_or_else(|| "Corrupt PNG chunk length".to_string())?;
         if next > bytes.len() {
             return Err("Truncated PNG chunk".to_string());
+        }
+        let stored_crc = u32::from_be_bytes([
+            bytes[crc_start],
+            bytes[crc_start + 1],
+            bytes[crc_start + 2],
+            bytes[crc_start + 3],
+        ]);
+        let calc_crc = png_crc32(&bytes[pos + 4..crc_start]);
+        if stored_crc != calc_crc {
+            return Err(format!(
+                "CRC mismatch in PNG chunk '{}'",
+                String::from_utf8_lossy(ctype)
+            ));
         }
         pos = next;
         if ctype == b"IEND" {
@@ -289,37 +320,60 @@ pub(crate) fn apfs_path_key(path: &Path) -> String {
         .to_lowercase()
 }
 
-/// Normalize a directory target path so `missing/../dir` and `<symlink>/sub/..`
-/// resolve lexically before preflight checks or `fs::create_dir`, while keeping
-/// a symlinked final directory component undereferenced for `symlink_metadata` checks.
-pub(crate) fn normalize_dir_target(dir: &Path) -> PathBuf {
+/// POSIX-faithful directory target normalization:
+/// - `<symlink_dir>/..` and `<symlink_dir>/real_sub/../..` dereference `<symlink_dir>` before `..`
+/// - `<regular_file>/..` and `<regular_file>/child` fail with ENOTDIR
+/// - `<symlink_dir>/missing/..` and `<symlink_dir>/real_sub/..` preserve `<symlink_dir>`
+///   undereferenced as the final leaf so `symlink_metadata` preflight checks catch it.
+pub(crate) fn normalize_dir_target(dir: &Path) -> Result<PathBuf, String> {
     use std::path::Component;
-    let mut parts: Vec<Component<'_>> = Vec::new();
+    let mut cur = if dir.is_absolute() {
+        PathBuf::new()
+    } else {
+        std::env::current_dir()
+            .and_then(fs::canonicalize)
+            .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default())
+    };
+    let mut symlinks_followed = 0usize;
     for comp in dir.components() {
         match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(Component::RootDir.as_os_str()),
             Component::CurDir => {}
-            Component::ParentDir => match parts.last() {
-                Some(Component::Normal(_)) => {
-                    parts.pop();
+            Component::Normal(part) => {
+                if !cur.as_os_str().is_empty() && fs::metadata(&cur).is_ok_and(|m| !m.is_dir()) {
+                    return Err(format!("Not a directory: '{}'", cur.display()));
                 }
-                Some(Component::RootDir | Component::Prefix(_)) => {}
-                _ => parts.push(comp),
+                cur.push(part);
+            }
+            Component::ParentDir => match fs::symlink_metadata(&cur) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    symlinks_followed += 1;
+                    if symlinks_followed > 40 {
+                        return Err(format!("Too many symlink levels in '{}'", dir.display()));
+                    }
+                    let canon = fs::canonicalize(&cur)
+                        .map_err(|e| format!("Cannot resolve symlink '{}': {e}", cur.display()))?;
+                    if !canon.is_dir() {
+                        return Err(format!("Not a directory: '{}'", cur.display()));
+                    }
+                    cur = canon;
+                    cur.pop();
+                }
+                Ok(m) if !m.is_dir() => {
+                    return Err(format!("Not a directory: '{}'", cur.display()));
+                }
+                Ok(_) | Err(_) => {
+                    cur.pop();
+                }
             },
-            other => parts.push(other),
         }
     }
-    let collapsed: PathBuf = parts.iter().collect();
-    let trimmed = if collapsed.as_os_str().is_empty() {
-        dir.components().as_path()
-    } else {
-        collapsed.as_path()
-    };
-    match (trimmed.parent(), trimmed.file_name()) {
+    match (cur.parent(), cur.file_name()) {
         (Some(parent), Some(leaf)) if !parent.as_os_str().is_empty() => {
-            normalize_path_best_effort(parent).join(leaf)
+            Ok(normalize_path_best_effort(parent).join(leaf))
         }
-        (Some(_), Some(leaf)) => normalize_path_best_effort(Path::new(".")).join(leaf),
-        _ => normalize_path_best_effort(trimmed),
+        _ => Ok(normalize_path_best_effort(&cur)),
     }
 }
 
@@ -327,7 +381,7 @@ fn ensure_dir_tracking(dir: &Path, created: &mut Vec<PathBuf>) -> Result<(), Str
     if dir.as_os_str().is_empty() {
         return Ok(());
     }
-    let dir_buf = normalize_dir_target(dir);
+    let dir_buf = normalize_dir_target(dir)?;
     let dir = dir_buf.as_path();
     if let Ok(meta) = fs::metadata(dir) {
         if meta.is_dir() {
@@ -2320,7 +2374,10 @@ pub fn headless_scenes(
 
         let mut out = Vec::new();
         let mut matched: usize = 0;
-        let cap = limit.clamp(1, 500);
+        if !(1..=500).contains(&limit) {
+            return Err("limit must be between 1 and 500".to_string());
+        }
+        let cap = limit;
 
         for (idx, sc) in scenes.iter().copied().enumerate() {
             let nm = api.read_su_string(|s| (api.SUSceneGetName)(sc, s));
@@ -2471,8 +2528,11 @@ pub fn headless_tags_materials(
     limit: usize,
 ) -> Result<Value, String> {
     let t0 = Instant::now();
+    if !(1..=500).contains(&limit) {
+        return Err("limit must be between 1 and 500".to_string());
+    }
     let re = compile_nfc_regex(filter)?;
-    let cap = limit.clamp(1, 500);
+    let cap = limit;
     let api = SketchUpApi::global()?;
     api.with_cached_model(path, |model, _load_status, cache_hit| unsafe {
         let mut default_layer = SULayerRef::null();
@@ -2869,11 +2929,17 @@ pub fn headless_hierarchy(
             let _ = (api.SUModelGetEntities)(model, &mut root_ents);
         }
 
+        if !(1..=12).contains(&max_depth) {
+            return Err("max_depth must be between 1 and 12".to_string());
+        }
+        if !(1..=1000).contains(&max_nodes) {
+            return Err("max_nodes must be between 1 and 1000".to_string());
+        }
         let mut ctx = HierarchyCtx {
             api,
             default_layer,
-            max_depth: max_depth.clamp(1, 12),
-            max_nodes: max_nodes.clamp(1, 1000),
+            max_depth,
+            max_nodes,
             include_hidden,
             include_bounds,
             count: 0,
@@ -3450,6 +3516,19 @@ pub fn headless_find(
     }
     if !(1..=MAX_NESTING).contains(&max_depth) {
         return Err(format!("max_depth must be between 1 and {MAX_NESTING}"));
+    }
+    if !(1..=500).contains(&limit) {
+        return Err("limit must be between 1 and 500".to_string());
+    }
+    if let Some(et) = entity_type {
+        if !matches!(
+            et,
+            "Group" | "ComponentInstance" | "SectionPlane" | "Face" | "Edge"
+        ) {
+            return Err(format!(
+                "Invalid entity type '{et}' (expected Group, ComponentInstance, SectionPlane, Face, or Edge)"
+            ));
+        }
     }
     let name_re = compile_nfc_regex(name)?;
     let tag_re = compile_nfc_regex(tag)?;
@@ -4128,10 +4207,10 @@ pub fn headless_export_obj(
     overwrite: bool,
 ) -> Result<Value, String> {
     let t0 = Instant::now();
-    if folder.as_os_str().is_empty() {
+    if folder.to_string_lossy().trim().is_empty() {
         return Err("Export folder path must not be empty".to_string());
     }
-    let folder_buf = normalize_dir_target(folder);
+    let folder_buf = normalize_dir_target(folder)?;
     let folder = folder_buf.as_path();
     let raw_stem = match name.filter(|s| !s.is_empty()) {
         Some(n) => n.to_string(),

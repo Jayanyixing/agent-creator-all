@@ -705,7 +705,7 @@ def main(argv: list[str] | None = None) -> int:
             expected_version=args.expected_version,
             min_bytes=args.min_bytes,
             require_thumbnail=args.require_thumbnail,
-            extract_thumbnail=Path(args.extract_thumbnail) if args.extract_thumbnail is not None else None,
+            extract_thumbnail=Path(args.extract_thumbnail).expanduser() if args.extract_thumbnail is not None else None,
             overwrite=args.overwrite,
             verify_sdk=args.verify_sdk,
         )

@@ -75,6 +75,7 @@ PLACEHOLDER_RE = re.compile(r"lorem ipsum|在此输入|输入文字|your text he
 
 MIN_LAYERS = 8
 MIN_GROUPS = 3
+MAX_GROUP_DEPTH = 128
 
 
 def is_layer_clipped(layer) -> bool:
@@ -86,20 +87,31 @@ def is_layer_clipped(layer) -> bool:
 
 
 def walk(container, depth=0, path="", parent_zero_fill_hidden=False, parent_zero_fill_styled=False, parent_clipped_hidden=False):
-    active_base = None
-    for layer in container:
-        p = f"{path}/{layer.name}" if path else layer.name
+    # Iterative traversal prevents RecursionError and enforces parity with Rust's MAX_GROUP_DEPTH.
+    stack = [(iter(container), depth, path, parent_zero_fill_hidden, parent_zero_fill_styled, parent_clipped_hidden, None)]
+    while stack:
+        it, d, prefix, p_zfh, p_zfs, p_ch, active_base = stack[-1]
+        try:
+            layer = next(it)
+        except StopIteration:
+            stack.pop()
+            continue
+        p = f"{prefix}/{layer.name}" if prefix else layer.name
         is_clipped = is_layer_clipped(layer)
         if not is_clipped:
             active_base = layer
+            stack[-1] = (it, d, prefix, p_zfh, p_zfs, p_ch, active_base)
         zero_fill = getattr(layer, "fill_opacity", 255) == 0
         styled = zero_fill and has_enabled_style(layer)
-        eff_zero_fill_hidden = parent_zero_fill_hidden or (zero_fill and not styled)
-        eff_zero_fill_styled = parent_zero_fill_styled or styled
-        eff_clipped_hidden = parent_clipped_hidden or (is_clipped and clipping_base_unusable(active_base))
-        yield layer, depth, p, eff_zero_fill_hidden, eff_zero_fill_styled, eff_clipped_hidden
+        eff_zero_fill_hidden = p_zfh or (zero_fill and not styled)
+        eff_zero_fill_styled = p_zfs or styled
+        eff_clipped_hidden = p_ch or (is_clipped and clipping_base_unusable(active_base))
         if layer.is_group():
-            yield from walk(layer, depth + 1, p, eff_zero_fill_hidden, eff_zero_fill_styled, eff_clipped_hidden)
+            if d + 1 > MAX_GROUP_DEPTH:
+                raise ValueError(f"PSD 图层组嵌套过深（超过 {MAX_GROUP_DEPTH} 层）")
+        yield layer, d, p, eff_zero_fill_hidden, eff_zero_fill_styled, eff_clipped_hidden
+        if layer.is_group():
+            stack.append((iter(layer), d + 1, p, eff_zero_fill_hidden, eff_zero_fill_styled, eff_clipped_hidden, None))
 
 
 def text_lines(text):

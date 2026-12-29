@@ -366,8 +366,14 @@ fn accumulate_entity_bbox(
                 let c = ocs_tf.project_point(ocs_z, *center);
                 let rx = radius * ocs_tf.a.hypot(ocs_tf.b);
                 let ry = radius * ocs_tf.c.hypot(ocs_tf.d);
-                bbox.expand(Point2::new(c.x - rx, c.y - ry));
-                bbox.expand(Point2::new(c.x + rx, c.y + ry));
+                let p_min = Point2::new(c.x - rx, c.y - ry);
+                let p_max = Point2::new(c.x + rx, c.y + ry);
+                if p_min.is_finite() && p_max.is_finite() {
+                    bbox.expand(p_min);
+                    bbox.expand(p_max);
+                } else {
+                    expansion.partial(ent, "circle extents overflowed f64 bounds");
+                }
             }
         }
         EntityKind::Arc {
@@ -652,12 +658,22 @@ fn accumulate_entity_bbox(
             expansion.leave();
             if cell.has_data {
                 let grid = Grid::new(frame, *col_spacing, *row_spacing);
+                let mut overflowed = false;
                 for c in [0, (*col_count).max(1) - 1] {
                     for r in [0, (*row_count).max(1) - 1] {
                         let d = grid.offset(c, r);
-                        bbox.expand(Point2::new(cell.min_x + d.x, cell.min_y + d.y));
-                        bbox.expand(Point2::new(cell.max_x + d.x, cell.max_y + d.y));
+                        let p_min = Point2::new(cell.min_x + d.x, cell.min_y + d.y);
+                        let p_max = Point2::new(cell.max_x + d.x, cell.max_y + d.y);
+                        if p_min.is_finite() && p_max.is_finite() {
+                            bbox.expand(p_min);
+                            bbox.expand(p_max);
+                        } else {
+                            overflowed = true;
+                        }
                     }
+                }
+                if overflowed {
+                    expansion.partial(ent, "array extents overflowed f64 bounds");
                 }
             }
         }

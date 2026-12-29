@@ -13,7 +13,11 @@ pub fn resolve_best_effort(path: &Path) -> PathBuf {
             match component {
                 Component::CurDir => {}
                 Component::ParentDir => {
-                    base.pop();
+                    if fs::metadata(&*base).is_ok_and(|m| !m.is_dir()) {
+                        base.push("..");
+                    } else {
+                        base.pop();
+                    }
                 }
                 Component::Normal(part) => {
                     base.push(part);

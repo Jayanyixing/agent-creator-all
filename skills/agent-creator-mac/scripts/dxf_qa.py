@@ -89,6 +89,8 @@ def validate_pairs(stream):
     in_section = False
     section = ""
     expect_section_name = False
+    in_record = False
+    in_header_var = False
     in_table_line: int | None = None
     in_block_line: int | None = None
     expect_seqend: tuple[str, str, int] | None = None
@@ -119,6 +121,8 @@ def validate_pairs(stream):
                 in_section = True
                 section = ""
                 expect_section_name = True
+                in_record = False
+                in_header_var = False
             elif value == "ENDSEC":
                 if not in_section:
                     raise ValueError(f"Unexpected ENDSEC outside SECTION at line {line}")
@@ -128,6 +132,8 @@ def validate_pairs(stream):
                     raise ValueError(f"Unclosed BLOCK (started at line {in_block_line}): missing ENDBLK before ENDSEC at line {line}")
                 in_section = False
                 section = ""
+                in_record = False
+                in_header_var = False
             elif value == "EOF":
                 if in_table_line is not None:
                     raise ValueError(f"Unclosed TABLE (started at line {in_table_line}): missing ENDTAB before EOF")
@@ -138,36 +144,65 @@ def validate_pairs(stream):
                 return
             elif not in_section:
                 raise ValueError(f"Unexpected record {value!r} outside SECTION at line {line}")
+            elif section == "HEADER":
+                raise ValueError(f"Unexpected record {value!r} inside HEADER section at line {line}")
             elif section == "TABLES" and value == "TABLE":
                 if in_table_line is not None:
                     raise ValueError(f"Unclosed TABLE (started at line {in_table_line}): missing ENDTAB before nested TABLE at line {line}")
                 in_table_line = record_start_line
+                in_record = True
             elif section == "TABLES" and value == "ENDTAB":
                 if in_table_line is None:
                     raise ValueError(f"Unexpected ENDTAB outside TABLE at line {line}")
                 in_table_line = None
+                in_record = False
             elif section == "TABLES" and in_table_line is None:
                 raise ValueError(f"Unexpected record {value!r} outside TABLE in TABLES section at line {line}")
             elif section == "BLOCKS" and value == "BLOCK":
                 if in_block_line is not None:
                     raise ValueError(f"Unclosed BLOCK (started at line {in_block_line}): missing ENDBLK before nested BLOCK at line {line}")
                 in_block_line = record_start_line
+                in_record = True
             elif section == "BLOCKS" and value == "ENDBLK":
                 if in_block_line is None:
                     raise ValueError(f"Unexpected ENDBLK outside BLOCK at line {line}")
                 in_block_line = None
+                in_record = True
             elif section == "BLOCKS" and in_block_line is None:
                 raise ValueError(f"Unexpected record {value!r} outside BLOCK in BLOCKS section at line {line}")
             elif section == "ENTITIES" and value in ("BLOCK", "ENDBLK", "TABLE", "ENDTAB"):
                 raise ValueError(f"Unexpected {value} marker inside ENTITIES section at line {line}")
-            elif section in ("ENTITIES", "BLOCKS") and value == "POLYLINE":
-                expect_seqend = ("POLYLINE", "VERTEX", record_start_line)
+            else:
+                in_record = True
+                if section in ("ENTITIES", "BLOCKS") and value == "POLYLINE":
+                    expect_seqend = ("POLYLINE", "VERTEX", record_start_line)
         elif not in_section:
             if code != 999:
                 raise ValueError(f"Unexpected tag (group {code}) outside SECTION at line {line}")
         elif expect_section_name and code == 2:
             section = value.upper()
             expect_section_name = False
+            in_record = False
+            in_header_var = False
+        elif section == "HEADER":
+            if code == 9:
+                in_header_var = True
+            elif not in_header_var and code != 999:
+                raise ValueError(f"Unexpected stray tag (group {code}) before header variable at line {line}")
+            else:
+                kind = TYPE_TABLE.get(code)
+                if kind in (float, int):
+                    try:
+                        number = kind(value)
+                        if kind is float and not math.isfinite(number):
+                            raise ValueError
+                        if kind is int and not (-(1 << 63) <= number <= (1 << 63) - 1):
+                            raise ValueError
+                    except ValueError as exc:
+                        raise ValueError(f"Invalid HEADER group {code} value {value!r} at line {line}") from exc
+        elif section in ("TABLES", "BLOCKS", "ENTITIES", "OBJECTS") and not in_record:
+            if code != 999:
+                raise ValueError(f"Unexpected stray tag (group {code}) outside record in {section} section at line {line}")
         elif code in (5, 105):
             owner = value
         else:
@@ -215,6 +250,36 @@ def _sniff_dxf_codepage(payload: bytes) -> str:
     return ""
 
 
+def _normalize_header_casing(text: str) -> str:
+    """Normalize lowercase `2\\nheader` and `$var` names inside HEADER for ezdxf parity with Rust."""
+    lines = text.splitlines(keepends=True)
+    out = list(lines)
+    in_header = False
+    i = 0
+    n = len(lines) - 1
+    while i < n:
+        c = lines[i].strip()
+        v = lines[i + 1].strip()
+        if c == "0" and v.upper() == "SECTION" and i + 3 < len(lines):
+            c2 = lines[i + 2].strip()
+            v2 = lines[i + 3].strip()
+            if c2 == "2" and v2.upper() == "HEADER":
+                in_header = True
+                if v2 != "HEADER":
+                    eol = lines[i + 3][len(lines[i + 3].rstrip("\r\n")):]
+                    out[i + 3] = "HEADER" + eol
+                i += 4
+                continue
+        if in_header:
+            if c == "0" and v.upper() == "ENDSEC":
+                break
+            if c == "9" and v.startswith("$") and v != v.upper():
+                eol = lines[i + 1][len(lines[i + 1].rstrip("\r\n")):]
+                out[i + 1] = v.upper() + eol
+        i += 2
+    return "".join(out)
+
+
 def read_dxf(path):
     # Hash the same bytes the parser receives. Never save a drawing.
     data = regular_bytes(path)
@@ -236,10 +301,10 @@ def read_dxf(path):
         encoding = cp_map.get(cp, info.encoding)
         if encoding.lower().replace("-", "_") in ("cp936", "gbk", "gb2312", "gb_2312"):
             encoding = "gb18030"
-    stream = io.StringIO(payload.decode(encoding), newline=None)
+    text = payload.decode(encoding)
+    stream = io.StringIO(text, newline=None)
     validate_pairs(stream)
-    stream.seek(0)
-    doc = ezdxf.read(stream)
+    doc = ezdxf.read(io.StringIO(_normalize_header_casing(text), newline=None))
     return doc, hashlib.sha256(data).hexdigest()
 
 
@@ -260,19 +325,55 @@ def finite(value):
     return value
 
 
+def _norm3(v):
+    x, y, z = float(v[0]), float(v[1]), float(v[2])
+    m = max(abs(x), abs(y), abs(z))
+    if not math.isfinite(m) or m == 0.0:
+        return (0.0, 0.0, 1.0)
+    sx, sy, sz = x / m, y / m, z / m
+    d = math.sqrt(sx * sx + sy * sy + sz * sz)
+    return (sx / d, sy / d, sz / d)
+
+
+def _ocs_to_wcs_safe(v, extrusion):
+    uz = _norm3(extrusion)
+    if abs(uz[0]) < 1e-12 and abs(uz[1]) < 1e-12 and abs(uz[2] - 1.0) < 1e-12:
+        return (float(v[0]), float(v[1]), float(v[2]))
+    threshold = 1.0 / 64.0
+    ref = (0.0, 1.0, 0.0) if (abs(uz[0]) < threshold and abs(uz[1]) < threshold) else (0.0, 0.0, 1.0)
+    ux = _norm3((
+        ref[1] * uz[2] - ref[2] * uz[1],
+        ref[2] * uz[0] - ref[0] * uz[2],
+        ref[0] * uz[1] - ref[1] * uz[0],
+    ))
+    uy = (
+        uz[1] * ux[2] - uz[2] * ux[1],
+        uz[2] * ux[0] - uz[0] * ux[2],
+        uz[0] * ux[1] - uz[1] * ux[0],
+    )
+    return (
+        ux[0] * v[0] + uy[0] * v[1] + uz[0] * v[2],
+        ux[1] * v[0] + uy[1] * v[1] + uz[1] * v[2],
+        ux[2] * v[0] + uy[2] * v[1] + uz[2] * v[2],
+    )
+
+
 def linear_dimension(entity, tolerance):
     # Angular, ordinate, radial and paper-space dimensions are outside this check.
     if entity.dimtype not in (0, 1):
         raise NotImplementedError("Only rotated and aligned model-space DIMENSION supported")
     # Definition points (13/14) are already in WCS. ezdxf 1.4 also
     # transforms them as OCS points in get_measurement() for non-XY planes.
-    delta = entity.dxf.defpoint3 - entity.dxf.defpoint2
+    p1 = tuple(entity.dxf.defpoint2)
+    p2 = tuple(entity.dxf.defpoint3)
     if entity.dimtype == 1:
-        measured = finite(delta.magnitude)
+        measured = finite(math.dist(p1, p2))
     else:
         angle = math.radians(entity.dxf.get("angle", 0))
-        direction = entity.ocs().to_wcs((math.cos(angle), math.sin(angle), 0))
-        measured = finite(abs(delta.dot(direction)))
+        ext = tuple(entity.dxf.get("extrusion", (0.0, 0.0, 1.0)))
+        direction = _ocs_to_wcs_safe((math.cos(angle), math.sin(angle), 0.0), ext)
+        diff = (p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2])
+        measured = finite(abs(diff[0] * direction[0] + diff[1] * direction[1] + diff[2] * direction[2]))
     style = entity.override()
     factor = finite(style.get("dimlfac", 1))
     if factor <= 0 or style.get("dimalt", 0) or style.get("dimlunit", 2) != 2:
@@ -360,7 +461,7 @@ def run_rules(doc, contract, findings):
             dtype = entity.dxftype()
             try:
                 if kind == "length" and dtype == "LINE":
-                    actual = finite((entity.dxf.end - entity.dxf.start).magnitude)
+                    actual = finite(math.dist(tuple(entity.dxf.start), tuple(entity.dxf.end)))
                 elif kind == "radius" and dtype in ("ARC", "CIRCLE"):
                     actual = finite(entity.dxf.radius)
                 elif kind == "endpoints" and dtype == "LINE":
@@ -376,7 +477,7 @@ def run_rules(doc, contract, findings):
                 else:
                     findings.append(dict(item, status="failed", reason=f"Incompatible entity type: {dtype}"))
                     continue
-            except (NotImplementedError, ValueError, TypeError, ezdxf.DXFError) as exc:
+            except (NotImplementedError, ValueError, TypeError, ZeroDivisionError, OverflowError, ezdxf.DXFError) as exc:
                 findings.append(dict(item, status="pending", reason=str(exc)))
                 continue
             if kind == "endpoints":

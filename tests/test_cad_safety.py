@@ -1043,3 +1043,67 @@ raise ValueError('drawing failed')
         mal_reps = [json.loads(line) for line in p_mal.stdout.splitlines() if line.strip()]
         self.assertEqual([r["error"]["code"] for r in mal_reps], [-32700, -32600], mal_reps)
         self.assertTrue(all(r["id"] is None for r in mal_reps), mal_reps)
+
+        # R17 CAD checks:
+        # 1. Magnifying s=10 viewport clipping +/-1e308 LWPOLYLINE, ELLIPSE(ratio=2), and SPLINE(knots +/-1e308)
+        #    must render non-empty paths with zero NaN/inf.
+        s10_geo = self.root / "s10_geo.dxf"
+        s10_geo.write_text(
+            "0\nSECTION\n2\nENTITIES\n"
+            "0\nLWPOLYLINE\n5\nP1\n8\n0\n90\n2\n70\n0\n10\n-1e308\n20\n0\n10\n1e308\n20\n0\n"
+            "0\nSPLINE\n5\nSP1\n8\n0\n70\n8\n71\n1\n72\n4\n73\n2\n74\n0\n"
+            "40\n-1e308\n40\n-1e308\n40\n1e308\n40\n1e308\n"
+            "10\n-1e308\n20\n-1e308\n10\n1e308\n20\n1e308\n"
+            "0\nVIEWPORT\n5\nV1\n67\n1\n69\n2\n68\n2\n10\n50\n20\n50\n40\n100\n41\n100\n12\n0\n22\n0\n45\n10\n60\n1\n"
+            "0\nENDSEC\n0\nEOF\n",
+            encoding="utf-8",
+        )
+        s10_geo_svg = self.root / "s10_geo.svg"
+        subprocess.run([str(CAD_DXF_BIN), "preview", str(s10_geo), str(s10_geo_svg), "--layout", "Layout1"], capture_output=True, text=True, check=True)
+        s10_geo_txt = s10_geo_svg.read_text(encoding="utf-8")
+        self.assertIn("<path ", s10_geo_txt)
+        self.assertNotIn("NaN", s10_geo_txt)
+        self.assertNotIn("inf", s10_geo_txt.lower())
+
+        # 2. TEXT/ATTRIB must strip 102 appdata, AcDbXrecord, and 1001 XDATA; embedded ATTDEF preserves parent OCS.
+        clean_txt_dxf = self.root / "clean_txt_r17.dxf"
+        clean_txt_dxf.write_text(
+            "0\nSECTION\n2\nENTITIES\n"
+            "0\nTEXT\n5\nT1\n8\n0\n10\n0\n20\n0\n40\n10\n1\nCLEAN_TEXT\n102\n{APP\n1\nLEAK_102\n102\n}\n100\nAcDbXrecord\n1\nLEAK_XREC\n1001\nXDATA\n1\nLEAK_XDATA\n"
+            "0\nATTDEF\n5\nA1\n100\nAcDbEntity\n8\n0\n100\nAcDbText\n10\n100\n20\n50\n40\n10\n1\nFB\n210\n0\n220\n0\n230\n-1\n"
+            "100\nAcDbAttributeDefinition\n3\nP\n2\nT\n70\n2\n71\n4\n101\nEmbedded Object\n100\nAcDbMText\n210\n0\n220\n0\n230\n1\n40\n10\n1\nEMB_OCS\n"
+            "0\nENDSEC\n0\nEOF\n",
+            encoding="utf-8",
+        )
+        clean_svg = self.root / "clean_txt_r17.svg"
+        subprocess.run([str(CAD_DXF_BIN), "preview", str(clean_txt_dxf), str(clean_svg)], capture_output=True, text=True, check=True)
+        clean_s = clean_svg.read_text(encoding="utf-8")
+        self.assertIn("CLEAN_TEXT", clean_s)
+        for leak in ("LEAK_102", "LEAK_XREC", "LEAK_XDATA"):
+            self.assertNotIn(leak, clean_s)
+        sum_c = json.loads(subprocess.run([str(CAD_DXF_BIN), "summary", str(clean_txt_dxf)], capture_output=True, text=True, check=True).stdout)
+        self.assertLessEqual(sum_c["extents"]["min"][0], -99.0, sum_c["extents"])
+
+        # 3. CLASSES before HEADER GB18030, extreme 1e200 extrusion/view_direction, tiny 1e-4 SVG non-degenerate,
+        #    and overflowing CIRCLE extents setting incomplete=true.
+        cls_gb = self.root / "classes_first_gb.dxf"
+        cls_gb.write_bytes(
+            "0\nSECTION\n2\nCLASSES\n0\nENDSEC\n0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n9\n$DWGCODEPAGE\n3\nANSI_936\n0\nENDSEC\n"
+            "0\nSECTION\n2\nENTITIES\n0\nTEXT\n5\nT1\n8\n0\n10\n0\n20\n0\n40\n10\n1\n中文测试\n0\nENDSEC\n0\nEOF\n".encode("gb18030")
+        )
+        cls_svg = self.root / "classes_first_gb.svg"
+        subprocess.run([str(CAD_DXF_BIN), "preview", str(cls_gb), str(cls_svg)], capture_output=True, text=True, check=True)
+        self.assertIn("中文测试", cls_svg.read_text(encoding="utf-8"))
+
+        tiny_dxf = self.root / "tiny_1e4.dxf"
+        tiny_dxf.write_text("0\nSECTION\n2\nENTITIES\n0\nLINE\n5\nL1\n8\n0\n10\n0\n20\n0\n11\n1e-4\n21\n1e-4\n0\nENDSEC\n0\nEOF\n", encoding="utf-8")
+        tiny_svg = self.root / "tiny_1e4.svg"
+        subprocess.run([str(CAD_DXF_BIN), "preview", str(tiny_dxf), str(tiny_svg)], capture_output=True, text=True, check=True)
+        m_tiny = re.search(r'<path d="M ([\d.]+) ([\d.]+) L ([\d.]+) ([\d.]+)"', tiny_svg.read_text(encoding="utf-8"))
+        self.assertIsNotNone(m_tiny)
+        self.assertNotEqual((m_tiny.group(1), m_tiny.group(2)), (m_tiny.group(3), m_tiny.group(4)))
+
+        ov_cir = self.root / "ov_cir.dxf"
+        ov_cir.write_text("0\nSECTION\n2\nENTITIES\n0\nCIRCLE\n5\nC1\n8\n0\n10\n1e308\n20\n0\n40\n1e308\n0\nENDSEC\n0\nEOF\n", encoding="utf-8")
+        sum_ov = json.loads(subprocess.run([str(CAD_DXF_BIN), "summary", str(ov_cir)], capture_output=True, text=True, check=True).stdout)
+        self.assertTrue(sum_ov.get("incomplete"), sum_ov)

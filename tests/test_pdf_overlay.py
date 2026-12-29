@@ -539,6 +539,48 @@ class OverlayTest(unittest.TestCase):
                 self.assertEqual(r_os.returncode, 2, f"rc={r_os.returncode} stderr={r_os.stderr}")
                 self.assertFalse(json.loads(r_os.stdout)["ok"])
 
+        # R17: ObjStm index desync (/N 0 + extra pair, % comment, NUL, NBSP) must return rc=2 JSON (never SIGABRT).
+        for label, n_val, first_val, idx_bytes in (
+            ("n0_extra", 0, 6, b"99 0  "),
+            ("pct_comment", 1, 16, b"% 99 0\n10 50016 "),
+            ("nul_sep", 1, 16, b"10\x0050002 0 11 0 "),
+            ("nbsp_sep", 1, 15, b"10 50002\xc2\xa011 0  "),
+        ):
+            with self.subTest(label=label):
+                body = idx_bytes + b"[" * 20000 + b"1" + b"]" * 20000 + b" 1"
+                comp = zlib.compress(body)
+                objstm = (
+                    f"<< /Type /ObjStm /N {n_val} /First {first_val} /Filter /FlateDecode /Length {len(comp)} >>\n"
+                    f"stream\n"
+                ).encode() + comp + b"\nendstream"
+                plot(self.gen, "1 w 20 30 m 120 30 l S", extras=[objstm])
+                r_desync = self.invoke(self.root / f"out_{label}")
+                self.assertEqual(r_desync.returncode, 2, f"rc={r_desync.returncode} stderr={r_desync.stderr}")
+                self.assertFalse(json.loads(r_desync.stdout)["ok"])
+
+        # R17: Overlapping streams pointing to a shared trailing endstream must be rejected cleanly.
+        raw_ov = bytearray(b"%PDF-1.6\n")
+        ov_offs = []
+        ov_offs.append(len(raw_ov))
+        raw_ov.extend(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+        ov_offs.append(len(raw_ov))
+        raw_ov.extend(b"2 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 200 200] >>\nendobj\n")
+        ov_offs.append(len(raw_ov))
+        raw_ov.extend(b"3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n")
+        for k in range(4, 24):
+            ov_offs.append(len(raw_ov))
+            raw_ov.extend(f"{k} 0 obj\n<< /Length 20000 >>\nstream\n".encode())
+        raw_ov.extend(b"0 0 m 100 0 l S\n" + b" " * 20000 + b"\nendstream\nendobj\n")
+        sx_ov = len(raw_ov)
+        raw_ov.extend(f"xref\n0 {len(ov_offs)+1}\n0000000000 65535 f \n".encode())
+        for off in ov_offs:
+            raw_ov.extend(f"{off:010d} 00000 n \n".encode())
+        raw_ov.extend(f"trailer\n<< /Size {len(ov_offs)+1} /Root 1 0 R >>\nstartxref\n{sx_ov}\n%%EOF\n".encode())
+        self.gen.write_bytes(raw_ov)
+        r_ov = self.invoke(self.root / "out_overlap", pages=(2, 1))
+        self.assertEqual(r_ov.returncode, 2, f"rc={r_ov.returncode} stderr={r_ov.stderr}")
+        self.assertFalse(json.loads(r_ov.stdout)["ok"])
+
     def test_wrapper_rejects_empty_and_dir_like_ac_tools_bin(self):
         script = self.root / "skill/scripts/pdf_overlay.py"
         script.parent.mkdir(parents=True, exist_ok=True)

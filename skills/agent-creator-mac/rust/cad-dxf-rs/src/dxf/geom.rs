@@ -235,11 +235,18 @@ fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 }
 
 fn normalize3(v: [f64; 3]) -> [f64; 3] {
-    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if l < 1e-12 {
+    let m = v[0].abs().max(v[1].abs()).max(v[2].abs());
+    if !m.is_finite() || m == 0.0 {
+        return [1.0, 0.0, 0.0];
+    }
+    let sx = v[0] / m;
+    let sy = v[1] / m;
+    let sz = v[2] / m;
+    let l = (sx * sx + sy * sy + sz * sz).sqrt();
+    if !l.is_finite() || l < 1e-12 {
         [1.0, 0.0, 0.0]
     } else {
-        [v[0] / l, v[1] / l, v[2] / l]
+        [sx / l, sy / l, sz / l]
     }
 }
 
@@ -413,9 +420,23 @@ pub fn tessellate_spline(
             &owned_knots
         };
 
+        // Normalize extreme knot ranges (e.g. [-1e308, 1e308]) into [-1, 1] so
+        // `t_max - t_min` and de Boor ratios never overflow `f64`.
+        let norm_knots: Vec<f64>;
+        let kv: &[f64] = if !(kv[n_ctrl] - kv[p]).is_finite() {
+            let max_k = kv.iter().fold(0.0_f64, |acc, &k| acc.max(k.abs()));
+            if !max_k.is_finite() || max_k <= 0.0 {
+                return Vec::new();
+            }
+            norm_knots = kv.iter().map(|&k| k / max_k).collect();
+            &norm_knots
+        } else {
+            kv
+        };
+
         let t_min = kv[p];
         let t_max = kv[n_ctrl];
-        if (t_max - t_min).abs() < 1e-12 {
+        if !t_min.is_finite() || !t_max.is_finite() || (t_max - t_min).abs() < 1e-12 {
             let mut out = control_points.to_vec();
             if closed && out.len() > 2 {
                 out.push(out[0]);
