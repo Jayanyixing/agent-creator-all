@@ -564,6 +564,12 @@ def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False
         raise ValueError("Specify both --eye and --target together")
     if src is not None and not live and not args.info and not args.output and not args.save_blend:
         raise ValueError("Specify at least one of --output, --save-blend, or --info")
+    # Reject symlink output targets BEFORE opening/importing a new file so a live
+    # Blender session is never mutated or wiped on invalid output paths.
+    # When src is None (rendering the already-open live scene), defer until after
+    # _check_external_images/_check_save_blend_libraries (zero mutation occurs in between).
+    if src is not None and not args.info:
+        _reject_symlink_outputs(args)
 
     ext = src.suffix.lower() if src else ""
     is_blend = ext == ".blend"
@@ -854,7 +860,7 @@ def _load_lights(bpy, sc, lights_path: Path) -> None:
         bottom = lt.get("bottom")
         yaw = lt.get("yaw", 0.0)
         if not (isinstance(ps, (list, tuple)) and len(ps) == 2 and all(
-            isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) and x > 0 for x in ps
+            isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) and x >= 0 for x in ps
         )):
             raise ValueError(f"Light entry {i} has invalid plan_size")
         if not (isinstance(ctr, (list, tuple)) and len(ctr) >= 2 and all(

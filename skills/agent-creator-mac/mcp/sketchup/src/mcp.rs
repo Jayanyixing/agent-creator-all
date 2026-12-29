@@ -1089,8 +1089,76 @@ impl McpServer {
                     fp.display()
                 ));
             }
-            let bytes = fs::read(&fp)
-                .map_err(|e| format!("Failed to read captured image '{}': {e}", fp.display()))?;
+            const MAX_CAPTURE_BYTES: u64 = 64 * 1024 * 1024;
+            let lmeta = fs::symlink_metadata(&fp).map_err(|e| {
+                format!(
+                    "capture_views shot #{} missing captured file '{}': {e}",
+                    idx + 1,
+                    fp.display()
+                )
+            })?;
+            if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+                return Err(format!(
+                    "capture_views shot #{} path '{}' is not a regular file",
+                    idx + 1,
+                    fp.display()
+                ));
+            }
+            let fp_canon = fs::canonicalize(&fp).map_err(|e| {
+                format!(
+                    "capture_views shot #{} cannot resolve '{}': {e}",
+                    idx + 1,
+                    fp.display()
+                )
+            })?;
+            if !fp_canon.starts_with(&scratch_canon) {
+                return Err(format!(
+                    "capture_views shot #{} resolved path '{}' escapes fresh scratch directory",
+                    idx + 1,
+                    fp_canon.display()
+                ));
+            }
+            if lmeta.len() > MAX_CAPTURE_BYTES {
+                return Err(format!(
+                    "capture_views shot #{} '{}' exceeds {} MiB safety limit",
+                    idx + 1,
+                    fp.display(),
+                    MAX_CAPTURE_BYTES / (1024 * 1024)
+                ));
+            }
+            let mut open_opts = fs::OpenOptions::new();
+            open_opts.read(true);
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                // O_NONBLOCK (0x0004) + O_NOFOLLOW (0x0100) prevent FIFO hangs and TOCTOU symlink swaps.
+                open_opts.custom_flags(0x0004 | 0x0100);
+            }
+            let mut f = open_opts
+                .open(&fp_canon)
+                .map_err(|e| format!("Failed to open captured image '{}': {e}", fp.display()))?;
+            let fmeta = f
+                .metadata()
+                .map_err(|e| format!("Failed to inspect captured image '{}': {e}", fp.display()))?;
+            if !fmeta.is_file() || fmeta.len() > MAX_CAPTURE_BYTES {
+                return Err(format!(
+                    "Captured image '{}' is not a valid regular file within size limit",
+                    fp.display()
+                ));
+            }
+            let mut bytes = Vec::with_capacity(usize::try_from(fmeta.len()).unwrap_or(0));
+            std::io::Read::read_to_end(
+                &mut std::io::Read::take(&mut f, MAX_CAPTURE_BYTES + 1),
+                &mut bytes,
+            )
+            .map_err(|e| format!("Failed to read captured image '{}': {e}", fp.display()))?;
+            if bytes.len() as u64 > MAX_CAPTURE_BYTES {
+                return Err(format!(
+                    "Captured image '{}' exceeds {} MiB safety limit",
+                    fp.display(),
+                    MAX_CAPTURE_BYTES / (1024 * 1024)
+                ));
+            }
             if bytes.is_empty() {
                 return Err(format!(
                     "Captured image '{}' is empty (0 bytes)",

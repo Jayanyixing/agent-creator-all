@@ -2475,6 +2475,72 @@ rl.on('close', () => process.exit(0));
                 self.assertNotIn("connection refused", txt)
             self.assertFalse(dang_target.exists())
 
+            # R21 (M4 P2): direct mode export_for_render rejects direct dang_link & reg_file BEFORE bridge,
+            # and direct mode save_model(path="   ") attempts in-place save (reaches bridge instead of path-absolute error).
+            m4_calls = [
+                ("export_for_render", {"folder": str(dang_link), "overwrite": True}),
+                ("export_for_render", {"folder": str(reg_file), "overwrite": True}),
+                ("save_model", {"path": "   "}),
+            ]
+            m4_res = self._tool_calls(env_direct, *m4_calls)
+            for idx in (0, 1):
+                self.assertTrue(m4_res[idx].get("isError"), m4_res[idx])
+                txt = m4_res[idx]["content"][0]["text"].lower()
+                self.assertNotIn("connection refused", txt, txt)
+            self.assertNotIn("must be absolute", m4_res[2]["content"][0]["text"].lower(), m4_res[2])
+
+            # R21 (M2 P1): capture_views MUST reject scratch symlinks (external PNG exfiltration & FIFO hang).
+            import socket as _sock, threading as _thr
+            ext_secret = root / "r21_ext_secret.png"
+            ext_secret.write_bytes(_make_valid_png())
+            fifo_path = root / "r21_trap.fifo"
+            os.mkfifo(fifo_path)
+            mode_box = ["sym_png"]
+            srv = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(4)
+            port = srv.getsockname()[1]
+
+            def _serve_capture_trap():
+                import re as _re
+                srv.settimeout(5.0)
+                for _ in range(4):
+                    try:
+                        conn, _ = srv.accept()
+                    except OSError:
+                        break
+                    with conn:
+                        data = b""
+                        while b"\n" not in data:
+                            chunk = conn.recv(65536)
+                            if not chunk:
+                                break
+                            data += chunk
+                        req = json.loads(data.decode("utf-8"))
+                        code = req.get("params", {}).get("code", "")
+                        m = _re.search(r'"output_dir"\s*=>\s*"([^"]+)"', code) or _re.search(r'"output_dir"\s*:\s*"([^"]+)"', code)
+                        sc_dir = Path(m.group(1)) if m else root
+                        target_link = sc_dir / "cap_01_trap.png"
+                        if target_link.exists() or target_link.is_symlink():
+                            target_link.unlink()
+                        target_link.symlink_to(ext_secret if mode_box[0] == "sym_png" else fifo_path)
+                        payload = json.dumps({"captures": [{"write_ok": True, "path": str(target_link), "format": "png", "filename": "01_trap.png", "label": "trap"}]})
+                        resp = {"id": req.get("id"), "result": {"success": True, "result": payload}}
+                        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                srv.close()
+
+            th = _thr.Thread(target=_serve_capture_trap, daemon=True)
+            th.start()
+            env_trap = dict(os.environ, SKETCHUP_MCP_ENHANCED="1", SKETCHUP_MCP_NATIVE_BRIDGE="1", SKETCHUP_MCP_PORT=str(port))
+            env_trap.pop("SKETCHUP_MCP_UPSTREAM", None)
+            r_sym = self._tool_calls(env_trap, ("capture_views", {"views": ["current"], "format": "png"}))[0]
+            self.assertTrue(r_sym.get("isError"), f"Scratch symlink PNG must be rejected: {r_sym}")
+            self.assertNotIn("image", [b.get("type") for b in r_sym.get("content", [])])
+            mode_box[0] = "fifo"
+            r_fifo = self._tool_calls(env_trap, ("capture_views", {"views": ["current"], "format": "png"}))[0]
+            self.assertTrue(r_fifo.get("isError"), f"Scratch symlink FIFO must be rejected without hanging: {r_fifo}")
+            th.join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

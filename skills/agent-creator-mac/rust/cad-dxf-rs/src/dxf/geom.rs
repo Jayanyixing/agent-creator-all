@@ -263,18 +263,28 @@ pub fn hatch_parameter(angle_deg: f64, ratio: f64) -> f64 {
 }
 
 /// Tessellate a single bulge segment from `p1` to `p2` (appending points AFTER `p1`, ending at `p2`).
-pub fn tessellate_bulge_segment(p1: Point2, p2: Point2, bulge: f64, out: &mut Vec<Point2>) {
+/// Returns `true` if the arc geometry overflowed `f64` (and had to fall back to a straight chord).
+pub fn tessellate_bulge_segment(p1: Point2, p2: Point2, bulge: f64, out: &mut Vec<Point2>) -> bool {
+    if !bulge.is_finite() {
+        out.push(p2);
+        return true;
+    }
     let dx = p2.x - p1.x;
     let dy = p2.y - p1.y;
     let chord = dx.hypot(dy);
-    if chord < 1e-12 || bulge.abs() < 1e-9 || !bulge.is_finite() {
+    if !chord.is_finite() {
         out.push(p2);
-        return;
+        return true;
+    }
+    if chord < 1e-12 || bulge.abs() < 1e-9 {
+        out.push(p2);
+        return false;
     }
 
     let theta = 4.0 * bulge.atan(); // signed included angle (+CCW, -CW)
     let half_d = 0.5 * chord;
-    let h = half_d * (1.0 - bulge * bulge) / (2.0 * bulge);
+    // Compute `(1 - bulge^2) / (2 * bulge)` as `0.5 / bulge - 0.5 * bulge` to avoid premature `bulge^2` overflow.
+    let h = half_d * (0.5 / bulge - 0.5 * bulge);
     let mid_x = 0.5 * (p1.x + p2.x);
     let mid_y = 0.5 * (p1.y + p2.y);
     // Unit left perpendicular to p1 -> p2
@@ -283,20 +293,31 @@ pub fn tessellate_bulge_segment(p1: Point2, p2: Point2, bulge: f64, out: &mut Ve
     let cx = mid_x + nx * h;
     let cy = mid_y + ny * h;
     let r = (p1.x - cx).hypot(p1.y - cy);
-    if !r.is_finite() || r < 1e-12 {
+    if !h.is_finite() || !cx.is_finite() || !cy.is_finite() || !r.is_finite() {
         out.push(p2);
-        return;
+        return true;
+    }
+    if r < 1e-12 {
+        out.push(p2);
+        return false;
     }
 
     let start_angle = (p1.y - cy).atan2(p1.x - cx);
     let steps = ((theta.abs() / (PI / 24.0)).ceil() as usize).clamp(4, 128);
+    let mut overflowed = false;
     for i in 1..steps {
         let frac = (i as f64) / (steps as f64);
         let ang = start_angle + theta * frac;
         let (s, c) = ang.sin_cos();
-        out.push(Point2::new(cx + r * c, cy + r * s));
+        let pt = Point2::new(cx + r * c, cy + r * s);
+        if pt.is_finite() {
+            out.push(pt);
+        } else {
+            overflowed = true;
+        }
     }
     out.push(p2);
+    overflowed
 }
 
 /// Sample a full circle into `segments` vertices (closed loop: first == last).

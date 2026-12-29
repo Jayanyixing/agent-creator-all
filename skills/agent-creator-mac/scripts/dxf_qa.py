@@ -321,7 +321,7 @@ def read_dxf(path):
         info = ezdxf.lldxf.validator.dxf_info(io.TextIOWrapper(io.BytesIO(payload), encoding="ascii", errors="ignore"))
         cp_map = {
             "UTF-8": "utf-8", "UTF8": "utf-8",
-            "ANSI_874": "cp874",
+            "ANSI_874": "cp874", "CP874": "cp874", "WINDOWS_874": "cp874", "TIS_620": "cp874",
             "ANSI_932": "cp932", "SHIFT_JIS": "cp932", "SJIS": "cp932", "CP932": "cp932",
             "ANSI_936": "gb18030", "GBK": "gb18030", "GB2312": "gb18030", "GB18030": "gb18030", "CP936": "gb18030",
             "ANSI_949": "cp949", "CP949": "cp949", "KS_C_5601": "cp949",

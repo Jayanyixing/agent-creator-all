@@ -326,7 +326,7 @@ pub fn status(auto_launch: bool) -> Value {
         );
         if let Some(u) = obj.get("insunits").and_then(|v| v.as_i64()) {
             if u >= 0 {
-                obj.insert("units_name".into(), json!(unit_name(u as i32)));
+                obj.insert("units_name".into(), json!(unit_name(u)));
             }
         }
         let doc_count = obj.get("doc_count").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -592,7 +592,7 @@ pub fn doc_info(timeout_secs: f64) -> Value {
     let ctab = &r[2];
     let tilemode = &r[3];
     let cvport = &r[4];
-    let insunits = r[5].as_i64().unwrap_or(0) as i32;
+    let insunits = r[5].as_i64().unwrap_or(0);
     let viewctr = &r[6];
     let viewsize = &r[7];
     let extmin = &r[8];

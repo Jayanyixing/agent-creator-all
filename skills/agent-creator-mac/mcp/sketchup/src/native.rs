@@ -150,9 +150,13 @@ impl Desktop {
                 let overwrite =
                     args.as_object_mut().unwrap().remove("overwrite") == Some(json!(true));
                 let file = args["path"].as_str().unwrap_or("");
-                if file.is_empty() {
+                let is_in_place_save = name == "save_model" && file.trim().is_empty();
+                if file.is_empty() || is_in_place_save {
                     if name != "save_model" {
                         return Err("Missing path.".into());
+                    }
+                    if is_in_place_save {
+                        args.as_object_mut().unwrap().remove("path");
                     }
                 } else {
                     if file.ends_with('/')

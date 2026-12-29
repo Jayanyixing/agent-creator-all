@@ -1363,3 +1363,91 @@ raise ValueError('drawing failed')
         res_vpng = json.loads(subprocess.run([str(CAD_DXF_BIN), "preview", str(vp_many_dxf), str(vp_png), "--layout", "Layout1", "--dpi", "72"], capture_output=True, text=True, check=True, timeout=15).stdout)
         self.assertTrue(res_vpng["ok"], res_vpng)
         self.assertTrue(vp_png.is_file() and vp_png.stat().st_size > 100)
+
+        # R21 CAD checks:
+        # 1. C1: Constant ATTDEF (including narrow-wrapped MTEXT) & DIMENSION work-cost capped in INSERT arrays.
+        att_bomb = self.root / "r21_attdef_bomb.dxf"
+        big_txt = "X" * 3000
+        att_bomb.write_text(
+            "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n5\nB1\n2\nAB\n10\n0\n20\n0\n"
+            f"0\nATTDEF\n5\nAD1\n8\n0\n10\n0\n20\n0\n40\n5\n1\n{big_txt}\n2\nT\n70\n2\n"
+            f"101\nEmbedded Object\n100\nAcDbMText\n10\n0\n20\n0\n40\n5\n41\n0.01\n1\n{big_txt}\n"
+            f"0\nDIMENSION\n5\nDM1\n8\n0\n10\n0\n20\n0\n11\n5\n21\n5\n70\n32\n1\n{big_txt}\n13\n0\n23\n0\n14\n10\n24\n0\n"
+            "0\nENDBLK\n5\nB2\n0\nENDSEC\n"
+            "0\nSECTION\n2\nENTITIES\n"
+            "0\nINSERT\n5\nI1\n8\n0\n2\nAB\n10\n0\n20\n0\n70\n100\n71\n50\n44\n10\n45\n10\n"
+            "0\nENDSEC\n0\nEOF\n",
+            encoding="utf-8",
+        )
+        att_svg = self.root / "r21_attdef_bomb.svg"
+        res_att = json.loads(subprocess.run([str(CAD_DXF_BIN), "preview", str(att_bomb), str(att_svg)], capture_output=True, text=True, check=True, timeout=5).stdout)
+        self.assertTrue(res_att.get("incomplete"), res_att)
+        self.assertLess(att_svg.stat().st_size, 5 * 1024 * 1024)
+
+        # 2. C3: PaperSpace viewport TEXT whose anchor lies outside viewport border while body crosses inside is rendered.
+        vp_txt = self.root / "r21_vp_text.dxf"
+        vp_txt.write_text(
+            "0\nSECTION\n2\nENTITIES\n"
+            "0\nTEXT\n5\nT1\n8\n0\n10\n-10\n20\n50\n40\n10\n1\nLIVING_ROOM_LABEL_VISIBLE\n"
+            "0\nVIEWPORT\n5\nV1\n67\n1\n69\n2\n68\n2\n10\n50\n20\n50\n40\n100\n41\n100\n12\n50\n22\n50\n45\n100\n"
+            "0\nENDSEC\n0\nEOF\n",
+            encoding="utf-8",
+        )
+        vp_txt_svg = self.root / "r21_vp_text.svg"
+        subprocess.run([str(CAD_DXF_BIN), "preview", str(vp_txt), str(vp_txt_svg), "--layout", "Layout1"], capture_output=True, text=True, check=True, timeout=10)
+        self.assertIn("LIVING_ROOM_LABEL_VISIBLE", vp_txt_svg.read_text(encoding="utf-8"))
+
+        # 3. C4: 1500 overlapping full-canvas PaperSpace VPs at 300 DPI cap cleanly & fast.
+        vp_dos = self.root / "r21_vp_dos.dxf"
+        vd = ["0\nSECTION\n2\nENTITIES\n0\nLINE\n5\nL1\n8\n0\n10\n0\n20\n0\n11\n10\n21\n10\n"]
+        for i in range(1500):
+            vd.append(f"0\nVIEWPORT\n5\nV{i:X}\n67\n1\n69\n{i + 2}\n68\n2\n10\n50\n20\n50\n40\n100\n41\n100\n12\n5\n22\n5\n45\n20\n")
+        vd.append("0\nENDSEC\n0\nEOF\n")
+        vp_dos.write_text("".join(vd), encoding="utf-8")
+        res_vdos = json.loads(subprocess.run([str(CAD_DXF_BIN), "preview", str(vp_dos), str(self.root / "r21_vp_dos.png"), "--layout", "Layout1", "--dpi", "300"], capture_output=True, text=True, check=True, timeout=10).stdout)
+        self.assertTrue(res_vdos.get("incomplete"), res_vdos)
+
+        # 4. C5: PaperSpace entity with 330=*Paper_Space and omitted 67 must NOT leak into ModelSpace.
+        ps_leak = self.root / "r21_ps_330.dxf"
+        ps_leak.write_text(
+            "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n"
+            "0\nBLOCK_RECORD\n5\n1F\n2\n*Model_Space\n"
+            "0\nBLOCK_RECORD\n5\n1B\n2\n*Paper_Space\n"
+            "0\nENDTAB\n0\nENDSEC\n"
+            "0\nSECTION\n2\nENTITIES\n"
+            "0\nLINE\n5\nPL1\n330\n1B\n8\n0\n10\n0\n20\n0\n11\n100\n21\n0\n"
+            "0\nENDSEC\n"
+            "0\nSECTION\n2\nOBJECTS\n"
+            "0\nLAYOUT\n5\n20\n100\nAcDbLayout\n1\nModel\n71\n0\n330\n1F\n"
+            "0\nLAYOUT\n5\n21\n100\nAcDbLayout\n1\nLayout1\n71\n1\n330\n1B\n"
+            "0\nENDSEC\n0\nEOF\n",
+            encoding="utf-8",
+        )
+        sum_ps = json.loads(subprocess.run([str(CAD_DXF_BIN), "summary", str(ps_leak)], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(sum_ps["total_entities"], 0, sum_ps)
+        self.assertEqual(sum_ps["layouts"][0]["entity_count"], 1, sum_ps)
+
+        # 5. C6/C7/C9a: i64 SPLINE 71 & $INSUNITS, bulge=1e160 finite arc / chord=1e308 bulge=10 incomplete,
+        # zero-weight rational SPLINE incomplete in summary, and 15k HATCH edges fast O(N).
+        edge_r21 = self.root / "r21_i64_bulge_zero_w.dxf"
+        edge_r21.write_text(
+            "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1027\n9\n$INSUNITS\n70\n5000000000\n0\nENDSEC\n"
+            "0\nSECTION\n2\nENTITIES\n"
+            "0\nSPLINE\n5\nS1\n8\n0\n70\n8\n71\n5000000000\n72\n0\n73\n2\n10\n0\n20\n0\n10\n10\n20\n0\n"
+            "0\nSPLINE\n5\nS2\n8\n0\n70\n12\n71\n1\n72\n4\n73\n2\n40\n0\n40\n0\n40\n1\n40\n1\n41\n0\n41\n0\n10\n0\n20\n0\n10\n10\n20\n0\n"
+            "0\nLWPOLYLINE\n5\nP1\n8\n0\n90\n2\n70\n0\n10\n0\n20\n0\n42\n10\n10\n1e308\n20\n0\n"
+            "0\nENDSEC\n0\nEOF\n",
+            encoding="utf-8",
+        )
+        sum_e21 = json.loads(subprocess.run([str(CAD_DXF_BIN), "summary", str(edge_r21)], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(sum_e21["units"], 5000000000, sum_e21)
+        self.assertIn("Unknown(5000000000)", sum_e21["units_name"])
+        self.assertTrue(sum_e21.get("incomplete"), sum_e21)
+
+        hatch_15k = self.root / "r21_hatch_15k.dxf"
+        hp = ["0\nSECTION\n2\nENTITIES\n0\nHATCH\n5\nH1\n8\n0\n2\nSOLID\n70\n1\n71\n0\n91\n1\n92\n0\n93\n15000\n"]
+        for i in range(15000):
+            hp.append(f"72\n1\n10\n{i * 10}\n20\n0\n11\n{i * 10 + 5}\n21\n0\n")
+        hp.append("97\n0\n75\n0\n76\n1\n0\nENDSEC\n0\nEOF\n")
+        hatch_15k.write_text("".join(hp), encoding="utf-8")
+        subprocess.run([str(CAD_DXF_BIN), "preview", str(hatch_15k), str(self.root / "r21_hatch_15k.svg")], capture_output=True, text=True, check=True, timeout=5)

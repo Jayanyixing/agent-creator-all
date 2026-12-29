@@ -198,12 +198,82 @@ impl DxfEntity {
     }
 }
 
+fn entity_top_level_handle(entity: &DxfEntity, code: i32) -> Option<String> {
+    let mut appdata_depth = 0usize;
+    for t in &entity.tags {
+        if t.code == 1001 {
+            break;
+        }
+        if t.code == 102 {
+            let vt = t.value.trim();
+            if vt.starts_with('{') {
+                appdata_depth += 1;
+            } else if vt == "}" {
+                appdata_depth = appdata_depth.saturating_sub(1);
+            }
+            continue;
+        }
+        if appdata_depth == 0 && t.code == code {
+            let h = t.value.trim().to_ascii_uppercase();
+            if !h.is_empty() {
+                return Some(h);
+            }
+        }
+    }
+    None
+}
+
 fn push_normalized_entity_tags(entity: &DxfEntity, out: &mut Vec<NormTag>) {
     for t in &entity.tags {
         out.push(normalize_tag(t));
     }
+    if entity.sub_entities.is_empty() {
+        return;
+    }
+    // Match ezdxf's canonical sub-entity 330 owner handles on POLYLINE/INSERT sequences:
+    // ezdxf.new() writes VERTEX/ATTRIB with 330=<layout> and SEQEND with 330=<parent>,
+    // whereas ezdxf.read()+saveas() writes VERTEX/ATTRIB with 330=<parent> and SEQEND with 330=<layout>.
+    // Only canonicalize when 330 is one of {parent_handle, parent_owner} so real tampering still diffs.
+    let parent_handle = entity_top_level_handle(entity, 5);
+    let parent_owner = entity_top_level_handle(entity, 330);
     for sub in &entity.sub_entities {
-        push_normalized_entity_tags(sub, out);
+        let mut in_xdata = false;
+        let mut appdata_depth = 0usize;
+        for t in &sub.tags {
+            if t.code == 1001 {
+                in_xdata = true;
+            } else if !in_xdata && t.code == 102 {
+                let vt = t.value.trim();
+                if vt.starts_with('{') {
+                    appdata_depth += 1;
+                } else if vt == "}" {
+                    appdata_depth = appdata_depth.saturating_sub(1);
+                }
+            }
+            if !in_xdata && appdata_depth == 0 && t.code == 330 {
+                if let (Some(ph), Some(po)) = (&parent_handle, &parent_owner) {
+                    let cur = t.value.trim().to_ascii_uppercase();
+                    if cur == *ph || cur == *po {
+                        let canonical = if sub.dxftype == "SEQEND" {
+                            po.clone()
+                        } else if sub.dxftype == "VERTEX" || sub.dxftype == "ATTRIB" {
+                            ph.clone()
+                        } else {
+                            cur
+                        };
+                        out.push(NormTag {
+                            code: 330,
+                            value: NormVal::Handle(canonical),
+                        });
+                        continue;
+                    }
+                }
+            }
+            out.push(normalize_tag(t));
+        }
+        for nested in &sub.sub_entities {
+            push_normalized_entity_tags(nested, out);
+        }
     }
 }
 

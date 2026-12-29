@@ -818,7 +818,7 @@ fn parse_header(
                 stream.is_r12 = vt.eq_ignore_ascii_case("AC1009");
             }
             "$INSUNITS" if tag.code == 70 => {
-                if let Some(v) = try_i32(vt) {
+                if let Some(v) = try_i64(vt) {
                     header.insunits = v;
                 }
             }
@@ -2237,8 +2237,12 @@ fn build_entity(etype: &str, rec: &[Tag<'_>], is_r12: bool) -> Entity {
                         }
                     }
                     71 => {
-                        if let Some(v) = try_i32(tag.value) {
-                            degree = v.max(1) as usize;
+                        if let Some(v) = try_i64(tag.value) {
+                            degree = if v <= 1 {
+                                1
+                            } else {
+                                usize::try_from(v).unwrap_or(usize::MAX)
+                            };
                         }
                     }
                     40 => {
@@ -3436,8 +3440,12 @@ fn parse_hatch(rec: &[Tag<'_>]) -> EntityKind {
                                     while i < n {
                                         match rec[i].code {
                                             94 => {
-                                                if let Some(v) = try_i32(rec[i].value) {
-                                                    degree = v.max(1) as usize;
+                                                if let Some(v) = try_i64(rec[i].value) {
+                                                    degree = if v <= 1 {
+                                                        1
+                                                    } else {
+                                                        usize::try_from(v).unwrap_or(usize::MAX)
+                                                    };
                                                 }
                                             }
                                             73 | 74 | 95 | 96 | 97 => {}

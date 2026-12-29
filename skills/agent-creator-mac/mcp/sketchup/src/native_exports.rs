@@ -89,6 +89,33 @@ fn publish(
 
 fn render(args: &Value, bridge: &mut Bridge) -> Result<Value, String> {
     let target = folder(args)?;
+    match fs::symlink_metadata(&target) {
+        Ok(m) if m.file_type().is_symlink() => {
+            let meta = fs::metadata(&target).map_err(|e| {
+                format!(
+                    "Output folder '{}' is a dangling or invalid symlink: {e}",
+                    target.display()
+                )
+            })?;
+            if !meta.is_dir() {
+                return Err(format!(
+                    "Output folder '{}' exists and is not a directory",
+                    target.display()
+                ));
+            }
+        }
+        Ok(m) if !m.is_dir() => {
+            return Err(format!(
+                "Output folder '{}' exists and is not a directory",
+                target.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!("Invalid output folder '{}': {e}", target.display()));
+        }
+    }
     let explicit_name = args["name"]
         .as_str()
         .map(validate_export_stem)

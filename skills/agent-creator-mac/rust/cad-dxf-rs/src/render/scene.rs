@@ -567,12 +567,8 @@ impl PrimTarget<'_> {
             return false;
         }
         if let Some(clip) = self.clip_cull {
-            let outer = safe_outer_clip(clip);
             if !(txt.pos.x - clip.min_x).is_finite() || !(clip.max_y - txt.pos.y).is_finite() {
                 return false;
-            }
-            if !outer.overlaps_bounds(txt.pos.x, txt.pos.y, txt.pos.x, txt.pos.y, 0.0) {
-                return true;
             }
             let margin = txt.height.abs().max(2.0);
             if !clip.overlaps_points(&corners, margin) {
@@ -900,7 +896,9 @@ pub fn build_scene(doc: &DxfDocument, layout_name: &str, mono: bool) -> Result<S
                 ));
             }
 
-            if expansion.is_exhausted() {
+            if expansion.is_exhausted()
+                || !expansion.take_units(5_000, "active viewport work limit reached")
+            {
                 scene.incomplete = true;
                 scene.warnings.push(
                     "Remaining active viewports omitted: preview work limit reached".to_string(),
@@ -1301,15 +1299,19 @@ fn emit_entity(
             let seg_count = if *closed { n } else { n - 1 };
             let mut local = Vec::with_capacity(n * 2);
             local.push(Point2::new(vertices[0].x, vertices[0].y));
+            let mut bulge_overflow = false;
             for i in 0..seg_count {
                 let v1 = vertices[i];
                 let v2 = vertices[(i + 1) % n];
-                tessellate_bulge_segment(
+                bulge_overflow |= tessellate_bulge_segment(
                     Point2::new(v1.x, v1.y),
                     Point2::new(v2.x, v2.y),
                     v1.bulge,
                     &mut local,
                 );
+            }
+            if bulge_overflow {
+                expansion.partial(ent, "polyline arc bulge overflowed f64 projection");
             }
             let plane = ocs_tf.at_height(ocs_z, *elevation);
             let all_raw_finite = local.iter().all(|p| p.is_finite());
@@ -1453,10 +1455,14 @@ fn emit_entity(
             } else {
                 let mut local = Vec::with_capacity(n * 2);
                 local.push(vertices[0].0.xy());
+                let mut bulge_overflow = false;
                 for i in 0..seg_count {
                     let (p1, b1) = vertices[i];
                     let (p2, _) = vertices[(i + 1) % n];
-                    tessellate_bulge_segment(p1.xy(), p2.xy(), b1, &mut local);
+                    bulge_overflow |= tessellate_bulge_segment(p1.xy(), p2.xy(), b1, &mut local);
+                }
+                if bulge_overflow {
+                    expansion.partial(ent, "polyline arc bulge overflowed f64 projection");
                 }
                 let plane = ocs_tf.at_height(ocs_z, elevation.unwrap_or(vertices[0].0.z));
                 let all_raw_finite = local.iter().all(|p| p.is_finite());
@@ -1832,17 +1838,22 @@ fn emit_entity(
                         let n = vertices.len();
                         let seg_count = if *closed { n } else { n - 1 };
                         raw_pts.push(Point2::new(vertices[0].x, vertices[0].y));
+                        let mut bulge_overflow = false;
                         for i in 0..seg_count {
                             let v1 = vertices[i];
                             let v2 = vertices[(i + 1) % n];
                             let mut seg = Vec::new();
-                            tessellate_bulge_segment(
+                            bulge_overflow |= tessellate_bulge_segment(
                                 Point2::new(v1.x, v1.y),
                                 Point2::new(v2.x, v2.y),
                                 v1.bulge,
                                 &mut seg,
                             );
                             raw_pts.extend(seg);
+                        }
+                        if bulge_overflow {
+                            expansion
+                                .partial(ent, "hatch polyline arc bulge overflowed f64 projection");
                         }
                         if let Some(mapped) = map_ocs_loop(raw_pts, expansion, target.clip_cull) {
                             loops.push(mapped);
@@ -1978,6 +1989,43 @@ fn emit_entity(
                         };
                         let dedup_tol = (join_tol * 1e-3).max(1e-12);
 
+                        let cell_size = join_tol.max(1e-9);
+                        let origin_x = if bb.min_x.is_finite() { bb.min_x } else { 0.0 };
+                        let origin_y = if bb.min_y.is_finite() { bb.min_y } else { 0.0 };
+                        let cell_of = |p: Point2| -> Option<(i64, i64)> {
+                            let gx = ((p.x - origin_x) / cell_size).floor();
+                            let gy = ((p.y - origin_y) / cell_size).floor();
+                            if gx.is_finite()
+                                && gy.is_finite()
+                                && gx.abs() < 4e15
+                                && gy.abs() < 4e15
+                            {
+                                Some((gx as i64, gy as i64))
+                            } else {
+                                None
+                            }
+                        };
+                        let mut grid: std::collections::HashMap<(i64, i64), Vec<usize>> =
+                            std::collections::HashMap::with_capacity(raw_segs.len().min(65_536));
+                        let mut overflow_bucket: Vec<usize> = Vec::new();
+                        for (idx, seg) in raw_segs.iter().enumerate() {
+                            let c0 = cell_of(seg[0]);
+                            let c1 = cell_of(*seg.last().unwrap());
+                            match c0 {
+                                Some(k) => grid.entry(k).or_default().push(idx),
+                                None => overflow_bucket.push(idx),
+                            }
+                            if c1 != c0 {
+                                match c1 {
+                                    Some(k) => grid.entry(k).or_default().push(idx),
+                                    None => overflow_bucket.push(idx),
+                                }
+                            }
+                        }
+
+                        const MAX_CHAIN_PROBES: usize = 2_000_000;
+                        let mut probes = 0usize;
+                        let mut chain_capped = false;
                         let mut used = vec![false; raw_segs.len()];
                         let mut raw_loops: Vec<Vec<Point2>> = Vec::new();
                         for start_idx in 0..raw_segs.len() {
@@ -1986,9 +2034,9 @@ fn emit_entity(
                             }
                             used[start_idx] = true;
                             let mut cur = raw_segs[start_idx].clone();
-                            // Repeatedly attach matching unused edges to tail (or head) of `cur`,
-                            // handling reversed edges and out-of-order edge lists cleanly.
-                            loop {
+                            // Repeatedly attach matching unused edges to tail (or head) of `cur`
+                            // via O(1) 3x3 spatial-grid neighborhood queries.
+                            while !chain_capped {
                                 let cur_start = cur[0];
                                 let cur_end = *cur.last().unwrap();
                                 if cur.len() >= 3 && pt_dist(cur_start, cur_end) <= join_tol {
@@ -1996,10 +2044,16 @@ fn emit_entity(
                                 }
                                 let mut best: Option<(usize, bool, bool, f64)> = None;
                                 // (seg_idx, attach_to_head, reverse_seg, dist)
-                                for (cand_idx, cand) in raw_segs.iter().enumerate() {
+                                let mut check_cand = |cand_idx: usize| -> bool {
                                     if used[cand_idx] {
-                                        continue;
+                                        return false;
                                     }
+                                    probes += 1;
+                                    if probes > MAX_CHAIN_PROBES {
+                                        chain_capped = true;
+                                        return true;
+                                    }
+                                    let cand = &raw_segs[cand_idx];
                                     let cf = cand[0];
                                     let cl = *cand.last().unwrap();
                                     let d_tf = pt_dist(cur_end, cf);
@@ -2018,10 +2072,38 @@ fn emit_entity(
                                     if d_hf <= join_tol && best.is_none_or(|b| d_hf < b.3) {
                                         best = Some((cand_idx, true, true, d_hf));
                                     }
-                                    if best.is_some_and(|b| b.3 <= dedup_tol) {
-                                        break;
+                                    best.is_some_and(|b| b.3 <= dedup_tol)
+                                };
+
+                                'search: {
+                                    let mut keys = [None, None];
+                                    keys[0] = cell_of(cur_end);
+                                    let ks = cell_of(cur_start);
+                                    if ks != keys[0] {
+                                        keys[1] = ks;
+                                    }
+                                    for key in keys.into_iter().flatten() {
+                                        for dx in -1..=1 {
+                                            for dy in -1..=1 {
+                                                if let Some(bucket) =
+                                                    grid.get(&(key.0 + dx, key.1 + dy))
+                                                {
+                                                    for &cand_idx in bucket {
+                                                        if check_cand(cand_idx) {
+                                                            break 'search;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    for &cand_idx in &overflow_bucket {
+                                        if check_cand(cand_idx) {
+                                            break 'search;
+                                        }
                                     }
                                 }
+
                                 let Some((cand_idx, attach_head, reverse_seg, _)) = best else {
                                     break;
                                 };
@@ -2048,6 +2130,10 @@ fn emit_entity(
                             if cur.len() >= 2 {
                                 raw_loops.push(cur);
                             }
+                        }
+                        if chain_capped {
+                            expansion
+                                .partial(ent, "hatch boundary edge chaining exceeded work limit");
                         }
                         for raw_lp in raw_loops {
                             if let Some(mapped) = map_ocs_loop(raw_lp, expansion, target.clip_cull)

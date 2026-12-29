@@ -431,12 +431,14 @@ fn accumulate_entity_bbox_inner(
             for i in 0..seg_count {
                 let v1 = vertices[i];
                 let v2 = vertices[(i + 1) % n];
-                tessellate_bulge_segment(
+                if tessellate_bulge_segment(
                     Point2::new(v1.x, v1.y),
                     Point2::new(v2.x, v2.y),
                     v1.bulge,
                     &mut pts,
-                );
+                ) {
+                    bbox.overflowed = true;
+                }
             }
             for p in pts {
                 bbox.expand(ocs_tf.apply(p));
@@ -471,7 +473,9 @@ fn accumulate_entity_bbox_inner(
             for i in 0..seg_count {
                 let (p1, b1) = vertices[i];
                 let (p2, _) = vertices[(i + 1) % n];
-                tessellate_bulge_segment(p1.xy(), p2.xy(), b1, &mut pts);
+                if tessellate_bulge_segment(p1.xy(), p2.xy(), b1, &mut pts) {
+                    bbox.overflowed = true;
+                }
             }
             for p in pts {
                 bbox.expand(tf.apply(p));
@@ -526,6 +530,13 @@ fn accumulate_entity_bbox_inner(
                 .map(|p| xform.project_point(z_vec, *p))
                 .collect();
             let pts = tessellate_spline(*degree, knots, &c2, weights, &f2, (flags & 1) != 0);
+            let had_input = control_points.len() >= 2 || fit_points.len() >= 2;
+            if had_input && (pts.len() < 2 || pts.iter().any(|p| !p.is_finite())) {
+                expansion.partial(
+                    ent,
+                    "spline could not be evaluated (zero weights or overflow)",
+                );
+            }
             for p in pts {
                 bbox.expand(p);
             }
@@ -565,12 +576,14 @@ fn accumulate_entity_bbox_inner(
                         for i in 0..seg_count {
                             let v1 = vertices[i];
                             let v2 = vertices[(i + 1) % n];
-                            tessellate_bulge_segment(
+                            if tessellate_bulge_segment(
                                 Point2::new(v1.x, v1.y),
                                 Point2::new(v2.x, v2.y),
                                 v1.bulge,
                                 &mut pts,
-                            );
+                            ) {
+                                bbox.overflowed = true;
+                            }
                         }
                         for p in pts {
                             bbox.expand(ocs_tf.apply(p));
@@ -646,14 +659,25 @@ fn accumulate_entity_bbox_inner(
                                             "high-degree hatch spline exceeds evaluation limit",
                                         );
                                     } else {
-                                        for p in tessellate_spline(
+                                        let pts = tessellate_spline(
                                             *degree,
                                             knots,
                                             control_points,
                                             weights,
                                             fit_points,
                                             false,
-                                        ) {
+                                        );
+                                        let had_input =
+                                            control_points.len() >= 2 || fit_points.len() >= 2;
+                                        if had_input
+                                            && (pts.len() < 2 || pts.iter().any(|p| !p.is_finite()))
+                                        {
+                                            expansion.partial(
+                                                ent,
+                                                "hatch spline could not be evaluated (zero weights or overflow)",
+                                            );
+                                        }
+                                        for p in pts {
                                             bbox.expand(ocs_tf.apply(p));
                                         }
                                     }

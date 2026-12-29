@@ -96,7 +96,7 @@ pub const DEFAULT_DXF_VERSION: &str = "R2010";
 pub const DXF_VERSIONS: &[&str] = &["R12", "R2000", "R2004", "R2007", "R2010", "R2013", "R2018"];
 
 /// Map DXF `$INSUNITS` integer to human-readable name (matches `drawings.UNIT_NAMES`).
-pub fn unit_name(units: i32) -> String {
+pub fn unit_name(units: i64) -> String {
     match units {
         0 => "Unitless".to_string(),
         1 => "Inches".to_string(),
@@ -148,7 +148,7 @@ pub fn blank_dxf_bytes() -> Vec<u8> {
 #[derive(Debug, Clone)]
 pub struct Header {
     pub acadver: String,
-    pub insunits: i32,
+    pub insunits: i64,
     pub dwgcodepage: String,
     pub extmin: Option<Point3>,
     pub extmax: Option<Point3>,
@@ -628,18 +628,27 @@ impl DxfDocument {
 
     /// Return references to all entities belonging to ModelSpace.
     pub fn modelspace_entities(&self) -> Vec<&Entity> {
-        let model_br = self
-            .resolved_layouts()
-            .into_iter()
+        let layouts = self.resolved_layouts();
+        let model_br = layouts
+            .iter()
             .find(|(n, _, _, _)| n.eq_ignore_ascii_case("Model"))
-            .map(|(_, br, _, _)| br)
+            .map(|(_, br, _, _)| br.clone())
             .unwrap_or_default();
+        let paperspace_brs: std::collections::HashSet<String> = layouts
+            .iter()
+            .filter(|(n, br, _, _)| !n.eq_ignore_ascii_case("Model") && !br.is_empty())
+            .map(|(_, br, _, _)| br.to_ascii_uppercase())
+            .collect();
 
         let mut out = Vec::new();
         for e in &self.entities {
-            if !e.common.paperspace
-                || (!model_br.is_empty() && e.common.owner_handle.eq_ignore_ascii_case(&model_br))
+            if !model_br.is_empty() && e.common.owner_handle.eq_ignore_ascii_case(&model_br) {
+                out.push(e);
+            } else if !e.common.owner_handle.is_empty()
+                && paperspace_brs.contains(&e.common.owner_handle.to_ascii_uppercase())
             {
+                continue;
+            } else if !e.common.paperspace {
                 out.push(e);
             }
         }

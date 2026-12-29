@@ -728,6 +728,36 @@ class NativeDxfQaTest(unittest.TestCase):
             with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
                 self.cli("passed", "check", cp874_dxf, "--rules", r20_874)
 
+        # R21 (C9b): TIS_620 alias matches ANSI_874 in BOTH Rust and Python.
+        tis_dxf = self.root / "r21_tis_620.dxf"
+        tis_dxf.write_bytes(cp874_dxf.read_bytes().replace(b"ANSI_874", b"TIS_620"))
+        for disable in ("0", "1"):
+            with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                self.cli("passed", "check", tis_dxf, "--rules", r20_874)
+
+        # R21 (C2 P1): ezdxf.new() -> readfile() -> edit ONLY LINE -> saveas() must NOT falsely flag
+        # untouched POLYLINE or attributed INSERT due to ezdxf 330 owner handle normalization.
+        v1 = self.root / "r21_poly_ins_v1.dxf"
+        v2 = self.root / "r21_poly_ins_v2.dxf"
+        doc1 = ezdxf.new("R2018")
+        msp1 = doc1.modelspace()
+        ln = msp1.add_line((0, 0), (1000, 0))
+        ln_handle = ln.dxf.handle
+        msp1.add_polyline2d([(0, 100), (500, 100), (500, 500)])
+        blk = doc1.blocks.new("TAGBLK")
+        blk.add_attdef("ID", (0, 0))
+        ins = msp1.add_blockref("TAGBLK", (200, 200))
+        ins.add_auto_attribs({"ID": "D01"})
+        doc1.saveas(v1)
+        doc2 = ezdxf.readfile(v1)
+        doc2.entitydb[ln_handle].dxf.end = (2000, 0, 0)
+        doc2.saveas(v2)
+        pol = self.root / "r21_pol.json"
+        pol.write_text(json.dumps({"allow": [{"handle": ln_handle, "operation": "modified"}]}), encoding="utf-8")
+        for disable in ("0", "1"):
+            with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                self.cli("passed", "diff", v1, v2, "--policy", pol)
+
         for disable in ("0", "1"):
             with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
                 self.cli("pending", "check", f"{gb_dxf}/", "--rules", gb_rules)

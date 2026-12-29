@@ -846,6 +846,48 @@ def _in_blender(root):
         with check.assertRaises(ValueError):
             render(seq_blend, "-o", root / f"bc_{bad_idx}.png", "--cameras", bad_c, "--samples", 1, "--width", 32)
 
+    # R21 (M1/M3/M5):
+    # 1. M1: _load_lights accepts 0.0 in plan_size (2D vertical wall sconces) while still rejecting negative values.
+    sconce_lights = root / "r21_sconce_lights.json"
+    sconce_lights.write_text('[{"tag":"LT-01 Sconce","plan_size":[508.0,0.0],"center":[508.0,0.0,1270.0],"bottom":1016.0,"yaw":0.0}]', encoding="utf-8")
+    sconce_out = root / "r21_sconce_out.png"
+    res_sc = render(seq_blend, "-o", sconce_out, "--lights", sconce_lights, "--engine", "BLENDER_EEVEE", "--samples", 1, "--width", 32, "--height", 32)
+    check.assertTrue(sconce_out.is_file())
+    neg_lights = root / "r21_neg_lights.json"
+    neg_lights.write_text('[{"tag":"LT-Bad","plan_size":[-1.0,500.0],"center":[0,0,1000],"bottom":900}]', encoding="utf-8")
+    with check.assertRaises(ValueError):
+        render(seq_blend, "-o", root / "neg_l.png", "--lights", neg_lights, "--samples", 1, "--width", 32)
+
+    # 2. M3: live br.run() with src!=None must reject symlink outputs BEFORE mutating/wiping live session.
+    bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
+    artist_mesh = bpy.data.meshes.new("ArtistWorkMesh")
+    artist_obj = bpy.data.objects.new("ArtistWork", artist_mesh)
+    bpy.context.scene.collection.objects.link(artist_obj)
+    for rep in (False, True):
+        with check.assertRaisesRegex(ValueError, "symlink"):
+            br.run(input=seq_blend, output=live_leaf, engine="BLENDER_EEVEE", samples=1, width=32, replace_scene=rep)
+        check.assertEqual([o.name for o in bpy.context.scene.objects], ["ArtistWork"])
+    check.assertEqual(ext_png.read_bytes(), b"KEEP_EXT_PNG")
+
+    # 3. M5: blender_mcp_addon.py tolerates unrelated sibling symlink loops and rejects dir target with ValueError.
+    import importlib.util as _iu
+    _spec = _iu.spec_from_file_location("blender_mcp_addon", Path(__file__).resolve().parents[1] / "skills/agent-creator-mac/scripts/blender_mcp_addon.py")
+    addon_mod = _iu.module_from_spec(_spec)
+    _spec.loader.exec_module(addon_mod)
+    prof_root = root / "r21_profiles"
+    ok_addon = prof_root / "5.5/scripts/addons/blender_mcp.py"
+    ok_addon.parent.mkdir(parents=True)
+    ok_addon.write_text("ADDON_PROTOCOL_VERSION = 1\nblendermcp_port = 9877\nbl_info = {}\n", encoding="utf-8")
+    bad_prof = prof_root / "5.6/scripts"
+    bad_prof.mkdir(parents=True)
+    (bad_prof / "addons").symlink_to(bad_prof / "addons")
+    info_m5 = addon_mod.destination(ok_addon)
+    check.assertEqual(info_m5["affected_profiles"], ["5.5"])
+    dir_addon = prof_root / "5.4/scripts/addons/blender_mcp.py"
+    dir_addon.mkdir(parents=True)
+    with check.assertRaisesRegex(ValueError, "regular file"):
+        addon_mod.sync(dir_addon, "ADDON_PROTOCOL_VERSION = 1\n", False, root / "r21_bk")
+
     print("HANDOFF_OK")
 
 

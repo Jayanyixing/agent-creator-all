@@ -40,17 +40,27 @@ def bundle():
 
 def destination(path):
     """Resolve links in the selected profile and find other profiles using this file."""
-    resolved = path.resolve()
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"Cannot resolve add-on path '{path}': {exc}") from exc
     profiles = []
     redirected = path.parent.is_symlink()
     if path.parent.parts[-2:] == ("scripts", "addons"):
         profile = path.parents[2]
         redirected = redirected or profile.is_symlink() or (profile / "scripts").is_symlink()
-        for sibling in profile.parent.iterdir():
+        try:
+            siblings = list(profile.parent.iterdir())
+        except OSError:
+            siblings = []
+        for sibling in siblings:
             if re.fullmatch(r"\d+\.\d+", sibling.name):
                 candidate = sibling / "scripts/addons" / path.name
-                if candidate.resolve() == resolved:
-                    profiles.append(sibling.name)
+                try:
+                    if candidate.resolve() == resolved:
+                        profiles.append(sibling.name)
+                except (OSError, RuntimeError):
+                    continue
     return {"resolved_file": str(resolved), "affected_profiles": sorted(profiles),
             "requires_shared_target": redirected or len(profiles) > 1}
 
@@ -60,6 +70,8 @@ def sync(path, source, apply, backups, *, shared_target=None):
         raise ValueError("Refusing to replace a symlink")
     target_info = destination(path)
     resolved = Path(target_info["resolved_file"])
+    if resolved.exists() and not resolved.is_file():
+        raise ValueError(f"Target add-on path is not a regular file: '{resolved}'")
     old = resolved.read_text() if resolved.exists() else None
     before = None if old is None else version(old)
     target = version(source)

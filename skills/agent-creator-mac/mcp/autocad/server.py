@@ -468,6 +468,28 @@ def autocad_run_lisp(
             try:
                 if not out_local.is_file() or out_local.stat().st_size == 0:
                     raise accore.ToolError(f"SAVEAS did not produce {out_name}")
+                data = accore.read_file(out_local)
+                if out_name == "out.dwg":
+                    ver_key = dwg_version.strip().upper()
+                    expected = DWG_HEADERS[ver_key]
+                    expected_str = expected.decode("ascii")
+                    actual_str = data[:6].decode("latin-1", errors="replace")
+                    result["version_magic"] = actual_str
+                    if len(data) < 6 or not data[:6].startswith(b"AC10") or data[:6] != expected:
+                        result["requested_version"] = ver_key
+                        result["expected_magic"] = expected_str
+                        result["actual_magic"] = actual_str
+                        raise accore.ToolError(
+                            f"Invalid DWG header magic for requested_version='{ver_key}': "
+                            f"expected '{expected_str}', got '{actual_str}'"
+                        )
+                else:
+                    try:
+                        version = drawings.ezdxf.readfile(str(out_local)).dxfversion
+                    except (OSError, ValueError, drawings.ezdxf.DXFError) as e:
+                        raise accore.ToolError(f"Cannot validate staged DXF: {e}") from e
+                    if version != "AC1032":
+                        raise accore.ToolError(f"Expected R2018 DXF (AC1032), got {version}")
                 if verify:
                     src_rb = _parse_readback(combined)
                     dst_rb = _readback_drawing(accore_bin, out_local, wpath, timeout=min(timeout, 120))
@@ -482,24 +504,12 @@ def autocad_run_lisp(
                         raise accore.ToolError(
                             f"Readback verification mismatch in {diffs}: source={src_rb}, output={dst_rb}"
                         )
-                data = accore.read_file(out_local)
-                if out_name == "out.dwg":
-                    expected = DWG_HEADERS[dwg_version.strip().upper()]
-                    if data[:6] != expected:
-                        raise accore.ToolError(f"DWG version mismatch: expected {expected!r}, got {data[:6]!r}")
-                    result["version_magic"] = expected.decode("ascii")
-                else:
-                    try:
-                        version = drawings.ezdxf.readfile(str(out_local)).dxfversion
-                    except (OSError, ValueError, drawings.ezdxf.DXFError) as e:
-                        raise accore.ToolError(f"Cannot validate staged DXF: {e}") from e
-                    if version != "AC1032":
-                        raise accore.ToolError(f"Expected R2018 DXF (AC1032), got {version}")
                 result["saved"] = accore.atomic_write_bytes(output_dwg, data)
             except (accore.ToolError, OSError) as e:
                 result["ok"] = False
                 result["saved"] = None
                 result["save_error"] = str(e)
+                result["error"] = str(e)
         return result
     finally:
         if not keep_workdir:

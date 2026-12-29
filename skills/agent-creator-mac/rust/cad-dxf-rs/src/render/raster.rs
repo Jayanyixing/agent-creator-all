@@ -200,6 +200,9 @@ pub fn render_scene_png_bytes(
 
     // 1. Projected PaperSpace active VIEWPORT contents (strictly clipped via a single reused tiny_skia::Mask)
     let mut reusable_mask: Option<Mask> = None;
+    let mut active_rect: Option<(usize, usize, usize, usize)> = None;
+    let w_usize = w_px as usize;
+    let h_usize = h_px as usize;
     for vp in &scene.viewports {
         if vp.polygons.is_empty()
             && vp.polylines.is_empty()
@@ -208,11 +211,20 @@ pub fn render_scene_png_bytes(
         {
             continue;
         }
+        let (x0, y0) = map_pt(Point2::new(vp.clip_rect.min_x, vp.clip_rect.max_y));
+        let (x1, y1) = map_pt(Point2::new(vp.clip_rect.max_x, vp.clip_rect.min_y));
+        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+            continue;
+        }
+        let ix0 = (x0.min(x1).max(0.0).round() as usize).min(w_usize);
+        let ix1 = (x0.max(x1).max(0.0).round() as usize).min(w_usize);
+        let iy0 = (y0.min(y1).max(0.0).round() as usize).min(h_usize);
+        let iy1 = (y0.max(y1).max(0.0).round() as usize).min(h_usize);
+        if ix0 >= ix1 || iy0 >= iy1 {
+            continue;
+        }
         let clip_mask = match reusable_mask.as_mut() {
-            Some(m) => {
-                m.data_mut().fill(0);
-                m
-            }
+            Some(m) => m,
             None => {
                 let m = Mask::new(w_px, h_px).ok_or_else(|| {
                     format!("Failed to allocate {w_px}x{h_px} viewport clip mask")
@@ -220,29 +232,33 @@ pub fn render_scene_png_bytes(
                 reusable_mask.insert(m)
             }
         };
-        let (x0, y0) = map_pt(Point2::new(vp.clip_rect.min_x, vp.clip_rect.max_y));
-        let (x1, y1) = map_pt(Point2::new(vp.clip_rect.max_x, vp.clip_rect.min_y));
-        let mut pb = PathBuilder::new();
-        pb.move_to(x0, y0);
-        pb.line_to(x1, y0);
-        pb.line_to(x1, y1);
-        pb.line_to(x0, y1);
-        pb.close();
-        if let Some(clip_path) = pb.finish() {
-            clip_mask.fill_path(&clip_path, FillRule::Winding, false, Transform::identity());
-            rasterize_primitives(
-                &mut pixmap,
-                &vp.polygons,
-                &vp.polylines,
-                &vp.points,
-                &vp.texts,
-                &map_pt,
-                scale,
-                base_px,
-                mark_r,
-                Some(clip_mask),
-            );
+        let cur_rect = (ix0, iy0, ix1, iy1);
+        if active_rect != Some(cur_rect) {
+            let data = clip_mask.data_mut();
+            if let Some((px0, py0, px1, py1)) = active_rect {
+                for row in py0..py1 {
+                    let base = row * w_usize;
+                    data[base + px0..base + px1].fill(0);
+                }
+            }
+            for row in iy0..iy1 {
+                let base = row * w_usize;
+                data[base + ix0..base + ix1].fill(255);
+            }
+            active_rect = Some(cur_rect);
         }
+        rasterize_primitives(
+            &mut pixmap,
+            &vp.polygons,
+            &vp.polylines,
+            &vp.points,
+            &vp.texts,
+            &map_pt,
+            scale,
+            base_px,
+            mark_r,
+            Some(clip_mask),
+        );
     }
 
     // 2. Layout foreground geometry (ModelSpace or PaperSpace frames/titleblocks/annotations)

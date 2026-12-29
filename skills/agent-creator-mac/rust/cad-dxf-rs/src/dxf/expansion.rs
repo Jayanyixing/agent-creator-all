@@ -114,78 +114,103 @@ impl Expansion {
         true
     }
 
-    // Charge even culled/invisible children and failed recursive references.
-    // Large paths, curves and strings cost more than a two-point line.
-    pub fn take(&mut self, child: &Entity) -> bool {
-        let cost = match &child.kind {
-            EntityKind::Circle { .. } | EntityKind::Arc { .. } | EntityKind::Ellipse { .. } => 6,
-            EntityKind::LwPolyline { vertices, .. } => vertices.len(),
-            EntityKind::Polyline { vertices, mesh, .. } => {
-                vertices.len()
-                    + match mesh {
-                        Some(MeshTopology::Polyface(faces)) => faces.len() * 4,
-                        Some(MeshTopology::Grid { .. }) => vertices.len(),
-                        None => 0,
-                    }
-            }
-            EntityKind::MultiLeader { lines, text, .. } => {
-                text.len() + lines.iter().map(Vec::len).sum::<usize>()
-            }
-            EntityKind::Leader { vertices } => vertices.len(),
-            EntityKind::Spline {
-                degree,
-                control_points,
-                fit_points,
-                ..
-            } => {
-                let p = (*degree)
-                    .clamp(1, control_points.len().saturating_sub(1).max(1))
-                    .min(64);
-                64usize
-                    .saturating_add(control_points.len())
-                    .saturating_add(fit_points.len())
-                    .saturating_add(p.saturating_mul(p))
-            }
-            EntityKind::Hatch { boundaries, .. } => boundaries
-                .iter()
-                .map(|b| match b {
-                    HatchBoundary::Polyline { vertices, .. } => vertices.len().max(1),
-                    HatchBoundary::Edges(edges) => edges
-                        .iter()
-                        .map(|e| match e {
-                            HatchEdge::Spline {
-                                degree,
-                                control_points,
-                                fit_points,
-                                ..
-                            } => {
-                                let p = (*degree)
-                                    .clamp(1, control_points.len().saturating_sub(1).max(1))
-                                    .min(64);
-                                64usize
-                                    .saturating_add(control_points.len())
-                                    .saturating_add(fit_points.len())
-                                    .saturating_add(p.saturating_mul(p))
-                            }
-                            _ => 8,
-                        })
-                        .sum::<usize>()
-                        .max(1),
-                })
-                .sum(),
-            EntityKind::Text(td) => td.text.len(),
-            EntityKind::MText { text, .. } => text.len(),
-            _ => 1,
-        }
-        .max(1);
+    // Charge fixed work units (e.g. per active PaperSpace viewport).
+    pub fn take_units(&mut self, cost: usize, reason: &str) -> bool {
+        let cost = cost.max(1);
         if let Some(left) = self.remaining.checked_sub(cost) {
             self.remaining = left;
             true
         } else {
             self.remaining = 0;
-            self.warn(None, "block expansion work limit reached");
+            self.warn(None, reason);
             false
         }
+    }
+
+    // Charge even culled/invisible children and failed recursive references.
+    // Large paths, curves and strings cost more than a two-point line.
+    pub fn take(&mut self, child: &Entity) -> bool {
+        let cost = entity_kind_cost(&child.kind).max(1);
+        self.take_units(cost, "block expansion work limit reached")
+    }
+}
+
+fn entity_kind_cost(kind: &EntityKind) -> usize {
+    match kind {
+        EntityKind::Circle { .. } | EntityKind::Arc { .. } | EntityKind::Ellipse { .. } => 6,
+        EntityKind::LwPolyline { vertices, .. } => vertices.len(),
+        EntityKind::Polyline { vertices, mesh, .. } => {
+            vertices.len()
+                + match mesh {
+                    Some(MeshTopology::Polyface(faces)) => faces.len() * 4,
+                    Some(MeshTopology::Grid { .. }) => vertices.len(),
+                    None => 0,
+                }
+        }
+        EntityKind::MultiLeader { lines, text, .. } => {
+            text.len() + lines.iter().map(Vec::len).sum::<usize>()
+        }
+        EntityKind::Leader { vertices } => vertices.len(),
+        EntityKind::Spline {
+            degree,
+            control_points,
+            fit_points,
+            ..
+        } => {
+            let p = (*degree)
+                .clamp(1, control_points.len().saturating_sub(1).max(1))
+                .min(64);
+            64usize
+                .saturating_add(control_points.len())
+                .saturating_add(fit_points.len())
+                .saturating_add(p.saturating_mul(p))
+        }
+        EntityKind::Hatch { boundaries, .. } => boundaries
+            .iter()
+            .map(|b| match b {
+                HatchBoundary::Polyline { vertices, .. } => vertices.len().max(1),
+                HatchBoundary::Edges(edges) => edges
+                    .iter()
+                    .map(|e| match e {
+                        HatchEdge::Spline {
+                            degree,
+                            control_points,
+                            fit_points,
+                            ..
+                        } => {
+                            let p = (*degree)
+                                .clamp(1, control_points.len().saturating_sub(1).max(1))
+                                .min(64);
+                            64usize
+                                .saturating_add(control_points.len())
+                                .saturating_add(fit_points.len())
+                                .saturating_add(p.saturating_mul(p))
+                        }
+                        _ => 8,
+                    })
+                    .sum::<usize>()
+                    .max(1),
+            })
+            .sum(),
+        EntityKind::Dimension { text_override, .. } => 8usize.saturating_add(text_override.len()),
+        EntityKind::Text(td) => td.text.len(),
+        EntityKind::AttDef { content, .. } => entity_kind_cost(content),
+        EntityKind::MText {
+            text, ref_width, ..
+        } => {
+            if *ref_width > 0.0 {
+                text.len().saturating_mul(16)
+            } else {
+                text.len()
+            }
+        }
+        EntityKind::Insert { attribs, .. } => 1usize.saturating_add(
+            attribs
+                .iter()
+                .map(|a| entity_kind_cost(&a.kind))
+                .sum::<usize>(),
+        ),
+        _ => 1,
     }
 }
 
