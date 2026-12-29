@@ -638,6 +638,51 @@ class OverlayTest(unittest.TestCase):
         self.assertEqual(r_xr.returncode, 2, f"rc={r_xr.returncode} stderr={r_xr.stderr}")
         self.assertFalse(json.loads(r_xr.stdout)["ok"])
 
+        # R19 (O1 P0): 6500-deep /Length indirect stream chain must fail fast with rc=2 JSON (never SIGABRT).
+        raw_ch = bytearray(b"%PDF-1.6\n")
+        ch_offs = []
+        ch_offs.append(len(raw_ch))
+        raw_ch.extend(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+        ch_offs.append(len(raw_ch))
+        raw_ch.extend(b"2 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 200 200] >>\nendobj\n")
+        ch_offs.append(len(raw_ch))
+        raw_ch.extend(b"3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n")
+        chain_len = 6500
+        for k in range(4, 4 + chain_len):
+            ch_offs.append(len(raw_ch))
+            if k < 4 + chain_len - 1:
+                raw_ch.extend(f"{k} 0 obj\n<< /Length {k + 1} 0 R >>\nstream\n\nendstream\nendobj\n".encode())
+            else:
+                raw_ch.extend(f"{k} 0 obj\n<< /Length 0 >>\nstream\n\nendstream\nendobj\n".encode())
+        sx_ch = len(raw_ch)
+        raw_ch.extend(f"xref\n0 {len(ch_offs)+1}\n0000000000 65535 f \n".encode())
+        for off in ch_offs:
+            raw_ch.extend(f"{off:010d} 00000 n \n".encode())
+        raw_ch.extend(f"trailer\n<< /Size {len(ch_offs)+1} /Root 1 0 R >>\nstartxref\n{sx_ch}\n%%EOF\n".encode())
+        self.gen.write_bytes(raw_ch)
+        r_ch = self.invoke(self.root / "out_len_chain", pages=(2, 1))
+        self.assertEqual(r_ch.returncode, 2, f"rc={r_ch.returncode} stderr={r_ch.stderr}")
+        self.assertFalse(json.loads(r_ch.stdout)["ok"])
+
+        # R19 (O3 P2): delivery-version & img-compare reject macOS `<regular_file>/..` on inputs/receipts/root.
+        reg = self.root / "reg_blocker.txt"
+        reg.write_text("BLOCK", encoding="utf-8")
+        art = self.root / "art.txt"
+        art.write_text("DATA", encoding="utf-8")
+        dv_script = SKILL / "scripts/delivery_version.py"
+        for cmd in (
+            [str(self.binary), "delivery-version", "record", str(reg / ".." / "rec_bad1.json"), "--review", str(art), "s1"],
+            [str(self.binary), "delivery-version", "record", str(self.root / "rec_bad2.json"), "--review", str(reg / ".." / "art.txt"), "s1"],
+            [sys.executable, str(dv_script), "record", str(self.root / "rec_bad3.json"), "--review", str(reg / ".." / "art.txt"), "s1"],
+            [str(self.binary), "img-compare", "--reference", str(reg / ".." / "art.txt"), "--candidate", str(art), "--out", str(self.root / "ic_bad")],
+        ):
+            env = dict(os.environ, AC_TOOLS_DISABLE="1") if cmd[0] == sys.executable else dict(os.environ)
+            pr = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(pr.returncode, 2, (cmd, pr.stdout, pr.stderr))
+        self.assertFalse((self.root / "rec_bad1.json").exists())
+        self.assertFalse((self.root / "rec_bad2.json").exists())
+        self.assertFalse((self.root / "rec_bad3.json").exists())
+
     def test_wrapper_rejects_empty_and_dir_like_ac_tools_bin(self):
         script = self.root / "skill/scripts/pdf_overlay.py"
         script.parent.mkdir(parents=True, exist_ok=True)

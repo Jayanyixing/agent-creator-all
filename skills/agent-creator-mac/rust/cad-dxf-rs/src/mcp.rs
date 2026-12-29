@@ -605,10 +605,39 @@ pub fn handle_jsonrpc_message(msg: &Value) -> Option<Value> {
 pub fn run_mcp_stdio() -> Result<(), String> {
     let stdin = io::stdin();
     let stdout = io::stdout();
+    let mut reader = stdin.lock();
     let mut out = stdout.lock();
+    let mut raw_buf = Vec::new();
 
-    for line_res in stdin.lock().lines() {
-        let line = line_res.map_err(|e| format!("stdin read error: {e}"))?;
+    loop {
+        raw_buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut raw_buf)
+            .map_err(|e| format!("stdin read error: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        let line = match std::str::from_utf8(&raw_buf) {
+            Ok(s) => s,
+            Err(_) => {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": {
+                            "code": -32700,
+                            "message": "Parse error: invalid UTF-8"
+                        }
+                    })
+                )
+                .map_err(|e| format!("stdout write error: {e}"))?;
+                out.flush()
+                    .map_err(|e| format!("stdout flush error: {e}"))?;
+                continue;
+            }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;

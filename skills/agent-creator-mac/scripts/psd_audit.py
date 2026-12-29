@@ -35,7 +35,7 @@ def _find_ac_tools() -> Path | None:
         p = Path(env_bin).expanduser()
         if not raw or raw.endswith(("/", os.sep, "/.", "/..")) or raw in (".", "..") or not (p.is_file() and os.access(str(p), os.X_OK)):
             raise RuntimeError(f"AC_TOOLS_BIN is not an executable file: {env_bin!r}")
-        return p
+        return p.resolve()
     # All clients share one installation. Prefer it over stale per-client builds.
     for candidate in (Path.home() / ".local/bin/ac-tools",
                       Path(__file__).resolve().parents[1] / "rust/ac-tools/dist/ac-tools"):
@@ -88,6 +88,7 @@ def is_layer_clipped(layer) -> bool:
 
 def walk(container, depth=0, path="", parent_zero_fill_hidden=False, parent_zero_fill_styled=False, parent_clipped_hidden=False):
     # Iterative traversal prevents RecursionError and enforces parity with Rust's MAX_GROUP_DEPTH.
+    vis_cache: dict[int, bool] = {}
     stack = [(iter(container), depth, path, parent_zero_fill_hidden, parent_zero_fill_styled, parent_clipped_hidden, None)]
     while stack:
         it, d, prefix, p_zfh, p_zfs, p_ch, active_base = stack[-1]
@@ -105,7 +106,7 @@ def walk(container, depth=0, path="", parent_zero_fill_hidden=False, parent_zero
         styled = zero_fill and has_enabled_style(layer)
         eff_zero_fill_hidden = p_zfh or (zero_fill and not styled)
         eff_zero_fill_styled = p_zfs or styled
-        eff_clipped_hidden = p_ch or (is_clipped and clipping_base_unusable(active_base))
+        eff_clipped_hidden = p_ch or (is_clipped and clipping_base_unusable(active_base, vis_cache))
         if layer.is_group():
             if d + 1 > MAX_GROUP_DEPTH:
                 raise ValueError(f"PSD 图层组嵌套过深（超过 {MAX_GROUP_DEPTH} 层）")
@@ -129,7 +130,13 @@ def has_zero_opacity(layer):
     return False
 
 
-def group_has_visible_content(group):
+def group_has_visible_content(group, vis_cache: dict[int, bool] | None = None):
+    if vis_cache is None:
+        vis_cache = {}
+    gid = id(group)
+    cached = vis_cache.get(gid)
+    if cached is not None:
+        return cached
     active_base = None
     for child in group:
         is_clipped = is_layer_clipped(child)
@@ -139,20 +146,24 @@ def group_has_visible_content(group):
             continue
         if getattr(child, "fill_opacity", 255) == 0 and not has_enabled_style(child):
             continue
-        if is_clipped and clipping_base_unusable(active_base):
+        if is_clipped and clipping_base_unusable(active_base, vis_cache):
             continue
         if child.is_group():
-            if group_has_visible_content(child):
+            if group_has_visible_content(child, vis_cache):
+                vis_cache[gid] = True
                 return True
         elif child.kind in ("pixel", "type", "smartobject"):
             if child.width > 0 and child.height > 0:
+                vis_cache[gid] = True
                 return True
         else:
+            vis_cache[gid] = True
             return True
+    vis_cache[gid] = False
     return False
 
 
-def clipping_base_unusable(base):
+def clipping_base_unusable(base, vis_cache: dict[int, bool] | None = None):
     if base is None:
         return True
     if not getattr(base, "visible", True) or getattr(base, "opacity", 255) == 0:
@@ -160,7 +171,7 @@ def clipping_base_unusable(base):
     if getattr(base, "fill_opacity", 255) == 0 and not has_enabled_style(base):
         return True
     if base.is_group():
-        return not group_has_visible_content(base)
+        return not group_has_visible_content(base, vis_cache)
     if base.kind in ("pixel", "type", "smartobject"):
         return base.width <= 0 or base.height <= 0
     return False
@@ -332,6 +343,7 @@ def audit(path, expected_text=None, strict_structure=False):
     # Iterative traversal using a single borrowed path_stack so deep trees with many
     # long-named layers never allocate O(depth * N) full path strings.
     path_stack: list[str] = []
+    vis_cache: dict[int, bool] = {}
     # Each frame: [iterator, depth, p_zfh, p_zfs, p_ch, active_base, is_group_frame, ind_before, empty_pos]
     stack = [[iter(psd), 0, False, False, False, None, False, 0, 0]]
     while stack:
@@ -355,7 +367,7 @@ def audit(path, expected_text=None, strict_structure=False):
         styled = zero_fill and has_enabled_style(layer)
         eff_zero_fill_hidden = p_zfh or (zero_fill and not styled)
         eff_zero_fill_styled = p_zfs or styled
-        eff_clipped_hidden = p_ch or (is_clipped and clipping_base_unusable(active_base))
+        eff_clipped_hidden = p_ch or (is_clipped and clipping_base_unusable(active_base, vis_cache))
 
         path_stack.append(layer.name)
         is_grp = layer.is_group()

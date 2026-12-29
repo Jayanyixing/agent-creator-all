@@ -185,7 +185,12 @@ def render_svg(dxf_path, out_path, stroke_px=1.4, display_px=800, mono=False,
     if stroke_px:
         data = _display_stroke(data, stroke_px, display_px)
     out = Path(out_path).expanduser()
-    out = out.parent.resolve() / out.name
+    import accore as _accore
+    try:
+        out_parent = _accore.resolve_output_parent(out.parent if str(out.parent) else Path("."))
+    except _accore.ToolError as exc:
+        raise ValueError(str(exc)) from exc
+    out = out_parent / out.name
     _atomic_write_text(out, data)
     return str(out), resolved_name
 
@@ -210,7 +215,12 @@ def render_png(dxf_path, out_path, width_in=16, height_in=12, dpi=150,
         target_layout, finalize=True)
     fig.set_size_inches(width_in, height_in)
     out = Path(out_path).expanduser()
-    out = out.parent.resolve() / out.name
+    import accore as _accore
+    try:
+        out_parent = _accore.resolve_output_parent(out.parent if str(out.parent) else Path("."))
+    except _accore.ToolError as exc:
+        raise ValueError(str(exc)) from exc
+    out = out_parent / out.name
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent, prefix=".cadmcp-") as staging:
         tmp = Path(staging) / out.name

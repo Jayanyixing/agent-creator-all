@@ -244,6 +244,7 @@ pub fn validate_png_bytes(bytes: &[u8]) -> Result<(u32, u32), String> {
     }
     let mut pos = PNG_SIG.len();
     let mut seen_iend = false;
+    let mut idat_bytes: Vec<u8> = Vec::new();
     while pos + 12 <= bytes.len() {
         let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
             as usize;
@@ -271,14 +272,173 @@ pub fn validate_png_bytes(bytes: &[u8]) -> Result<(u32, u32), String> {
                 String::from_utf8_lossy(ctype)
             ));
         }
+        if ctype == b"IDAT" {
+            idat_bytes.extend_from_slice(&bytes[pos + 8..crc_start]);
+        }
         pos = next;
         if ctype == b"IEND" {
+            if len != 0 {
+                return Err("Non-empty PNG IEND chunk".to_string());
+            }
             seen_iend = true;
             break;
         }
     }
     if !seen_iend || pos != bytes.len() {
         return Err("Unexpected trailing bytes after PNG IEND chunk".to_string());
+    }
+    // Verify bounded IDAT zlib stream inflates to the EXACT expected PNG scanline size
+    // (rejects 160 MB IDAT decompression bombs appended after a valid 1x1 frame).
+    if idat_bytes.len() < 6 {
+        return Err("Truncated PNG IDAT zlib stream".to_string());
+    }
+    let cmf = idat_bytes[0];
+    let flg = idat_bytes[1];
+    if (cmf & 0x0F) != 8 || (u16::from(cmf) * 256 + u16::from(flg)) % 31 != 0 {
+        return Err("Invalid PNG IDAT zlib header".to_string());
+    }
+    let zlib_hdr = if (flg & 0x20) != 0 { 6 } else { 2 };
+    if idat_bytes.len() < zlib_hdr + 4 {
+        return Err("Truncated PNG IDAT zlib stream".to_string());
+    }
+    let expected_raw: usize = {
+        let info = reader.info();
+        let samples: usize = match info.color_type {
+            png::ColorType::Grayscale | png::ColorType::Indexed => 1,
+            png::ColorType::GrayscaleAlpha => 2,
+            png::ColorType::Rgb => 3,
+            png::ColorType::Rgba => 4,
+        };
+        let bpp_bits = samples * (info.bit_depth as usize);
+        let w = info.width as usize;
+        let h = info.height as usize;
+        if info.interlaced {
+            const ADAM7: [(usize, usize, usize, usize); 7] = [
+                (0, 0, 8, 8),
+                (4, 0, 8, 8),
+                (0, 4, 4, 8),
+                (2, 0, 4, 4),
+                (0, 2, 2, 4),
+                (1, 0, 2, 2),
+                (0, 1, 1, 2),
+            ];
+            let mut total = 0usize;
+            for (x0, y0, dx, dy) in ADAM7 {
+                let pw = if w > x0 { (w - x0).div_ceil(dx) } else { 0 };
+                let ph = if h > y0 { (h - y0).div_ceil(dy) } else { 0 };
+                if pw > 0 && ph > 0 {
+                    let row = (pw * bpp_bits).div_ceil(8) + 1;
+                    total = total
+                        .checked_add(ph.checked_mul(row).ok_or("PNG size overflow")?)
+                        .ok_or("PNG size overflow")?;
+                }
+            }
+            total
+        } else {
+            let row = (w * bpp_bits).div_ceil(8) + 1;
+            h.checked_mul(row).ok_or("PNG size overflow")?
+        }
+    };
+    if expected_raw == 0 || expected_raw > 128 * 1024 * 1024 {
+        return Err(format!("Unsupported PNG decoded size: {expected_raw}"));
+    }
+    let deflate_slice = &idat_bytes[zlib_hdr..idat_bytes.len() - 4];
+    let stored_adler = u32::from_be_bytes([
+        idat_bytes[idat_bytes.len() - 4],
+        idat_bytes[idat_bytes.len() - 3],
+        idat_bytes[idat_bytes.len() - 2],
+        idat_bytes[idat_bytes.len() - 1],
+    ]);
+    // Wrap the raw DEFLATE payload in a minimal single-entry in-memory ZIP so `zip`'s
+    // safe DEFLATE decoder reads AT MOST `expected_raw + 1` bytes (stops bombs immediately).
+    let comp_len = u32::try_from(deflate_slice.len()).map_err(|_| "PNG IDAT too large")?;
+    let mut mem_zip = Vec::with_capacity(deflate_slice.len() + 128);
+    // Local file header (30 + 1 bytes)
+    mem_zip.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+    mem_zip.extend_from_slice(&20u16.to_le_bytes()); // version needed
+    mem_zip.extend_from_slice(&0u16.to_le_bytes()); // flags
+    mem_zip.extend_from_slice(&8u16.to_le_bytes()); // DEFLATE
+    mem_zip.extend_from_slice(&0u32.to_le_bytes()); // mod time/date
+    mem_zip.extend_from_slice(&0u32.to_le_bytes()); // crc32 placeholder
+    mem_zip.extend_from_slice(&comp_len.to_le_bytes());
+    mem_zip.extend_from_slice(&(expected_raw as u32).to_le_bytes());
+    mem_zip.extend_from_slice(&1u16.to_le_bytes()); // fname len
+    mem_zip.extend_from_slice(&0u16.to_le_bytes()); // extra len
+    mem_zip.push(b'a');
+    mem_zip.extend_from_slice(deflate_slice);
+    let cd_offset = mem_zip.len() as u32;
+    // Central directory header (46 + 1 bytes)
+    mem_zip.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+    mem_zip.extend_from_slice(&20u16.to_le_bytes());
+    mem_zip.extend_from_slice(&20u16.to_le_bytes());
+    mem_zip.extend_from_slice(&0u16.to_le_bytes());
+    mem_zip.extend_from_slice(&8u16.to_le_bytes());
+    mem_zip.extend_from_slice(&0u32.to_le_bytes());
+    mem_zip.extend_from_slice(&0u32.to_le_bytes());
+    mem_zip.extend_from_slice(&comp_len.to_le_bytes());
+    mem_zip.extend_from_slice(&(expected_raw as u32).to_le_bytes());
+    mem_zip.extend_from_slice(&1u16.to_le_bytes());
+    mem_zip.extend_from_slice(&0u16.to_le_bytes());
+    mem_zip.extend_from_slice(&0u16.to_le_bytes());
+    mem_zip.extend_from_slice(&0u16.to_le_bytes());
+    mem_zip.extend_from_slice(&0u16.to_le_bytes());
+    mem_zip.extend_from_slice(&0u32.to_le_bytes());
+    mem_zip.extend_from_slice(&0u32.to_le_bytes());
+    mem_zip.push(b'a');
+    let cd_size = (mem_zip.len() as u32) - cd_offset;
+    // End of central directory (22 bytes)
+    mem_zip.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    mem_zip.extend_from_slice(&0u16.to_le_bytes());
+    mem_zip.extend_from_slice(&0u16.to_le_bytes());
+    mem_zip.extend_from_slice(&1u16.to_le_bytes());
+    mem_zip.extend_from_slice(&1u16.to_le_bytes());
+    mem_zip.extend_from_slice(&cd_size.to_le_bytes());
+    mem_zip.extend_from_slice(&cd_offset.to_le_bytes());
+    mem_zip.extend_from_slice(&0u16.to_le_bytes());
+
+    let mut za =
+        zip::ZipArchive::new(Cursor::new(mem_zip)).map_err(|e| format!("PNG IDAT verify: {e}"))?;
+    let mut zf = za
+        .by_index(0)
+        .map_err(|e| format!("PNG IDAT verify: {e}"))?;
+    let mut inflated = Vec::with_capacity(expected_raw.min(1024 * 1024));
+    let mut chunk = [0u8; 8192];
+    loop {
+        let want = (expected_raw + 1 - inflated.len()).min(chunk.len());
+        match zf.read(&mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(n) => {
+                inflated.extend_from_slice(&chunk[..n]);
+                if inflated.len() > expected_raw {
+                    return Err(format!(
+                        "PNG IDAT decompressed size exceeds expected {expected_raw} bytes"
+                    ));
+                }
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::InvalidData
+                    && inflated.len() == expected_raw =>
+            {
+                // Crc32Reader checked our 0-placeholder CRC only after DEFLATE reached exact EOF.
+                break;
+            }
+            Err(e) => return Err(format!("Corrupt PNG IDAT deflate stream: {e}")),
+        }
+    }
+    if inflated.len() != expected_raw {
+        return Err(format!(
+            "Decoded PNG IDAT byte length {} != expected {expected_raw}",
+            inflated.len()
+        ));
+    }
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &b in &inflated {
+        s1 = (s1 + u32::from(b)) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    if ((s2 << 16) | s1) != stored_adler {
+        return Err("PNG IDAT Adler-32 checksum mismatch".to_string());
     }
     Ok((frame.width, frame.height))
 }
@@ -341,8 +501,25 @@ pub(crate) fn normalize_dir_target(dir: &Path) -> Result<PathBuf, String> {
             Component::RootDir => cur.push(Component::RootDir.as_os_str()),
             Component::CurDir => {}
             Component::Normal(part) => {
-                if !cur.as_os_str().is_empty() && fs::metadata(&cur).is_ok_and(|m| !m.is_dir()) {
-                    return Err(format!("Not a directory: '{}'", cur.display()));
+                if !cur.as_os_str().is_empty() {
+                    if let Ok(lm) = fs::symlink_metadata(&cur) {
+                        if lm.file_type().is_symlink() {
+                            match fs::metadata(&cur) {
+                                Ok(m) if m.is_dir() => {}
+                                Ok(_) => {
+                                    return Err(format!("Not a directory: '{}'", cur.display()));
+                                }
+                                Err(e) => {
+                                    return Err(format!(
+                                        "Cannot traverse symlink '{}': {e}",
+                                        cur.display()
+                                    ));
+                                }
+                            }
+                        } else if !lm.is_dir() {
+                            return Err(format!("Not a directory: '{}'", cur.display()));
+                        }
+                    }
                 }
                 cur.push(part);
             }
@@ -371,7 +548,9 @@ pub(crate) fn normalize_dir_target(dir: &Path) -> Result<PathBuf, String> {
     }
     match (cur.parent(), cur.file_name()) {
         (Some(parent), Some(leaf)) if !parent.as_os_str().is_empty() => {
-            Ok(normalize_path_best_effort(parent).join(leaf))
+            Ok(paths::resolve_output_parent(parent)
+                .map_err(|e| format!("Invalid output directory '{}': {e}", parent.display()))?
+                .join(leaf))
         }
         _ => Ok(normalize_path_best_effort(&cur)),
     }

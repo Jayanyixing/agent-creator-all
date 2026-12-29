@@ -1742,12 +1742,21 @@ fn parse_entity_sequence(
                                 t.code == 0 && t.value.trim().eq_ignore_ascii_case("MTEXT")
                             }) {
                                 stream.next();
+                                let mrec = stream.collect_record();
+                                // Insert before any trailing 1001 XDATA on the ATTRIB so
+                                // find_embedded_split sees the attached MTEXT record.
+                                let ins_pos = arec
+                                    .iter()
+                                    .position(|x| x.code == 1001)
+                                    .unwrap_or(arec.len());
+                                let mut tail = arec.split_off(ins_pos);
                                 arec.push(Tag {
                                     code: 101,
                                     value: "Embedded Object",
                                     ..t
                                 });
-                                arec.extend(stream.collect_record());
+                                arec.extend(mrec);
+                                arec.append(&mut tail);
                             }
                             validate_record_tags(&arec, "ATTRIB", ent_handle.as_deref(), errors);
                             attribs.push(build_entity("ATTRIB", &arec, stream.is_r12));
@@ -1835,23 +1844,23 @@ fn parse_common(etype: &str, rec: &[Tag<'_>]) -> CommonEntity {
             6 if in_entity_subclass || common.linetype.is_none() => {
                 common.linetype = Some(vt.to_string());
             }
-            60 => {
-                if let Some(v) = try_i32(vt) {
+            60 if in_entity_subclass => {
+                if let Some(v) = try_i64(vt) {
                     common.invisible = v != 0;
                 }
             }
-            62 => {
+            62 if in_entity_subclass => {
                 if let Some(v) = try_i32(vt) {
                     common.color = v;
                 }
             }
-            420 => common.true_color = try_u32(vt),
-            67 => {
-                if let Some(v) = try_i32(vt) {
+            420 if in_entity_subclass => common.true_color = try_u32(vt),
+            67 if in_entity_subclass => {
+                if let Some(v) = try_i64(vt) {
                     common.paperspace = v != 0;
                 }
             }
-            370 => {
+            370 if in_entity_subclass => {
                 if let Some(v) = try_i32(vt) {
                     common.lineweight = Some(v);
                 }
@@ -2393,13 +2402,13 @@ fn build_entity(etype: &str, rec: &[Tag<'_>], is_r12: bool) -> Entity {
                         }
                     }
                     70 => {
-                        if let Some(v) = try_i32(tag.value) {
-                            col_count = v.max(1);
+                        if let Some(v) = try_i64(tag.value) {
+                            col_count = v.clamp(1, i32::MAX as i64) as i32;
                         }
                     }
                     71 => {
-                        if let Some(v) = try_i32(tag.value) {
-                            row_count = v.max(1);
+                        if let Some(v) = try_i64(tag.value) {
+                            row_count = v.clamp(1, i32::MAX as i64) as i32;
                         }
                     }
                     44 => {
@@ -2930,13 +2939,13 @@ fn build_entity(etype: &str, rec: &[Tag<'_>], is_r12: bool) -> Entity {
                         }
                     }
                     68 => {
-                        if let Some(v) = try_i32(vt) {
-                            status = v;
+                        if let Some(v) = try_i64(vt) {
+                            status = v.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
                         }
                     }
                     69 => {
-                        if let Some(v) = try_i32(vt) {
-                            id = v;
+                        if let Some(v) = try_i64(vt) {
+                            id = v.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
                         }
                     }
                     90 => {
@@ -3110,7 +3119,7 @@ fn parse_hatch(rec: &[Tag<'_>]) -> EntityKind {
         match tag.code {
             2 if pattern_name.is_empty() => pattern_name = tag.value.trim().to_string(),
             70 => {
-                if let Some(v) = try_i32(tag.value) {
+                if let Some(v) = try_i64(tag.value) {
                     solid_fill = v != 0;
                 }
             }
@@ -3141,7 +3150,7 @@ fn parse_hatch(rec: &[Tag<'_>]) -> EntityKind {
                     if i >= n || rec[i].code != 92 {
                         break;
                     }
-                    let path_flags = try_i32(rec[i].value).unwrap_or(0);
+                    let path_flags = try_flag_bits(rec[i].value).unwrap_or(0);
                     i += 1;
 
                     if (path_flags & 2) != 0 {
@@ -3156,7 +3165,7 @@ fn parse_hatch(rec: &[Tag<'_>]) -> EntityKind {
                                     i += 1; // has_bulge
                                 }
                                 73 => {
-                                    if let Some(v) = try_i32(ptg.value) {
+                                    if let Some(v) = try_i64(ptg.value) {
                                         closed = v != 0;
                                     }
                                     i += 1;
@@ -3577,6 +3586,7 @@ fn parse_objects(
 }
 
 fn build_layout_object(rec: &[Tag<'_>]) -> Option<LayoutObject> {
+    let clean = strip_entity_body(rec);
     let mut handle = String::new();
     let mut name = String::new();
     let mut block_record_handle = String::new();
@@ -3585,7 +3595,7 @@ fn build_layout_object(rec: &[Tag<'_>]) -> Option<LayoutObject> {
     let mut taborder = 0;
     let mut subclass = "";
 
-    for &tag in rec {
+    for &tag in &clean {
         let vt = tag.value.trim();
         if tag.code == 100 {
             subclass = vt;

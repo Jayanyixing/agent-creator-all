@@ -23,7 +23,7 @@ def _find_ac_tools() -> Path | None:
         p = Path(env_bin).expanduser()
         if not raw or raw.endswith(("/", os.sep, "/.", "/..")) or raw in (".", "..") or not (p.is_file() and os.access(str(p), os.X_OK)):
             raise RuntimeError(f"AC_TOOLS_BIN is not an executable file: {env_bin!r}")
-        return p
+        return p.resolve()
     # All clients share one installation. Prefer it over stale per-client builds.
     for candidate in (Path.home() / ".local/bin/ac-tools",
                       Path(__file__).resolve().parents[1] / "rust/ac-tools/dist/ac-tools"):
@@ -120,6 +120,7 @@ def review_name(filename, receipt, parent):
     # Resolve through the last "..", following links before stepping up.
     if ".." in source.parts:
         prefix = next(part for part in (path, *path.parents) if part.name == "..")
+        os.stat(prefix)  # enforce strict POSIX kernel check before macOS realpath
         path = prefix.resolve(strict=True) / path.relative_to(prefix)
     elif not source.is_absolute() and not receipt.is_absolute() and ".." not in receipt.parts:
         # A shared named project preserves its internal delivery links.

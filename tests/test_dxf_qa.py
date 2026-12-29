@@ -672,6 +672,46 @@ class NativeDxfQaTest(unittest.TestCase):
             with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
                 self.cli("passed", "check", utf8_cls_dxf, "--rules", gb_rules)
 
+        # R19 (C4 P1 & C9 P2): untrimmed 102 braces must not leak/false-pass, INSERT 66=1 in 102 accepted,
+        # 67=2 routed to PaperSpace, and lowercase 2\nentities + ansi_1251 parity across Rust & Python.
+        app_leak = self.root / "r19_102_untrimmed.dxf"
+        app_leak.write_text(
+            "  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1032\n  9\n$INSUNITS\n 70\n4\n  0\nENDSEC\n"
+            "  0\nSECTION\n  2\nENTITIES\n"
+            "  0\nLINE\n  5\n30\n102\n {APP\n  8\nWALLS\n 10\n0.0\n 20\n0.0\n 11\n3000.0\n 21\n0.0\n102\n}\n"
+            "  8\nWRONG\n 10\n0.0\n 20\n0.0\n 11\n9999.0\n 21\n0.0\n"
+            "  0\nINSERT\n  5\n31\n  8\n0\n  2\nB1\n102\n{APP\n 66\n1\n102\n}\n 10\n0\n 20\n0\n"
+            "  0\nLINE\n  5\n32\n  8\nWALLS\n 67\n2\n 10\n0\n 20\n0\n 11\n100\n 21\n0\n"
+            "  0\nENDSEC\n  0\nEOF\n",
+            encoding="utf-8",
+        )
+        r19_rules = self.root / "r19_rules.json"
+        r19_rules.write_text(json.dumps({
+            "units": 4,
+            "checks": [
+                {"kind": "count", "type": "LINE", "layer": "WALLS", "expected": 0},
+                {"kind": "length", "handle": "30", "expected": 9999.0, "tolerance": 0.1},
+            ],
+        }), encoding="utf-8")
+        for disable in ("0", "1"):
+            with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                self.cli("passed", "check", app_leak, "--rules", r19_rules)
+
+        cp1251_dxf = self.root / "r19_lower_ent_1251.dxf"
+        cp1251_dxf.write_bytes(
+            (
+                "  0\nSECTION\n  2\nheader\n  9\n$acadver\n  1\nac1015\n  9\n$dwgcodepage\n  3\nansi_1251\n  9\n$insunits\n 70\n4\n  0\nENDSEC\n"
+                "  0\nSECTION\n  2\nentities\n"
+                "  0\nTEXT\n  5\nAA\n  8\n0\n 10\n0\n 20\n0\n 40\n10\n  1\nПривет\n"
+                "  0\nENDSEC\n  0\nEOF\n"
+            ).encode("cp1251")
+        )
+        r19_1251 = self.root / "r19_1251.json"
+        r19_1251.write_text(json.dumps({"units": 4, "checks": [{"kind": "text", "handle": "AA", "expected": "Привет"}]}), encoding="utf-8")
+        for disable in ("0", "1"):
+            with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                self.cli("passed", "check", cp1251_dxf, "--rules", r19_1251)
+
         for disable in ("0", "1"):
             with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
                 self.cli("pending", "check", f"{gb_dxf}/", "--rules", gb_rules)

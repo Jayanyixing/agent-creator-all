@@ -71,11 +71,12 @@ def _is_dir_like_path(raw: str) -> bool:
 
 
 def _normalize_path_best_effort(path: Path) -> Path:
-    """Resolve symlinks before `..`, reject `<regular_file>/..` (macOS realpath bypass), and canonicalize existing ancestors."""
+    """Resolve live symlinks before `..`, reject `<regular_file>/..` & dangling symlinks, and canonicalize existing ancestors."""
     expanded = path.expanduser()
     has_parent_dir = ".." in expanded.parts
     if not has_parent_dir:
         try:
+            os.stat(expanded)
             return expanded.resolve(strict=True)
         except OSError:
             pass
@@ -91,14 +92,17 @@ def _normalize_path_best_effort(path: Path) -> Path:
             if part == "..":
                 try:
                     st = os.lstat(base)
-                except OSError:
+                except FileNotFoundError:
                     base = base.parent
                     continue
+                except OSError as exc:
+                    raise ValueError(f"Invalid path '{base}': {exc}") from exc
                 if stat.S_ISLNK(st.st_mode):
                     if links[0] <= 0:
                         raise ValueError(f"Too many symlink levels in '{path}'")
                     links[0] -= 1
                     try:
+                        os.stat(base)
                         canon = base.resolve(strict=True)
                     except OSError as exc:
                         raise ValueError(f"Cannot resolve symlink '{base}': {exc}") from exc
@@ -110,19 +114,41 @@ def _normalize_path_best_effort(path: Path) -> Path:
                 else:
                     base = base.parent
                 continue
-            if base.exists() and not base.is_dir():
-                raise ValueError(f"Not a directory: '{base}'")
-            base = base / part
-            if links[0] > 0:
-                try:
-                    link_target = Path(os.readlink(base))
-                except OSError:
-                    pass
-                else:
-                    links[0] -= 1
-                    base = _walk(base.parent, link_target, links)
-                    continue
             try:
+                bst = os.lstat(base)
+            except FileNotFoundError:
+                bst = None
+            except OSError as exc:
+                raise ValueError(f"Invalid path '{base}': {exc}") from exc
+            if bst is not None:
+                if stat.S_ISLNK(bst.st_mode):
+                    try:
+                        bmst = os.stat(base)
+                    except OSError as exc:
+                        raise ValueError(f"Cannot resolve symlink '{base}': {exc}") from exc
+                    if not stat.S_ISDIR(bmst.st_mode):
+                        raise ValueError(f"Not a directory: '{base}'")
+                elif not stat.S_ISDIR(bst.st_mode):
+                    raise ValueError(f"Not a directory: '{base}'")
+            base = base / part
+            try:
+                lst = os.lstat(base)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise ValueError(f"Invalid path '{base}': {exc}") from exc
+            if stat.S_ISLNK(lst.st_mode):
+                if links[0] <= 0:
+                    raise ValueError(f"Too many symlink levels in '{path}'")
+                try:
+                    os.stat(base)
+                except OSError as exc:
+                    raise ValueError(f"Cannot resolve symlink '{base}': {exc}") from exc
+                links[0] -= 1
+                base = _walk(base.parent, Path(os.readlink(base)), links)
+                continue
+            try:
+                os.stat(base)
                 base = base.resolve(strict=True)
             except OSError:
                 pass
@@ -134,6 +160,7 @@ def _normalize_path_best_effort(path: Path) -> Path:
         cwd = Path.cwd()
     resolved = _walk(cwd, expanded, [40])
     try:
+        os.stat(resolved)
         return resolved.resolve(strict=True)
     except OSError:
         return resolved
@@ -222,6 +249,8 @@ def validate_png_bytes(data: bytes) -> tuple[int, int]:
         elif ctype == b"IHDR":
             raise ValueError("Duplicate IHDR chunk")
         elif ctype == b"PLTE":
+            if seen_plte:
+                raise ValueError("Duplicate PLTE chunk")
             if length == 0 or length % 3 != 0 or length > 768:
                 raise ValueError("Invalid PNG PLTE chunk length")
             seen_plte = True
@@ -265,12 +294,25 @@ def validate_png_bytes(data: bytes) -> tuple[int, int]:
         raise ValueError(f"Unsupported PNG decoded size: {expected_len}")
 
     try:
-        decomp = zlib.decompress(b"".join(idat_parts))
+        decomp_obj = zlib.decompressobj()
+        chunks: list[bytes] = []
+        total_decomp = 0
+        for part in idat_parts:
+            data_in = part
+            while data_in:
+                out = decomp_obj.decompress(data_in, expected_len + 1 - total_decomp)
+                total_decomp += len(out)
+                if total_decomp > expected_len:
+                    raise ValueError(f"PNG IDAT decompressed size exceeds expected {expected_len} bytes")
+                chunks.append(out)
+                data_in = decomp_obj.unconsumed_tail
+        tail = decomp_obj.flush()
+        total_decomp += len(tail)
+        if not decomp_obj.eof or total_decomp != expected_len:
+            raise ValueError(f"Decoded PNG byte length {total_decomp} != expected {expected_len}")
+        decomp = b"".join(chunks) + tail
     except zlib.error as exc:
         raise ValueError(f"Invalid PNG IDAT zlib stream: {exc}") from exc
-
-    if len(decomp) != expected_len:
-        raise ValueError(f"Decoded PNG byte length {len(decomp)} != expected {expected_len}")
 
     offset = 0
     for rows, row_bytes in passes:
@@ -419,7 +461,7 @@ def find_rust_binary() -> Path | None:
         p = Path(env_bin).expanduser()
         if not raw or _is_dir_like_path(raw) or not (p.is_file() and os.access(p, os.X_OK)):
             raise RuntimeError(f"SKETCHUP_MCP_RS_BIN is not an executable file: {env_bin!r}")
-        return p
+        return p.resolve()
     candidates = [
         Path.home() / ".local/bin/sketchup-mcp-rs",
         Path(__file__).resolve().parents[1] / "mcp/sketchup/dist/sketchup-mcp-rs",
@@ -635,7 +677,7 @@ def audit_skp(
                         add("FAIL", "missing_thumbnail", "No embedded PNG thumbnail found in SKP container")
                     else:
                         add("WARN", "missing_thumbnail", "No embedded PNG thumbnail found in SKP container")
-        except zipfile.BadZipFile as exc:
+        except (zipfile.BadZipFile, zlib.error) as exc:
             add("FAIL", "bad_zip", f"Invalid ZIP archive inside SKP container: {exc}")
             if extract_thumbnail is not None:
                 raise ValueError(f"Invalid ZIP archive inside '{path}': {exc}") from exc

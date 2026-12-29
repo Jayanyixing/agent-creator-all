@@ -129,12 +129,111 @@ def is_dir_like_path(dest_path) -> bool:
     return not raw or raw.endswith(("/", os.sep, "/.", "/..")) or raw in (".", "..")
 
 
+def resolve_strict_input(path_like) -> Path:
+    """Enforce kernel POSIX `os.stat` before `Path.resolve(strict=True)` so macOS never collapses `<regfile>/..`."""
+    p = Path(path_like).expanduser()
+    os.stat(p)
+    return p.resolve(strict=True)
+
+
+def resolve_output_parent(parent: Path) -> Path:
+    """Resolve an output parent dir while rejecting `<regular_file>/..`, dangling symlinks, and symlink loops."""
+    import stat as _stat
+
+    def _walk(base: Path, target: Path, links: list[int]) -> Path:
+        parts = target.parts
+        for idx, part in enumerate(parts):
+            if idx == 0 and part in ("/", os.sep):
+                base = Path(part)
+                continue
+            if part in ("", "."):
+                continue
+            if part == "..":
+                try:
+                    st = os.lstat(base)
+                except FileNotFoundError:
+                    base = base.parent
+                    continue
+                except OSError as exc:
+                    raise ToolError(f"Invalid output parent '{base}': {exc}") from exc
+                if _stat.S_ISLNK(st.st_mode):
+                    try:
+                        mst = os.stat(base)
+                    except OSError as exc:
+                        raise ToolError(f"Cannot traverse symlink '{base}': {exc}") from exc
+                    if not _stat.S_ISDIR(mst.st_mode):
+                        raise ToolError(f"Not a directory: '{base}'")
+                    base = base.resolve(strict=True).parent
+                elif not _stat.S_ISDIR(st.st_mode):
+                    raise ToolError(f"Not a directory: '{base}'")
+                else:
+                    base = base.parent
+                continue
+            try:
+                st = os.lstat(base)
+            except FileNotFoundError:
+                st = None
+            except OSError as exc:
+                raise ToolError(f"Invalid output parent '{base}': {exc}") from exc
+            if st is not None:
+                if _stat.S_ISLNK(st.st_mode):
+                    try:
+                        mst = os.stat(base)
+                    except OSError as exc:
+                        raise ToolError(f"Cannot traverse symlink '{base}': {exc}") from exc
+                    if not _stat.S_ISDIR(mst.st_mode):
+                        raise ToolError(f"Not a directory: '{base}'")
+                elif not _stat.S_ISDIR(st.st_mode):
+                    raise ToolError(f"Not a directory: '{base}'")
+            base = base / part
+            try:
+                st2 = os.lstat(base)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise ToolError(f"Invalid output parent '{base}': {exc}") from exc
+            if _stat.S_ISLNK(st2.st_mode):
+                if links[0] <= 0:
+                    raise ToolError(f"Too many symlink levels in '{parent}'")
+                try:
+                    os.stat(base)
+                except OSError as exc:
+                    raise ToolError(f"Cannot traverse symlink '{base}': {exc}") from exc
+                links[0] -= 1
+                base = _walk(base.parent, Path(os.readlink(base)), links)
+            else:
+                try:
+                    base = base.resolve(strict=True)
+                except OSError:
+                    pass
+        return base
+
+    cwd = Path.cwd().resolve()
+    resolved = _walk(cwd, parent.expanduser(), [40])
+    try:
+        st_final = os.lstat(resolved)
+    except FileNotFoundError:
+        return resolved
+    if _stat.S_ISLNK(st_final.st_mode):
+        try:
+            mst = os.stat(resolved)
+        except OSError as exc:
+            raise ToolError(f"Cannot traverse symlink '{resolved}': {exc}") from exc
+        if not _stat.S_ISDIR(mst.st_mode):
+            raise ToolError(f"Not a directory: '{resolved}'")
+        return resolved.resolve(strict=True)
+    if not _stat.S_ISDIR(st_final.st_mode):
+        raise ToolError(f"Not a directory: '{resolved}'")
+    return resolved
+
+
 def atomic_write_bytes(dest_path, data: bytes) -> dict:
     """Write bytes atomically via a temp file on the destination volume."""
     if is_dir_like_path(dest_path):
         raise ToolError(f"Destination is a directory: {dest_path}")
     dst = Path(dest_path).expanduser()
-    dst = dst.parent.resolve() / dst.name
+    parent = resolve_output_parent(dst.parent if str(dst.parent) else Path("."))
+    dst = parent / dst.name
     if dst.is_dir():
         raise ToolError(f"Destination is a directory: {dst}")
     dst.parent.mkdir(parents=True, exist_ok=True)

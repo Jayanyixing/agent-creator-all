@@ -766,6 +766,38 @@ def _in_blender(root):
     check.assertEqual(res_y["active_camera"], "YCam")
     check.assertTrue(y_out.is_file())
 
+    # R19 (M3/M5/M6): dangling symlink output dir rejected, `<regular_file>/..` input rejected,
+    # float32 camera collapse (1e9 vs 1e9+1) rejected, perspective=true w/o fov stays PERSP,
+    # and _load_lights rejects `{}` and missing `tag` with ValueError.
+    dang_t = root / "dang_should_not_exist"
+    dang_l = root / "dang_out_link"
+    dang_l.symlink_to(dang_t)
+    with check.assertRaises(ValueError):
+        render(seq_blend, "--save-blend", dang_l / "out.blend")
+    check.assertFalse(dang_t.exists())
+    with check.assertRaises((ValueError, FileNotFoundError)):
+        render(reg_f / ".." / seq_blend.name, "--info")
+
+    f32_cams = root / "f32_collapse_cams.json"
+    f32_cams.write_text('[{"name":"F32","eye":[1e12,0,0],"target":[1e12+1000,0,0],"fov":35,"perspective":true}]'.replace("1e12+1000", "1000000001000"), encoding="utf-8")
+    with check.assertRaises(ValueError):
+        render(seq_blend, "-o", root / "f32.png", "--cameras", f32_cams, "--samples", 1, "--width", 32)
+
+    persp_nofov = root / "persp_nofov.json"
+    persp_nofov.write_text('[{"name":"PerspNoFov","eye":[0,-5000,2000],"target":[0,0,0],"perspective":true}]', encoding="utf-8")
+    res_pn = render(seq_blend, "--cameras", persp_nofov, "--camera", "PerspNoFov", "--save-blend", root / "pn.blend")
+    check.assertEqual(res_pn["active_camera"], "PerspNoFov")
+    check.assertEqual(bpy.data.objects["PerspNoFov"].data.type, "PERSP")
+
+    dict_lights = root / "dict_lights.json"
+    dict_lights.write_text("{}", encoding="utf-8")
+    with check.assertRaises(ValueError):
+        render(seq_blend, "-o", root / "dl.png", "--lights", dict_lights, "--samples", 1, "--width", 32)
+    notag_lights = root / "notag_lights.json"
+    notag_lights.write_text('[{"plan_size":[600,600],"center":[0,0],"bottom":2800}]', encoding="utf-8")
+    with check.assertRaises(ValueError):
+        render(seq_blend, "-o", root / "ntl.png", "--lights", notag_lights, "--samples", 1, "--width", 32)
+
     print("HANDOFF_OK")
 
 

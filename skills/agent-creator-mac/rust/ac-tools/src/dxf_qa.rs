@@ -49,9 +49,10 @@ impl DxfEntity {
                 break;
             }
             if t.code == 102 {
-                if t.value.starts_with('{') {
+                let vt = t.value.trim();
+                if vt.starts_with('{') {
                     appdata_depth += 1;
-                } else if t.value == "}" {
+                } else if vt == "}" {
                     appdata_depth = appdata_depth.saturating_sub(1);
                 }
                 continue;
@@ -1003,7 +1004,7 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
 
     // Place ENTITIES into their owning layout block (*Model_Space / *Paper_Space*).
     for ent in loose_entities {
-        let is_paperspace = ent.i64_group(67)?.unwrap_or(0) == 1;
+        let is_paperspace = ent.i64_group(67)?.unwrap_or(0) != 0;
         let owner_block = ent
             .str_group(330)
             .and_then(|h| block_record_names.get(&h.trim().to_ascii_uppercase()))

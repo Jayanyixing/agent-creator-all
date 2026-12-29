@@ -547,7 +547,8 @@ impl PrimTarget<'_> {
         self.points.push(pt);
     }
 
-    fn push_text(&mut self, txt: TextPrim) {
+    /// Returns `false` if non-finite / overflowed text geometry was dropped.
+    fn push_text(&mut self, txt: TextPrim) -> bool {
         let line_step = txt.height * 1.35;
         let block_span = line_step * txt.lines.len().max(1) as f64;
         if !txt.pos.is_finite()
@@ -559,29 +560,30 @@ impl PrimTarget<'_> {
             || !txt.width_factor.is_finite()
             || txt.fitted_width.is_some_and(|w| !w.is_finite())
         {
-            return;
+            return false;
         }
         let corners = text_bbox_corners(&txt);
         if !corners.iter().all(|c| c.is_finite()) {
-            return;
+            return false;
         }
         if let Some(clip) = self.clip_cull {
             let outer = safe_outer_clip(clip);
-            if !(txt.pos.x - clip.min_x).is_finite()
-                || !(clip.max_y - txt.pos.y).is_finite()
-                || !outer.overlaps_bounds(txt.pos.x, txt.pos.y, txt.pos.x, txt.pos.y, 0.0)
-            {
-                return;
+            if !(txt.pos.x - clip.min_x).is_finite() || !(clip.max_y - txt.pos.y).is_finite() {
+                return false;
+            }
+            if !outer.overlaps_bounds(txt.pos.x, txt.pos.y, txt.pos.x, txt.pos.y, 0.0) {
+                return true;
             }
             let margin = txt.height.abs().max(2.0);
             if !clip.overlaps_points(&corners, margin) {
-                return;
+                return true;
             }
         }
         if let Some(ref mut bb) = self.bbox {
             bb.expand_iter(corners);
         }
         self.texts.push(txt);
+        true
     }
 }
 
@@ -923,6 +925,10 @@ pub fn build_scene(doc: &DxfDocument, layout_name: &str, mono: bool) -> Result<S
                     clip_cull: Some(clip_rect),
                 };
                 for msp_ent in &msp_entities {
+                    if !expansion.take(msp_ent) {
+                        scene.incomplete = true;
+                        break;
+                    }
                     emit_entity(
                         doc,
                         msp_ent,
@@ -1332,23 +1338,36 @@ fn emit_entity(
             if let Some(&MeshTopology::Grid { m, n, closed_n }) = mesh.as_ref() {
                 // Render each grid line exactly once. The first dimension
                 // advances by n vertices, the second by one.
+                let all_raw_finite = vertices.iter().all(|(p, _)| p.is_finite());
+                let mut overflowed = false;
                 let project =
                     |i: usize, j: usize| xform.project_point(z_vec, vertices[i * n + j].0);
                 for i in 0..m {
+                    let pts: Vec<Point2> = (0..n).map(|j| project(i, j)).collect();
+                    if all_raw_finite && pts.iter().any(|p| !p.is_finite()) {
+                        overflowed = true;
+                    }
                     target.push_polyline(PolylinePrim {
-                        points: (0..n).map(|j| project(i, j)).collect(),
+                        points: pts,
                         closed: closed_n,
                         color,
                         lineweight_mm: lw_mm,
                     });
                 }
                 for j in 0..n {
+                    let pts: Vec<Point2> = (0..m).map(|i| project(i, j)).collect();
+                    if all_raw_finite && pts.iter().any(|p| !p.is_finite()) {
+                        overflowed = true;
+                    }
                     target.push_polyline(PolylinePrim {
-                        points: (0..m).map(|i| project(i, j)).collect(),
+                        points: pts,
                         closed: *closed,
                         color,
                         lineweight_mm: lw_mm,
                     });
+                }
+                if overflowed {
+                    expansion.partial(ent, "mesh coordinates overflowed f64 projection");
                 }
                 return;
             }
@@ -1576,10 +1595,13 @@ fn emit_entity(
             let c_all_fin = c2.iter().all(|p| p.is_finite());
             let f_all_fin = f2.iter().all(|p| p.is_finite());
             if c_all_fin && f_all_fin {
-                let pts: Vec<Point2> = tessellate_spline(*degree, knots, &c2, weights, &f2, closed)
-                    .into_iter()
-                    .filter(|p| p.is_finite())
-                    .collect();
+                let raw_pts = tessellate_spline(*degree, knots, &c2, weights, &f2, closed);
+                let had_input = control_points.len() >= 2 || fit_points.len() >= 2;
+                let any_nonfinite = raw_pts.iter().any(|p| !p.is_finite());
+                let pts: Vec<Point2> = raw_pts.into_iter().filter(|p| p.is_finite()).collect();
+                if any_nonfinite || (had_input && pts.len() < 2) {
+                    expansion.partial(ent, "spline coordinates overflowed f64 projection");
+                }
                 if pts.len() >= 2 {
                     target.push_polyline(PolylinePrim {
                         points: pts,
@@ -1843,18 +1865,34 @@ fn emit_entity(
                                     control_points,
                                     weights,
                                     fit_points,
-                                } => tessellate_spline(
-                                    *degree,
-                                    knots,
-                                    control_points,
-                                    weights,
-                                    fit_points,
-                                    false,
-                                ),
+                                } => {
+                                    let res = tessellate_spline(
+                                        *degree,
+                                        knots,
+                                        control_points,
+                                        weights,
+                                        fit_points,
+                                        false,
+                                    );
+                                    if (control_points.len() >= 2 || fit_points.len() >= 2)
+                                        && (res.len() < 2 || res.iter().any(|p| !p.is_finite()))
+                                    {
+                                        expansion.partial(
+                                            ent,
+                                            "hatch spline coordinates overflowed f64 projection",
+                                        );
+                                    }
+                                    res
+                                }
+                            };
+                            if seg.iter().any(|p| !p.is_finite()) {
+                                expansion.partial(
+                                    ent,
+                                    "hatch edge coordinates overflowed f64 projection",
+                                );
                             }
-                            .into_iter()
-                            .filter(|p| p.is_finite())
-                            .collect();
+                            let seg: Vec<Point2> =
+                                seg.into_iter().filter(|p| p.is_finite()).collect();
                             if seg.len() >= 2 {
                                 raw_segs.push(seg);
                             }
@@ -2154,7 +2192,9 @@ fn emit_entity(
         }
         EntityKind::Text(_) => {
             if let Some(txt) = project_text(ent, ocs_tf, ocs_z, color, expansion) {
-                target.push_text(txt);
+                if !target.push_text(txt) {
+                    expansion.partial(ent, "text coordinates overflowed f64 projection");
+                }
             }
         }
         EntityKind::AttDef { constant, content } => {
@@ -2171,13 +2211,17 @@ fn emit_entity(
                     project_mtext(&inner_ent, xform, z_vec, color, expansion)
                 };
                 if let Some(txt) = projected {
-                    target.push_text(txt);
+                    if !target.push_text(txt) {
+                        expansion.partial(ent, "text coordinates overflowed f64 projection");
+                    }
                 }
             }
         }
         EntityKind::MText { .. } => {
             if let Some(txt) = project_mtext(ent, xform, z_vec, color, expansion) {
-                target.push_text(txt);
+                if !target.push_text(txt) {
+                    expansion.partial(ent, "text coordinates overflowed f64 projection");
+                }
             }
         }
         EntityKind::MultiLeader {
@@ -2398,9 +2442,9 @@ pub(crate) fn project_text(
             let length = dx.hypot(dy);
             let advance = super::font::text_advance(&lines);
             let valid = if td.halign == 3 {
-                length > 1e-12 && advance * wf > 1e-12
+                length.is_finite() && length > 1e-12 && advance * wf > 1e-12
             } else {
-                length > 1e-12 && height * advance > 1e-12
+                length.is_finite() && length > 1e-12 && height * advance > 1e-12
             };
             if valid {
                 angle = dy.atan2(dx).to_degrees();
@@ -2408,6 +2452,9 @@ pub(crate) fn project_text(
                     height = length / (advance * wf);
                 } else {
                     wf = length / (advance * height);
+                }
+                if !height.is_finite() || !wf.is_finite() {
+                    expansion.partial(ent, "two-point text alignment overflowed f64");
                 }
                 fitted_advance = Some(advance);
             } else {

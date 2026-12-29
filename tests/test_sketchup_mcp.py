@@ -2436,6 +2436,21 @@ rl.on('close', () => process.exit(0));
             self.assertFalse((root / "leak_dir").exists())
             self.assertEqual(reg_file.read_bytes(), b"BLOCKER")
 
+            # R19 (M1 P1): dangling symlink dir materialization rejected before I/O.
+            dang_target = root / "should_not_exist_dir"
+            dang_link = root / "dang_dir_link"
+            dang_link.symlink_to(dang_target)
+            r19_calls = [
+                ("skp_headless_extract_thumbnail", {"path": str(skp), "output_path": str(dang_link / "sub" / "out.png")}),
+                ("capture_views", {"views": ["iso"], "output_dir": str(dang_link / "sub")}),
+                ("save_model", {"path": " /tmp/padded.skp "}),
+            ]
+            r19_res = self._tool_calls(env, *r19_calls)
+            for idx, res in enumerate(r19_res):
+                self.assertTrue(res.get("isError"), f"r19 case {idx} must error: {res}")
+                self.assertNotIn("missing.mjs", res["content"][0]["text"])
+            self.assertFalse(dang_target.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -565,9 +565,19 @@ pub(super) fn load(data: &[u8], budget: &mut usize) -> Result<(Document, Decimal
                         return Err("Overlapping or truncated PDF stream".into());
                     }
                     debit(&mut raw_stream_budget, len)?;
+                } else if matches!(
+                    r.document.reference_table.get(len_id.0),
+                    Some(XrefEntry::Compressed { .. })
+                ) {
+                    // Compressed /Length is resolved in the `pending` pass after ObjStm unpacking.
+                } else {
+                    // Reject stream-to-stream /Length chains or missing targets before calling
+                    // `lopdf::Reader::get_object` so recursive stream resolution cannot overflow stack.
+                    return Err("Invalid or chained indirect PDF stream /Length".into());
                 }
             }
-            _ => {
+            Ok(_) => return Err("Invalid PDF stream /Length type".into()),
+            Err(_) => {
                 debit(&mut raw_stream_budget, max_slot_len)?;
             }
         }

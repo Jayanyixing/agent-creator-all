@@ -609,15 +609,15 @@ raise ValueError('drawing failed')
         self.assertTrue((self.root / 'preview_ok.svg').is_file())
         shutil.rmtree(run_wdir, ignore_errors=True)
 
-        # Dangling dir symlink + .. succeeds without EEXIST.
+        # Dangling dir symlink + .. must be rejected cleanly (POSIX ENOENT, never escaping via target parent).
         dlink = self.root / 'dangling_dir'
         dlink.symlink_to(self.root / 'no_such_dir')
         r_dlink = json.loads(self.rpc([
             ('drawing_preview', {'path': str(src), 'output_path': str(dlink / '..' / 'after_dlink.svg')}),
             ('autocad_convert', {'input_path': str(src), 'output_path': str(self.root / 'bad.dwg') + '/', 'version': '2018'}),
         ])[0]['content'][0]['text'])
-        self.assertTrue(r_dlink['ok'], r_dlink)
-        self.assertTrue((self.root / 'after_dlink.svg').is_file())
+        self.assertFalse(r_dlink['ok'], r_dlink)
+        self.assertFalse((self.root / 'after_dlink.svg').exists())
         r_trail = json.loads(self.rpc([
             ('autocad_convert', {'input_path': str(src), 'output_path': str(self.root / 'bad.dwg') + '/', 'version': '2018'}),
         ])[0]['content'][0]['text'])
@@ -1203,3 +1203,83 @@ raise ValueError('drawing failed')
         self.assertTrue(sum_ovi.get("incomplete"), sum_ovi)
         prev_ovi = json.loads(subprocess.run([str(CAD_DXF_BIN), "preview", str(ov_ins), str(self.root / "r18_ov_ins.svg"), "--layout", "Layout1"], capture_output=True, text=True, check=True).stdout)
         self.assertTrue(prev_ovi.get("incomplete"), prev_ovi)
+
+        # R19 CAD checks:
+        # 1. C1/C10: LAYOUT 102/1001 isolation + paper_width=1e308 finite JSON.
+        lay_dxf = self.root / "r19_layout_xdata.dxf"
+        lay_dxf.write_text(
+            "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n"
+            "0\nBLOCK_RECORD\n5\n20\n2\n*Paper_Space0\n0\nENDTAB\n0\nENDSEC\n"
+            "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n5\n21\n2\n*Paper_Space0\n10\n0\n20\n0\n"
+            "0\nLINE\n5\n22\n8\n0\n10\n0\n20\n0\n11\n100\n21\n0\n0\nENDBLK\n5\n23\n0\nENDSEC\n"
+            "0\nSECTION\n2\nENTITIES\n0\nENDSEC\n"
+            "0\nSECTION\n2\nOBJECTS\n0\nLAYOUT\n5\n30\n100\nAcDbPlotSettings\n44\n1e308\n45\n210\n"
+            "100\nAcDbLayout\n1\nSheetA3\n71\n1\n330\n20\n102\n{ACAD_REACTORS\n330\nDEAD\n102\n}\n"
+            "1001\nMYAPP\n1\nXDATA_NAME\n0\nENDSEC\n0\nEOF\n",
+            encoding="utf-8",
+        )
+        sum_ly = json.loads(subprocess.run([str(CAD_DXF_BIN), "summary", str(lay_dxf)], capture_output=True, text=True, check=True).stdout)
+        ly0 = sum_ly["layouts"][0]
+        self.assertEqual(ly0["name"], "SheetA3", ly0)
+        self.assertEqual(ly0["entity_count"], 1, ly0)
+        self.assertIsNotNone(ly0["paper_size"][0])
+
+        # 2. C2/C3: `<regfile>/..` rejected on inputs & outputs across Rust & Python CAD paths.
+        reg_cad = self.root / "reg_cad_blocker"
+        reg_cad.write_bytes(b"FILE")
+        p_sum_reg = subprocess.run([str(CAD_DXF_BIN), "summary", str(reg_cad / ".." / lay_dxf.name)], capture_output=True, text=True)
+        self.assertNotEqual(p_sum_reg.returncode, 0)
+        p_prev_reg = subprocess.run([str(CAD_DXF_BIN), "preview", str(lay_dxf), str(reg_cad / ".." / "leak_cad.svg")], capture_output=True, text=True)
+        self.assertNotEqual(p_prev_reg.returncode, 0)
+        self.assertFalse((self.root / "leak_cad.svg").exists())
+        r_run_reg = json.loads(self.rpc([("drawing_run", {"code": "msp.add_line((0,0),(5,0))", "save_as": str(reg_cad / ".." / "leak_run.dxf")})])[0]["content"][0]["text"])
+        self.assertFalse(r_run_reg["ok"], r_run_reg)
+        self.assertFalse((self.root / "leak_run.dxf").exists())
+        self.assertFalse(py_live.documents("open", path=str(reg_cad / ".." / lay_dxf.name))["ok"])
+
+        # 3. C5/C7: >i32::MAX flags (60/67/HATCH 70/92) & AcDbMText 420 background fill isolation.
+        mt_bg = self.root / "r19_mtext_420_and_i64.dxf"
+        mt_bg.write_text(
+            "0\nSECTION\n2\nENTITIES\n"
+            "0\nLINE\n5\nL1\n100\nAcDbEntity\n8\n0\n60\n2147483648\n10\n0\n20\n0\n11\n500\n21\n0\n"
+            "0\nLINE\n5\nL2\n100\nAcDbEntity\n8\n0\n67\n2147483648\n10\n0\n20\n0\n11\n0\n21\n100\n"
+            "0\nMTEXT\n5\nM1\n100\nAcDbEntity\n8\n0\n62\n1\n100\nAcDbMText\n10\n0\n20\n0\n40\n10\n90\n1\n420\n16777215\n1\nRED_TXT\n"
+            "0\nENDSEC\n0\nEOF\n",
+            encoding="utf-8",
+        )
+        mt_svg = self.root / "r19_mtext_420.svg"
+        subprocess.run([str(CAD_DXF_BIN), "preview", str(mt_bg), str(mt_svg)], capture_output=True, text=True, check=True)
+        mt_s = mt_svg.read_text(encoding="utf-8")
+        self.assertIn("RED_TXT", mt_s)
+        self.assertNotIn('fill="#ffffff">RED_TXT', mt_s)
+        sum_mt = json.loads(subprocess.run([str(CAD_DXF_BIN), "summary", str(mt_bg)], capture_output=True, text=True, check=True).stdout)
+        self.assertLess(sum_mt["extents"]["max"][0], 400.0, sum_mt["extents"])
+
+        # 4. C6: 300x300 PaperSpace VIEWPORT x SPLINE amplification hits work limit with incomplete=true.
+        vp_bomb = self.root / "r19_vp_bomb.dxf"
+        parts = ["0\nSECTION\n2\nENTITIES\n"]
+        for i in range(150):
+            parts.append(f"0\nSPLINE\n5\nS{i:X}\n8\n0\n70\n8\n71\n1\n72\n4\n73\n2\n40\n0\n40\n0\n40\n1\n40\n1\n10\n0\n20\n{i}\n10\n10\n20\n{i}\n")
+        for i in range(150):
+            parts.append(f"0\nVIEWPORT\n5\nV{i:X}\n67\n1\n69\n{i + 2}\n68\n2\n10\n50\n20\n50\n40\n100\n41\n100\n12\n5\n22\n50\n45\n200\n")
+        parts.append("0\nENDSEC\n0\nEOF\n")
+        vp_bomb.write_text("".join(parts), encoding="utf-8")
+        vp_b_svg = self.root / "r19_vp_bomb.svg"
+        res_vpb = json.loads(subprocess.run([str(CAD_DXF_BIN), "preview", str(vp_bomb), str(vp_b_svg), "--layout", "Layout1"], capture_output=True, text=True, check=True, timeout=15).stdout)
+        self.assertTrue(res_vpb.get("incomplete"), res_vpb)
+
+        # 5. C8 & C11: overflowed TEXT height sets incomplete=true, and invalid UTF-8 on MCP stdin returns -32700 + continues.
+        ov_txt = self.root / "r19_ov_txt.dxf"
+        ov_txt.write_text("0\nSECTION\n2\nENTITIES\n0\nLINE\n5\nL1\n8\n0\n10\n0\n20\n0\n11\n10\n21\n0\n0\nTEXT\n5\nT1\n8\n0\n10\n0\n20\n0\n40\n1.5e308\n1\nBIG\n0\nENDSEC\n0\nEOF\n", encoding="utf-8")
+        res_ovt = json.loads(subprocess.run([str(CAD_DXF_BIN), "preview", str(ov_txt), str(self.root / "r19_ov_txt.svg")], capture_output=True, text=True, check=True).stdout)
+        self.assertTrue(res_ovt.get("incomplete"), res_ovt)
+
+        p_utf8 = subprocess.run(
+            [str(CAD_DXF_BIN), "serve"],
+            input=b'\xff\xfe\n{"jsonrpc":"2.0","id":99,"method":"ping"}\n',
+            capture_output=True, timeout=10,
+        )
+        self.assertEqual(p_utf8.returncode, 0, p_utf8.stderr)
+        utf8_reps = [json.loads(l) for l in p_utf8.stdout.decode("utf-8").splitlines() if l.strip()]
+        self.assertEqual(utf8_reps[0]["error"]["code"], -32700)
+        self.assertEqual(utf8_reps[1]["id"], 99)

@@ -293,8 +293,7 @@ fn compare(mut args: Options) -> Result<String> {
         {
             return Err(format!("Not a regular file: {}", p.display()));
         }
-        p.canonicalize()
-            .map_err(|e| format!("{}: {e}", p.display()))
+        crate::delivery_version::canonicalize_strict(p).map_err(|e| format!("{}: {e}", p.display()))
     }
     let mut inputs = Vec::new();
     let spec = if let Some(p) = &mut args.spec {

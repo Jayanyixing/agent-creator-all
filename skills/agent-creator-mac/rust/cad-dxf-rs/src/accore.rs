@@ -19,6 +19,14 @@ mod console_io;
 #[path = "../../paths.rs"]
 mod paths;
 
+pub fn canonicalize_strict(path: &Path) -> std::io::Result<PathBuf> {
+    paths::canonicalize_strict(path)
+}
+
+pub fn resolve_output_parent(path: &Path) -> std::io::Result<PathBuf> {
+    paths::resolve_output_parent(path)
+}
+
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use tempfile::Builder;
@@ -241,7 +249,8 @@ pub fn atomic_write_bytes_raw(dest_path: &Path, data: &[u8]) -> Result<String, S
     let fname = abs
         .file_name()
         .ok_or_else(|| format!("Destination path has no filename: {}", abs.display()))?;
-    let resolved_parent = paths::resolve_best_effort(parent_raw);
+    let resolved_parent = resolve_output_parent(parent_raw)
+        .map_err(|e| format!("Invalid destination parent '{}': {e}", parent_raw.display()))?;
     let pre_dst = resolved_parent.join(fname);
     if fs::metadata(&pre_dst).is_ok_and(|m| m.is_dir())
         || fs::symlink_metadata(&pre_dst).is_ok_and(|m| m.is_dir())
@@ -717,7 +726,7 @@ fn run_lisp_in_workdir(accore_bin: &str, code: &str, opts: &RunLispOptions, wdir
     let mut staged_siblings: Vec<String> = Vec::new();
     if !opts.input_dwg.is_empty() {
         let src_expanded = expand_path(&opts.input_dwg);
-        let Ok(src_path) = fs::canonicalize(&src_expanded) else {
+        let Ok(src_path) = canonicalize_strict(&src_expanded) else {
             return json!({
                 "ok": false,
                 "error": format!("Input drawing not found: {}", src_expanded.display())
@@ -962,7 +971,7 @@ pub fn autocad_convert(
         });
     }
     let src_exp = expand_path(input_path);
-    let Ok(src) = fs::canonicalize(&src_exp) else {
+    let Ok(src) = canonicalize_strict(&src_exp) else {
         return json!({ "ok": false, "error": format!("Input file not found: {}", src_exp.display()) });
     };
     let src_meta = match fs::metadata(&src) {
@@ -984,7 +993,15 @@ pub fn autocad_convert(
     let (Some(parent), Some(leaf)) = (requested.parent(), requested.file_name()) else {
         return json!({"ok":false, "error":"Expected an output file path"});
     };
-    let dst = paths::resolve_best_effort(parent).join(leaf);
+    let dst = match resolve_output_parent(parent) {
+        Ok(p) => p.join(leaf),
+        Err(e) => {
+            return json!({
+                "ok": false,
+                "error": format!("Invalid output parent path: {e}")
+            });
+        }
+    };
     if fs::symlink_metadata(&dst).is_ok_and(|m| m.is_dir()) {
         return json!({
             "ok": false,

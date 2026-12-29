@@ -138,6 +138,7 @@ struct LayerNode {
     has_effects: bool,
     visible: bool,
     has_mask: bool,
+    has_visible_content: bool,
     type_text: Option<String>,
     children: Vec<LayerNode>,
 }
@@ -1083,6 +1084,7 @@ fn build_layer_tree(records: Vec<RawLayerRecord>) -> Result<Vec<LayerNode>, Stri
             }
             Some(1 | 2) => {
                 if let Some(children) = group_stack.pop() {
+                    let has_visible_content = group_has_visible_content(&children);
                     let group_node = LayerNode {
                         name: rec.name,
                         kind: LayerKind::Group,
@@ -1098,6 +1100,7 @@ fn build_layer_tree(records: Vec<RawLayerRecord>) -> Result<Vec<LayerNode>, Stri
                         has_effects: rec.has_effects,
                         visible: rec.visible,
                         has_mask: rec.has_mask,
+                        has_visible_content,
                         type_text: None,
                         children,
                     };
@@ -1123,6 +1126,13 @@ fn build_layer_tree(records: Vec<RawLayerRecord>) -> Result<Vec<LayerNode>, Stri
                     LayerKind::Pixel
                 };
 
+                let has_visible_content = match kind {
+                    LayerKind::Pixel | LayerKind::Type | LayerKind::SmartObject => {
+                        rec.right > rec.left && rec.bottom > rec.top
+                    }
+                    LayerKind::Shape | LayerKind::Adjustment => true,
+                    LayerKind::Group => false,
+                };
                 let node = LayerNode {
                     name: rec.name,
                     kind,
@@ -1138,6 +1148,7 @@ fn build_layer_tree(records: Vec<RawLayerRecord>) -> Result<Vec<LayerNode>, Stri
                     has_effects: rec.has_effects,
                     visible: rec.visible,
                     has_mask: rec.has_mask,
+                    has_visible_content,
                     type_text: rec.type_text,
                     children: Vec::new(),
                 };
@@ -1452,9 +1463,9 @@ struct WalkState {
     available_text: HashMap<String, usize>,
 }
 
-fn group_has_visible_content(group: &LayerNode) -> bool {
+fn group_has_visible_content(children: &[LayerNode]) -> bool {
     let mut active_base: Option<&LayerNode> = None;
-    for child in &group.children {
+    for child in children {
         if child.clipping == 0 {
             active_base = Some(child);
         }
@@ -1464,14 +1475,7 @@ fn group_has_visible_content(group: &LayerNode) -> bool {
         if child.clipping != 0 && clipping_base_unusable(active_base) {
             continue;
         }
-        let has_content = match child.kind {
-            LayerKind::Group => group_has_visible_content(child),
-            LayerKind::Pixel | LayerKind::Type | LayerKind::SmartObject => {
-                child.right > child.left && child.bottom > child.top
-            }
-            LayerKind::Shape | LayerKind::Adjustment => true,
-        };
-        if has_content {
+        if child.has_visible_content {
             return true;
         }
     }
@@ -1485,13 +1489,7 @@ fn clipping_base_unusable(base: Option<&LayerNode>) -> bool {
     if !b.visible || b.opacity == 0 || (b.zero_fill && !b.has_effects) {
         return true;
     }
-    match b.kind {
-        LayerKind::Pixel | LayerKind::Type | LayerKind::SmartObject => {
-            b.right <= b.left || b.bottom <= b.top
-        }
-        LayerKind::Group => !group_has_visible_content(b),
-        LayerKind::Shape | LayerKind::Adjustment => false,
-    }
+    !b.has_visible_content
 }
 
 #[derive(Debug, Clone, Copy)]

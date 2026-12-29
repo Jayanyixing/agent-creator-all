@@ -26,7 +26,7 @@ def _find_ac_tools() -> Path | None:
         p = Path(env_bin).expanduser()
         if not raw or raw.endswith(("/", os.sep, "/.", "/..")) or raw in (".", "..") or not (p.is_file() and os.access(str(p), os.X_OK)):
             raise RuntimeError(f"AC_TOOLS_BIN is not an executable file: {env_bin!r}")
-        return p
+        return p.resolve()
     # All clients share one installation. Prefer it over stale per-client builds.
     for candidate in (Path.home() / ".local/bin/ac-tools",
                       Path(__file__).resolve().parents[1] / "rust/ac-tools/dist/ac-tools"):
@@ -161,6 +161,93 @@ def _is_dir_like(raw: str) -> bool:
     return not raw or raw.endswith(("/", os.sep, "/.", "/..")) or raw in (".", "..")
 
 
+def _resolve_output_parent(parent: Path) -> Path:
+    def _walk(base: Path, target: Path, links: list[int]) -> Path:
+        parts = target.parts
+        for idx, part in enumerate(parts):
+            if idx == 0 and part in ("/", os.sep):
+                base = Path(part)
+                continue
+            if part in ("", "."):
+                continue
+            if part == "..":
+                try:
+                    st = os.lstat(base)
+                except FileNotFoundError:
+                    base = base.parent
+                    continue
+                except OSError as exc:
+                    raise ValueError(f"Invalid output parent '{base}': {exc}") from exc
+                if stat.S_ISLNK(st.st_mode):
+                    try:
+                        mst = os.stat(base)
+                    except OSError as exc:
+                        raise ValueError(f"Cannot traverse symlink '{base}': {exc}") from exc
+                    if not stat.S_ISDIR(mst.st_mode):
+                        raise ValueError(f"Not a directory: '{base}'")
+                    base = base.resolve(strict=True).parent
+                elif not stat.S_ISDIR(st.st_mode):
+                    raise ValueError(f"Not a directory: '{base}'")
+                else:
+                    base = base.parent
+                continue
+            try:
+                st = os.lstat(base)
+            except FileNotFoundError:
+                st = None
+            except OSError as exc:
+                raise ValueError(f"Invalid output parent '{base}': {exc}") from exc
+            if st is not None:
+                if stat.S_ISLNK(st.st_mode):
+                    try:
+                        mst = os.stat(base)
+                    except OSError as exc:
+                        raise ValueError(f"Cannot traverse symlink '{base}': {exc}") from exc
+                    if not stat.S_ISDIR(mst.st_mode):
+                        raise ValueError(f"Not a directory: '{base}'")
+                elif not stat.S_ISDIR(st.st_mode):
+                    raise ValueError(f"Not a directory: '{base}'")
+            base = base / part
+            try:
+                st2 = os.lstat(base)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise ValueError(f"Invalid output parent '{base}': {exc}") from exc
+            if stat.S_ISLNK(st2.st_mode):
+                if links[0] <= 0:
+                    raise ValueError(f"Too many symlink levels in '{parent}'")
+                try:
+                    os.stat(base)
+                except OSError as exc:
+                    raise ValueError(f"Cannot traverse symlink '{base}': {exc}") from exc
+                links[0] -= 1
+                base = _walk(base.parent, Path(os.readlink(base)), links)
+            else:
+                try:
+                    base = base.resolve(strict=True)
+                except OSError:
+                    pass
+        return base
+
+    resolved = _walk(Path.cwd().resolve(), parent.expanduser(), [40])
+    try:
+        st_final = os.lstat(resolved)
+    except FileNotFoundError:
+        return resolved
+    if stat.S_ISLNK(st_final.st_mode):
+        try:
+            mst = os.stat(resolved)
+        except OSError as exc:
+            raise ValueError(f"Cannot traverse symlink '{resolved}': {exc}") from exc
+        if not stat.S_ISDIR(mst.st_mode):
+            raise ValueError(f"Not a directory: '{resolved}'")
+        return resolved.resolve(strict=True)
+    if not stat.S_ISDIR(st_final.st_mode):
+        raise ValueError(f"Not a directory: '{resolved}'")
+    return resolved
+
+
 def dxf_to_dwg(src_dxf: Path | str, dst_dwg: Path | str, version: str = "2018", verify: bool = True, timeout: int = 120) -> dict:
     """Convert src_dxf to native DWG atomically using isolated temp staging."""
     if isinstance(src_dxf, str) and _is_dir_like(src_dxf):
@@ -172,11 +259,14 @@ def dxf_to_dwg(src_dxf: Path | str, dst_dwg: Path | str, version: str = "2018", 
     if dst_dwg.suffix.lower() != ".dwg":
         raise ValueError(f"Expected a .dwg output path: {dst_dwg}")
     try:
-        src_dxf = src_dxf.expanduser().resolve(strict=True)
+        src_exp = src_dxf.expanduser()
+        os.stat(src_exp)
+        src_dxf = src_exp.resolve(strict=True)
     except OSError as exc:
         raise FileNotFoundError(f"Input DXF not found: {src_dxf}") from exc
     dst_dwg = dst_dwg.expanduser()
-    dst_dwg = dst_dwg.parent.resolve() / dst_dwg.name
+    dst_parent = _resolve_output_parent(dst_dwg.parent if str(dst_dwg.parent) else Path("."))
+    dst_dwg = dst_parent / dst_dwg.name
     if not 1 <= timeout <= 3600:
         raise ValueError("Timeout must be 1 to 3600 seconds")
     if not src_dxf.is_file():

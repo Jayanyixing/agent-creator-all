@@ -35,25 +35,22 @@ def checked_json(value):
 
 
 def _check_no_nondir_parent_traversal(path: Path) -> None:
-    """Reject macOS Path.resolve() silently collapsing `<regular_file>/..` or `<dangling_symlink>/..`."""
-    parts = path.parts
-    if ".." not in parts:
-        return
-    cur = Path(parts[0]) if path.is_absolute() else Path.cwd()
-    start = 1 if path.is_absolute() else 0
-    for part in parts[start:]:
-        if part in ("", "."):
-            continue
+    """Reject `<regular_file>/..`, `<regular_file>/child`, and dangling/looped symlinks before `Path.resolve()`."""
+    cur = Path("/") if path.is_absolute() else Path.cwd()
+    parts = [p for p in path.parts if p not in ("/", os.sep, "", ".")]
+    for part in parts:
         if part == "..":
             try:
                 st = os.lstat(cur)
             except FileNotFoundError:
                 cur = cur.parent
                 continue
+            except OSError as exc:
+                raise ValueError(f"Invalid output path '{cur}': {exc}") from exc
             if stat.S_ISLNK(st.st_mode):
                 try:
                     target_st = os.stat(cur)
-                except FileNotFoundError as exc:
+                except OSError as exc:
                     raise ValueError(f"Output path traverses through dangling symlink parent: {path}") from exc
                 if not stat.S_ISDIR(target_st.st_mode):
                     raise ValueError(f"Output path traverses through non-directory parent: {path}")
@@ -63,7 +60,34 @@ def _check_no_nondir_parent_traversal(path: Path) -> None:
                     raise ValueError(f"Output path traverses through non-directory parent: {path}")
                 cur = cur.parent
         else:
+            try:
+                st = os.lstat(cur)
+            except FileNotFoundError:
+                st = None
+            except OSError as exc:
+                raise ValueError(f"Invalid output path '{cur}': {exc}") from exc
+            if st is not None:
+                if stat.S_ISLNK(st.st_mode):
+                    try:
+                        target_st = os.stat(cur)
+                    except OSError as exc:
+                        raise ValueError(f"Output path traverses through dangling symlink parent: {path}") from exc
+                    if not stat.S_ISDIR(target_st.st_mode):
+                        raise ValueError(f"Output path traverses through non-directory parent: {path}")
+                elif not stat.S_ISDIR(st.st_mode):
+                    raise ValueError(f"Output path traverses through non-directory parent: {path}")
             cur = cur / part
+            try:
+                cst = os.lstat(cur)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise ValueError(f"Invalid output path '{cur}': {exc}") from exc
+            if stat.S_ISLNK(cst.st_mode):
+                try:
+                    os.stat(cur)
+                except OSError as exc:
+                    raise ValueError(f"Output path traverses through dangling symlink: {path}") from exc
 
 
 def _same_file(a: Path, b: Path) -> bool:

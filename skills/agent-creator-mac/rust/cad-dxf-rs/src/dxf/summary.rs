@@ -139,7 +139,7 @@ fn file_signature(path: &Path) -> Result<CacheKey, DxfLoadError> {
             path.display()
         )));
     }
-    let canonical = fs::canonicalize(path)
+    let canonical = crate::accore::canonicalize_strict(path)
         .map_err(|e| DxfLoadError::simple(format!("cannot read {}: {e}", path.display())))?;
     let meta = fs::metadata(&canonical)
         .map_err(|e| DxfLoadError::simple(format!("cannot stat {}: {e}", path.display())))?;

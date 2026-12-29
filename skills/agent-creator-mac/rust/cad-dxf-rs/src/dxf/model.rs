@@ -595,11 +595,20 @@ impl DxfDocument {
                         String::new()
                     }
                 });
-            let paper = if ly.paper_width > 0.0 && ly.paper_height > 0.0 {
-                Some([
-                    (ly.paper_width * 10.0).round() / 10.0,
-                    (ly.paper_height * 10.0).round() / 10.0,
-                ])
+            let paper = if ly.paper_width > 0.0
+                && ly.paper_height > 0.0
+                && ly.paper_width.is_finite()
+                && ly.paper_height.is_finite()
+            {
+                let round1 = |v: f64| {
+                    let s = v * 10.0;
+                    if s.is_finite() {
+                        s.round() / 10.0
+                    } else {
+                        v
+                    }
+                };
+                Some([round1(ly.paper_width), round1(ly.paper_height)])
             } else {
                 None
             };

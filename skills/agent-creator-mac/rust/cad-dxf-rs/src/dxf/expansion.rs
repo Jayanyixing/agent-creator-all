@@ -55,7 +55,11 @@ impl Expansion {
         }
         let mut path = self.path.iter().map(String::as_str).chain(next);
         let name = path.next_back().unwrap_or_default();
-        let mut message = format!("Incomplete expansion of block '{name}'");
+        let mut message = if name.is_empty() {
+            "Incomplete preview expansion".to_string()
+        } else {
+            format!("Incomplete expansion of block '{name}'")
+        };
         if let Some(parent) = path.next_back() {
             message += &format!(" in '{parent}'");
             if let Some(root) = path.next() {

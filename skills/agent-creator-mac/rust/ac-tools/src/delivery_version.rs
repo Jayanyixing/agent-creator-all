@@ -93,7 +93,7 @@ enum HashError {
 
 #[path = "../../paths.rs"]
 mod paths;
-pub use paths::resolve_best_effort;
+pub use paths::{canonicalize_strict, resolve_best_effort, resolve_output_parent};
 
 /// The receipt directory is physical, but the caller can use another
 /// spelling of the project (including a symlinked working directory).
@@ -109,7 +109,7 @@ fn review_path(path: &Path, receipt: &Path, parent: &Path) -> Result<PathBuf, St
     if let Some(prefix) = absolute.ancestors().find(|part| part.ends_with("..")) {
         // Resolve *through* the last parent step. A link followed by ".."
         // need not lead back to the directory holding the link.
-        let base = fs::canonicalize(prefix).map_err(|e| e.to_string())?;
+        let base = canonicalize_strict(prefix).map_err(|e| e.to_string())?;
         absolute = base.join(absolute.strip_prefix(prefix).unwrap());
     } else if path.is_relative()
         && receipt.is_relative()
@@ -215,7 +215,7 @@ fn physical_parent_path(path: &Path) -> Result<PathBuf, String> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    Ok(fs::canonicalize(parent)
+    Ok(canonicalize_strict(parent)
         .map_err(|e| e.to_string())?
         .join(leaf))
 }
@@ -523,7 +523,7 @@ fn verify_impl(receipt_str: &str, root: Option<&Path>) -> Result<(Value, u8), St
         // Trusted project receipts can refer to sibling directories. With an explicit
         // boundary, preflight every resolved artifact before reading any of them.
         if let Some(root) = &root {
-            let resolved = match fs::canonicalize(&candidate) {
+            let resolved = match canonicalize_strict(&candidate) {
                 Ok(real) => real,
                 Err(e) if e.kind() == ErrorKind::NotFound => resolve_best_effort(&candidate),
                 Err(e) => return Err(e.to_string()),

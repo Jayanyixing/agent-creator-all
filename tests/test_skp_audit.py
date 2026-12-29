@@ -411,6 +411,68 @@ class SkpAuditTest(unittest.TestCase):
                 self.assertFalse(leaked.exists(), (force_py, "regular_file/.. leaked thumbnail!"))
                 self.assertEqual(reg_blocker.read_bytes(), b"REGULAR_FILE")
 
+                # R19 (M2 P1): `<dangling_symlink>/..` must never escape to target parent in Rust or Python.
+                unrel = root / f"unrelated_{force_py}"
+                unrel.mkdir()
+                d_sub = root / f"dsub_{force_py}"
+                d_sub.mkdir()
+                dlink = d_sub / "dang_link"
+                dlink.symlink_to(unrel / "missing_sub")
+                p_dang = subprocess.run(
+                    [sys.executable, str(SCRIPT), str(skp), "--min-bytes", "64",
+                     "--extract-thumbnail", str(dlink / ".." / "escaped.png")],
+                    env=env, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(p_dang.returncode, 2, (force_py, p_dang.stdout, p_dang.stderr))
+                self.assertFalse((unrel / "escaped.png").exists())
+
+            # R19 (M4 P2): Corrupt DEFLATE ZIP returns clean rc=1 JSON (never traceback),
+            # 160MB 1x1 PNG IDAT bomb, non-empty IEND, and duplicate PLTE all fail in BOTH Rust & Python.
+            bad_deflate_skp = root / "bad_deflate.skp"
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("model.dat", b"A" * 2048)
+            zbytes = bytearray(buf.getvalue())
+            idx_m = zbytes.find(b"model.dat")
+            zbytes[idx_m + len(b"model.dat") : idx_m + len(b"model.dat") + 8] = b"\xff\xff\xff\xff\xff\xff\xff\xff"
+            bad_deflate_skp.write_bytes(_make_header("26.0.428") + bytes(zbytes))
+
+            # 160MB 1x1 RGBA IDAT bomb
+            bomb_idat = zlib.compress(b"\x00\x00\x00\x00\x00" + b"\x00" * (8 * 1024 * 1024))
+            bomb_png = (
+                b"\x89PNG\r\n\x1a\n"
+                + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0))
+                + _png_chunk(b"IDAT", bomb_idat)
+                + _png_chunk(b"IEND", b"")
+            )
+            bomb_skp = root / "idat_bomb.skp"
+            _make_v2021_skp(bomb_skp, "26.0.428", thumb_bytes=bomb_png)
+
+            nonempty_iend = valid_png[:iend_pos] + _png_chunk(b"IEND", b"X")
+            iend_skp = root / "nonempty_iend.skp"
+            _make_v2021_skp(iend_skp, "26.0.428", thumb_bytes=nonempty_iend)
+
+            dup_plte_png = (
+                b"\x89PNG\r\n\x1a\n"
+                + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 3, 0, 0, 0))
+                + _png_chunk(b"PLTE", b"\x00\x00\x00")
+                + _png_chunk(b"PLTE", b"\xff\xff\xff")
+                + _png_chunk(b"IDAT", zlib.compress(b"\x00\x00"))
+                + _png_chunk(b"IEND", b"")
+            )
+            plte_skp = root / "dup_plte.skp"
+            _make_v2021_skp(plte_skp, "26.0.428", thumb_bytes=dup_plte_png)
+
+            for force_py in ("1", "0"):
+                env = dict(os.environ, SKP_AUDIT_FORCE_PYTHON=force_py)
+                for target_skp in (bad_deflate_skp, bomb_skp, iend_skp, plte_skp):
+                    pr_m4 = subprocess.run(
+                        [sys.executable, str(SCRIPT), str(target_skp), "--min-bytes", "64", "--require-thumbnail"],
+                        env=env, capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertEqual(pr_m4.returncode, 1, (force_py, target_skp.name, pr_m4.stdout, pr_m4.stderr))
+                    self.assertFalse(json.loads(pr_m4.stdout)["ok"], (force_py, target_skp.name))
+
 
 if __name__ == "__main__":
     unittest.main()

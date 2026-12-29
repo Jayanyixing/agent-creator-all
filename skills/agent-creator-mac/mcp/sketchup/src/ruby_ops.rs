@@ -643,7 +643,7 @@ else
   up_a = __p['up'].is_a?(Array) ? __p['up'] : [0, 0, 1]
   up = Geom::Vector3d.new(up_a[0].to_f, up_a[1].to_f, up_a[2].to_f)
   dir = tgt - eye
-  up = Y_AXIS if dir.length > 1e-6 && dir.parallel?(up)
+  up = (dir.parallel?(Y_AXIS) ? X_AXIS : Y_AXIS) if dir.length > 1e-6 && dir.parallel?(up)
   cam = Sketchup::Camera.new(eye, tgt, up)
   persp = __p.key?('perspective') ? (__p['perspective'] ? true : false) : true
   cam.perspective = persp
@@ -1001,7 +1001,8 @@ begin
       tgt = Geom::Point3d.new(spec['target'][0].to_f.mm, spec['target'][1].to_f.mm, (spec['target'][2] || 0).to_f.mm)
       up_a = spec['up'].is_a?(Array) ? spec['up'] : [0, 0, 1]
       up = Geom::Vector3d.new(up_a[0].to_f, up_a[1].to_f, up_a[2].to_f)
-      up = Y_AXIS if (tgt - eye).length > 1e-6 && (tgt - eye).parallel?(up)
+      dir = tgt - eye
+      up = (dir.parallel?(Y_AXIS) ? X_AXIS : Y_AXIS) if dir.length > 1e-6 && dir.parallel?(up)
       cam = Sketchup::Camera.new(eye, tgt, up)
       persp = spec.key?('perspective') ? (spec['perspective'] ? true : false) : true
       cam.perspective = persp

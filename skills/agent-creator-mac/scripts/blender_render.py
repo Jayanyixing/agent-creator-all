@@ -160,20 +160,22 @@ def _check_metadata_files(args):
 
 
 def _check_no_nondir_parent_traversal(path: Path) -> None:
-    """Reject `<regular_file>/..` and `<regular_file>/child` before macOS `Path.resolve()` strips `..`."""
+    """Reject `<regular_file>/..`, `<regular_file>/child`, and dangling/looped symlink parents before `Path.resolve()`."""
+    import stat as _stat
     cur = Path("/") if path.is_absolute() else Path.cwd()
-    for part in path.parts:
-        if part in ("/", os.sep, "", "."):
-            continue
+    parts = [p for p in path.parts if p not in ("/", os.sep, "", ".")]
+    for idx, part in enumerate(parts):
         if part == "..":
             try:
                 st = os.lstat(cur)
-            except OSError:
+            except FileNotFoundError:
                 cur = cur.parent
                 continue
-            import stat as _stat
+            except OSError as exc:
+                raise ValueError(f"Invalid parent path '{cur}': {exc}") from exc
             if _stat.S_ISLNK(st.st_mode):
                 try:
+                    os.stat(cur)
                     canon = cur.resolve(strict=True)
                 except OSError as exc:
                     raise ValueError(f"Cannot resolve symlink parent '{cur}': {exc}") from exc
@@ -185,9 +187,35 @@ def _check_no_nondir_parent_traversal(path: Path) -> None:
             else:
                 cur = cur.parent
             continue
-        if cur.exists() and not cur.is_dir():
-            raise ValueError(f"Parent path is not a directory: {cur}")
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            st = None
+        except OSError as exc:
+            raise ValueError(f"Invalid parent path '{cur}': {exc}") from exc
+        if st is not None:
+            if _stat.S_ISLNK(st.st_mode):
+                try:
+                    mst = os.stat(cur)
+                except OSError as exc:
+                    raise ValueError(f"Cannot traverse dangling symlink '{cur}': {exc}") from exc
+                if not _stat.S_ISDIR(mst.st_mode):
+                    raise ValueError(f"Parent path is not a directory: {cur}")
+            elif not _stat.S_ISDIR(st.st_mode):
+                raise ValueError(f"Parent path is not a directory: {cur}")
         cur = cur / part
+        if idx < len(parts) - 1:
+            try:
+                cst = os.lstat(cur)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise ValueError(f"Invalid parent path '{cur}': {exc}") from exc
+            if _stat.S_ISLNK(cst.st_mode):
+                try:
+                    os.stat(cur)
+                except OSError as exc:
+                    raise ValueError(f"Cannot traverse dangling symlink '{cur}': {exc}") from exc
 
 
 def _check_outputs(args, src, live_project):
@@ -480,7 +508,15 @@ def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False
     import bpy
     from mathutils import Matrix, Vector
 
-    src = args.input.resolve() if args.input else None
+    if args.input:
+        _check_no_nondir_parent_traversal(args.input)
+        try:
+            os.stat(args.input)
+        except OSError as exc:
+            raise FileNotFoundError(f"Input file not found: {args.input}") from exc
+        src = args.input.resolve(strict=True)
+    else:
+        src = None
     if src is not None and not src.is_file():
         raise FileNotFoundError(f"Input file not found: {src}")
     _check_metadata_files(args)
@@ -670,7 +706,10 @@ def _tune_obj_materials(materials) -> None:
 
 
 def _look_at(obj, eye, target, up, Matrix, Vector) -> None:
-    f = (target - eye).normalized()
+    diff = target - eye
+    if diff.length < 1e-6:
+        raise ValueError("Camera eye and target collapse in float32 precision; use distinct points")
+    f = diff.normalized()
     r = f.cross(up)
     if r.length < 1e-6:
         fallback = Vector((1.0, 0.0, 0.0)) if abs(f.y) > 0.9 else Vector((0.0, 1.0, 0.0))
@@ -704,8 +743,10 @@ def _load_cameras(bpy, sc, cams_path: Path, Matrix, Vector):
             raise ValueError(f"Camera {name!r} up vector must be non-zero")
         data = bpy.data.cameras.new(name)
         data.sensor_fit = "VERTICAL"
-        if c.get("perspective", True) and c.get("fov") is not None:
-            fov = c["fov"]
+        if c.get("perspective", True):
+            fov = c.get("fov")
+            if fov is None:
+                fov = 38.0
             if not (isinstance(fov, (int, float)) and not isinstance(fov, bool) and math.isfinite(fov) and 0.0 < fov < 180.0):
                 raise ValueError(f"Camera {name!r} FOV must be finite and in (0, 180)")
             data.angle_y = math.radians(fov)
@@ -735,16 +776,19 @@ def _load_cameras(bpy, sc, cams_path: Path, Matrix, Vector):
 
 def _load_lights(bpy, sc, lights_path: Path) -> None:
     lights = json.loads(lights_path.read_text(encoding="utf-8"), parse_constant=_reject_nonfinite_json)
-    if not lights:
-        return
     if not isinstance(lights, list):
         raise ValueError("Lights JSON must be a list of light objects")
+    if not lights:
+        return
     # Collection names are file-wide. Reusing one could edit a different scene.
     coll = bpy.data.collections.new("LT lights")
     sc.collection.children.link(coll)
     for i, lt in enumerate(lights):
         if not isinstance(lt, dict):
             raise ValueError(f"Light entry {i} must be an object")
+        tag = lt.get("tag")
+        if not isinstance(tag, str) or not tag.strip():
+            raise ValueError(f"Light entry {i} requires a non-empty string 'tag'")
         ps = lt.get("plan_size")
         ctr = lt.get("center")
         bottom = lt.get("bottom")
@@ -761,7 +805,7 @@ def _load_lights(bpy, sc, lights_path: Path) -> None:
             raise ValueError(f"Light entry {i} has invalid bottom")
         if not (isinstance(yaw, (int, float)) and not isinstance(yaw, bool) and math.isfinite(yaw)):
             raise ValueError(f"Light entry {i} has invalid yaw")
-        d = bpy.data.lights.new(f"{lt['tag']} {i + 1}", "AREA")
+        d = bpy.data.lights.new(f"{tag} {i + 1}", "AREA")
         d.shape = "RECTANGLE"
         d.size = max(ps[0] / 1000.0, 0.05)
         d.size_y = max(ps[1] / 1000.0, 0.05)

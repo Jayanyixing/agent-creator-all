@@ -385,7 +385,7 @@ pub fn documents(
                 return json!({ "ok": false, "error": format!("Input path is a directory: {path}") });
             }
             let exp = expand_path(path);
-            let Ok(canon) = fs::canonicalize(&exp) else {
+            let Ok(canon) = crate::accore::canonicalize_strict(&exp) else {
                 return json!({ "ok": false, "error": format!("Drawing file not found: {}", exp.display()) });
             };
             if !canon.is_file() {
@@ -612,7 +612,7 @@ pub fn doc_info(timeout_secs: f64) -> Value {
                     let flags = arr[3].as_i64().unwrap_or(0) as i32;
                     layers.push(json!({
                         "name": arr[0],
-                        "color": color.abs(),
+                        "color": color.saturating_abs(),
                         "on": color >= 0,
                         "linetype": arr[2].as_str().filter(|s| !s.is_empty()).unwrap_or("Continuous"),
                         "frozen": (flags & 1) != 0,

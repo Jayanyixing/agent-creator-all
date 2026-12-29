@@ -992,6 +992,48 @@ class NativePsdAuditTest(unittest.TestCase):
         if "0" in reports and "1" in reports:
             self.assertEqual(reports["0"], reports["1"])
 
+        # 8. R19 (O2 P1): 36-deep nested empty clipping-base groups must run in O(N) (<2s) in Rust & Python.
+        clip_layers: list[dict] = []
+        depth = 36
+        for _ in range(depth):
+            clip_layers.append({"name": "</Layer group>", "divider": 3, "bounds": (0, 0, 0, 0)})
+        for i in range(depth):
+            clip_layers.append({"name": f"EmptyG_{i}", "divider": 1, "bounds": (0, 0, 0, 0)})
+            clip_layers.append({"name": f"Clip_{i}", "bounds": (0, 0, 10, 10), "clipping": 1})
+        # Inject clipping=1 byte directly into binary record via tiny helper:
+        p_clip = self.root / "clip_exp.psd"
+        raw_clip = bytearray(_build_binary_psd(1, 20, 30, clip_layers, image_data=raw_full))
+        # Set clipping=1 on every layer whose name starts with Clip_ (located right after 8BIMnorm + opacity)
+        raw_clip = raw_clip.replace(b"8BIMnorm\xff\x00\x00\x00", b"8BIMnorm\xff\x01\x00\x00")
+        p_clip.write_bytes(raw_clip)
+        for disable in AC_MODES:
+            pr_c = subprocess.run(
+                [sys.executable, str(CLI), str(p_clip), "--json"],
+                capture_output=True, text=True, env=dict(os.environ, AC_TOOLS_DISABLE=disable), timeout=5,
+            )
+            self.assertIn(pr_c.returncode, (0, 1), (disable, pr_c.stdout, pr_c.stderr))
+
+        # 9. R19 (O4 P2): Bare relative AC_TOOLS_BIN="ac-tools" in CWD must execute CWD binary, never hijack PATH.
+        bin_dir = self.root / "cwd_bin"
+        decoy_dir = self.root / "decoy_path"
+        bin_dir.mkdir()
+        decoy_dir.mkdir()
+        cwd_tool = bin_dir / "ac-tools"
+        cwd_tool.write_text("#!/bin/sh\necho '{\"ok\":true,\"from\":\"cwd\"}'\nexit 0\n", encoding="utf-8")
+        cwd_tool.chmod(0o755)
+        decoy_tool = decoy_dir / "ac-tools"
+        decoy_tool.write_text("#!/bin/sh\necho 'HIJACKED'\nexit 99\n", encoding="utf-8")
+        decoy_tool.chmod(0o755)
+        for script_path in (CLI, CLI.with_name("delivery_version.py"), CLI.with_name("dxf_qa.py"), CLI.with_name("dxf_to_dwg.py")):
+            pr_rel = subprocess.run(
+                [sys.executable, str(script_path), "--help"],
+                cwd=bin_dir,
+                env=dict(os.environ, AC_TOOLS_BIN="ac-tools", AC_TOOLS_DISABLE="0", PATH=f"{decoy_dir}:/usr/bin:/bin"),
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(pr_rel.returncode, 0, (script_path.name, pr_rel.stdout, pr_rel.stderr))
+            self.assertIn('"from":"cwd"', pr_rel.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

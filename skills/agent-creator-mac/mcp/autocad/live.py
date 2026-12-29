@@ -261,7 +261,7 @@ def documents(
         if accore.is_dir_like_path(path):
             return {"ok": False, "error": f"Input path is a directory: {path}"}
         try:
-            p = Path(path).expanduser().resolve(strict=True)
+            p = accore.resolve_strict_input(path)
         except OSError:
             return {"ok": False, "error": f"Drawing file not found: {path}"}
         if not p.is_file():

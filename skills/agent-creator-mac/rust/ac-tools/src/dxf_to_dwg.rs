@@ -1,4 +1,4 @@
-use crate::delivery_version::resolve_best_effort;
+use crate::delivery_version::{canonicalize_strict, resolve_output_parent};
 use regex::Regex;
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -367,7 +367,7 @@ fn dxf_to_dwg_with_console(
         ));
     }
 
-    let src_resolved = fs::canonicalize(src_dxf).map_err(|_| {
+    let src_resolved = canonicalize_strict(src_dxf).map_err(|_| {
         ConvertError::InputOrEnv(
             "FileNotFoundError",
             format!("Input DXF not found: {}", src_dxf.display()),
@@ -386,7 +386,9 @@ fn dxf_to_dwg_with_console(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let dst_resolved = resolve_best_effort(parent).join(dst_dwg.file_name().unwrap());
+    let dst_resolved = resolve_output_parent(parent)
+        .map_err(|e| ConvertError::InputOrEnv("ValueError", format!("Invalid output path: {e}")))?
+        .join(dst_dwg.file_name().unwrap());
     if dst_resolved.exists() && same_file(&src_resolved, &dst_resolved) {
         return Err(ConvertError::InputOrEnv(
             "ValueError",

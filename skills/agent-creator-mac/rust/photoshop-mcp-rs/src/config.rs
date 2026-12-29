@@ -189,7 +189,12 @@ pub fn find_ac_tools_binary() -> Result<PathBuf, String> {
         }
         let p = PathBuf::from(trimmed);
         if p.is_file() {
-            return Ok(p);
+            let abs = if p.is_absolute() {
+                p
+            } else {
+                env::current_dir().map(|cwd| cwd.join(&p)).unwrap_or(p)
+            };
+            return Ok(abs.canonicalize().unwrap_or(abs));
         }
         return Err(format!(
             "AC_TOOLS_BIN is set to '{}' but the file does not exist",

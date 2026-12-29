@@ -34,7 +34,7 @@ def _find_ac_tools() -> Path | None:
         p = Path(env_bin).expanduser()
         if not raw or raw.endswith(("/", os.sep, "/.", "/..")) or raw in (".", "..") or not (p.is_file() and os.access(str(p), os.X_OK)):
             raise RuntimeError(f"AC_TOOLS_BIN is not an executable file: {env_bin!r}")
-        return p
+        return p.resolve()
     # All clients share one installation. Prefer it over stale per-client builds.
     for candidate in (Path.home() / ".local/bin/ac-tools",
                       Path(__file__).resolve().parents[1] / "rust/ac-tools/dist/ac-tools"):
@@ -95,6 +95,8 @@ def validate_pairs(stream):
     in_block_line: int | None = None
     expect_seqend: tuple[str, str, int] | None = None
     record_start_line = 0
+    appdata_depth = 0
+    in_xdata = False
     line = 0
     for code_line in stream:
         line += 2
@@ -104,6 +106,8 @@ def validate_pairs(stream):
         code = int(code_line.strip())
         value = raw.strip()
         if code == 0:
+            appdata_depth = 0
+            in_xdata = False
             if expect_seqend is not None:
                 parent_kind, allowed_sub, start_ln = expect_seqend
                 if value == "SEQEND":
@@ -206,6 +210,14 @@ def validate_pairs(stream):
         elif code in (5, 105):
             owner = value
         else:
+            if code == 102:
+                if value.startswith("{"):
+                    appdata_depth += 1
+                elif value == "}":
+                    appdata_depth = max(0, appdata_depth - 1)
+                continue
+            if code == 1001:
+                in_xdata = True
             kind = TYPE_TABLE.get(code)
             if kind in (float, int):
                 try:
@@ -217,7 +229,14 @@ def validate_pairs(stream):
                 except ValueError as exc:
                     raise ValueError(f"Invalid {record} (handle {owner}) group {code} "
                                      f"value {value!r} at line {line}") from exc
-                if section in ("ENTITIES", "BLOCKS") and record == "INSERT" and code == 66 and number != 0:
+                if (
+                    appdata_depth == 0
+                    and not in_xdata
+                    and section in ("ENTITIES", "BLOCKS")
+                    and record == "INSERT"
+                    and code == 66
+                    and number != 0
+                ):
                     expect_seqend = ("INSERT", "ATTRIB", record_start_line)
     raise ValueError("Missing ENDSEC and EOF" if in_section else "Missing EOF")
 
@@ -258,7 +277,7 @@ def _sniff_dxf_header_meta(payload: bytes) -> tuple[str, str]:
 
 
 def _normalize_header_casing(text: str) -> str:
-    """Normalize lowercase `2\\nheader` and `$var` names inside HEADER for ezdxf parity with Rust."""
+    """Normalize lowercase section names and `$var` names inside HEADER for ezdxf parity with Rust."""
     lines = text.splitlines(keepends=True)
     out = list(lines)
     in_header = False
@@ -270,17 +289,19 @@ def _normalize_header_casing(text: str) -> str:
         if c == "0" and v.upper() == "SECTION" and i + 3 < len(lines):
             c2 = lines[i + 2].strip()
             v2 = lines[i + 3].strip()
-            if c2 == "2" and v2.upper() == "HEADER":
-                in_header = True
-                if v2 != "HEADER":
-                    eol = lines[i + 3][len(lines[i + 3].rstrip("\r\n")):]
-                    out[i + 3] = "HEADER" + eol
-                i += 4
-                continue
+            if c2 == "2":
+                v2_up = v2.upper()
+                if v2_up in ("HEADER", "CLASSES", "TABLES", "BLOCKS", "ENTITIES", "OBJECTS", "THUMBNAILIMAGE"):
+                    if v2 != v2_up:
+                        eol = lines[i + 3][len(lines[i + 3].rstrip("\r\n")):]
+                        out[i + 3] = v2_up + eol
+                    in_header = v2_up == "HEADER"
+                    i += 4
+                    continue
         if in_header:
             if c == "0" and v.upper() == "ENDSEC":
-                break
-            if c == "9" and v.startswith("$") and v != v.upper():
+                in_header = False
+            elif c == "9" and v.startswith("$") and v != v.upper():
                 eol = lines[i + 1][len(lines[i + 1].rstrip("\r\n")):]
                 out[i + 1] = v.upper() + eol
         i += 2
@@ -300,10 +321,14 @@ def read_dxf(path):
         info = ezdxf.lldxf.validator.dxf_info(io.TextIOWrapper(io.BytesIO(payload), encoding="ascii", errors="ignore"))
         cp_map = {
             "UTF-8": "utf-8", "UTF8": "utf-8",
-            "ANSI_936": "gb18030", "GBK": "gb18030", "GB2312": "gb18030", "GB18030": "gb18030", "CP936": "gb18030",
-            "ANSI_950": "big5", "BIG5": "big5", "CP950": "big5",
+            "ANSI_874": "cp874",
             "ANSI_932": "cp932", "SHIFT_JIS": "cp932", "SJIS": "cp932", "CP932": "cp932",
+            "ANSI_936": "gb18030", "GBK": "gb18030", "GB2312": "gb18030", "GB18030": "gb18030", "CP936": "gb18030",
             "ANSI_949": "cp949", "CP949": "cp949", "KS_C_5601": "cp949",
+            "ANSI_950": "big5", "BIG5": "big5", "CP950": "big5",
+            "ANSI_1250": "cp1250", "ANSI_1251": "cp1251", "ANSI_1252": "cp1252",
+            "ANSI_1253": "cp1253", "ANSI_1254": "cp1254", "ANSI_1255": "cp1255",
+            "ANSI_1256": "cp1256", "ANSI_1257": "cp1257", "ANSI_1258": "cp1258",
         }
         encoding = cp_map.get(cp, info.encoding)
         if encoding.lower().replace("-", "_") in ("cp936", "gbk", "gb2312", "gb_2312"):

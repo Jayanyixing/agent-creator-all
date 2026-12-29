@@ -401,6 +401,15 @@ def _in_blender(root):
         probe["run"](dict(out=reg_file / ".." / leaked_probe.name, render=False))
     check.assertFalse(leaked_probe.exists())
 
+    # 9. R19 (M3 P1): scene_probe.py must reject dangling symlink outputs (direct child or sub/..).
+    dang_t = root / "probe_dang_target"
+    dang_l = root / "probe_dang_link"
+    dang_l.symlink_to(dang_t)
+    for bad_out in (dang_l / "child", dang_l / "sub" / ".." / "esc"):
+        with check.assertRaisesRegex(ValueError, "dangling symlink"):
+            probe["run"](dict(out=bad_out, render=False))
+    check.assertFalse(dang_t.exists())
+
     print("PROBE_OK")
 
 

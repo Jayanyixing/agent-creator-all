@@ -126,6 +126,95 @@ def _open(path: str, dxfversion: str, *, allow_cache: bool = False):
     return doc
 
 
+def _resolve_output_parent(parent: Path) -> Path:
+    import stat as _stat
+
+    def _walk(base: Path, target: Path, links: list[int]) -> Path:
+        parts = target.parts
+        for idx, part in enumerate(parts):
+            if idx == 0 and part in ("/", os.sep):
+                base = Path(part)
+                continue
+            if part in ("", "."):
+                continue
+            if part == "..":
+                try:
+                    st = os.lstat(base)
+                except FileNotFoundError:
+                    base = base.parent
+                    continue
+                except OSError as exc:
+                    raise DrawingError(f"Invalid destination parent '{base}': {exc}") from exc
+                if _stat.S_ISLNK(st.st_mode):
+                    try:
+                        mst = os.stat(base)
+                    except OSError as exc:
+                        raise DrawingError(f"Cannot traverse symlink '{base}': {exc}") from exc
+                    if not _stat.S_ISDIR(mst.st_mode):
+                        raise DrawingError(f"Not a directory: '{base}'")
+                    base = base.resolve(strict=True).parent
+                elif not _stat.S_ISDIR(st.st_mode):
+                    raise DrawingError(f"Not a directory: '{base}'")
+                else:
+                    base = base.parent
+                continue
+            try:
+                st = os.lstat(base)
+            except FileNotFoundError:
+                st = None
+            except OSError as exc:
+                raise DrawingError(f"Invalid destination parent '{base}': {exc}") from exc
+            if st is not None:
+                if _stat.S_ISLNK(st.st_mode):
+                    try:
+                        mst = os.stat(base)
+                    except OSError as exc:
+                        raise DrawingError(f"Cannot traverse symlink '{base}': {exc}") from exc
+                    if not _stat.S_ISDIR(mst.st_mode):
+                        raise DrawingError(f"Not a directory: '{base}'")
+                elif not _stat.S_ISDIR(st.st_mode):
+                    raise DrawingError(f"Not a directory: '{base}'")
+            base = base / part
+            try:
+                st2 = os.lstat(base)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise DrawingError(f"Invalid destination parent '{base}': {exc}") from exc
+            if _stat.S_ISLNK(st2.st_mode):
+                if links[0] <= 0:
+                    raise DrawingError(f"Too many symlink levels in '{parent}'")
+                try:
+                    os.stat(base)
+                except OSError as exc:
+                    raise DrawingError(f"Cannot traverse symlink '{base}': {exc}") from exc
+                links[0] -= 1
+                base = _walk(base.parent, Path(os.readlink(base)), links)
+            else:
+                try:
+                    base = base.resolve(strict=True)
+                except OSError:
+                    pass
+        return base
+
+    resolved = _walk(Path.cwd().resolve(), parent.expanduser(), [40])
+    try:
+        st_final = os.lstat(resolved)
+    except FileNotFoundError:
+        return resolved
+    if _stat.S_ISLNK(st_final.st_mode):
+        try:
+            mst = os.stat(resolved)
+        except OSError as exc:
+            raise DrawingError(f"Cannot traverse symlink '{resolved}': {exc}") from exc
+        if not _stat.S_ISDIR(mst.st_mode):
+            raise DrawingError(f"Not a directory: '{resolved}'")
+        return resolved.resolve(strict=True)
+    if not _stat.S_ISDIR(st_final.st_mode):
+        raise DrawingError(f"Not a directory: '{resolved}'")
+    return resolved
+
+
 def _atomic_save_dxf(doc, save_as: str, source: str = "") -> str:
     """Save DXF atomically via temp file in destination directory."""
     global _RO_CACHE_KEY, _RO_CACHE_DOC
@@ -133,7 +222,8 @@ def _atomic_save_dxf(doc, save_as: str, source: str = "") -> str:
     if not raw or raw.endswith(("/", os.sep, "/.", "/..")) or raw in (".", ".."):
         raise DrawingError("Expected a .dxf destination, not a directory")
     requested = Path(save_as).expanduser()
-    dst = requested.parent.resolve() / requested.name
+    parent = _resolve_output_parent(requested.parent if str(requested.parent) else Path("."))
+    dst = parent / requested.name
     if dst.suffix.lower() != ".dxf" or dst.is_dir():
         raise DrawingError("Expected a .dxf destination, not a directory")
     # Explicit in-place saves remain supported. Never follow an alias onto the source
