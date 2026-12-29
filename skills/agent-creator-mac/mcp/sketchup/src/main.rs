@@ -31,7 +31,7 @@ USAGE:\n\
   sketchup-mcp-rs scenes <file.skp> [--filter REGEX] [--include-hidden-tags]\n\
   sketchup-mcp-rs tags <file.skp> [--filter REGEX] [--include-definitions]\n\
   sketchup-mcp-rs hierarchy <file.skp> [--max-depth N] [--max-nodes N]\n\
-  sketchup-mcp-rs find <file.skp> [--name R] [--tag R] [--definition R] [--type T] [--limit N]\n\
+  sketchup-mcp-rs find <file.skp> [--name R] [--tag R] [--definition R] [--type T] [--max-depth N] [--limit N] [--max-scan N] [--cursor TOKEN]\n\
   sketchup-mcp-rs export-obj <file.skp> --folder <DIR> [--name N] [--scene S] [--doublesided] [--overwrite]\n\
   sketchup-mcp-rs save-version <in.skp> <out.skp> --version <VER> [--fix-errors] [--orient-faces] [--purge-unused] [--overwrite]\n\
   sketchup-mcp-rs --version | --help"
@@ -231,6 +231,8 @@ fn run_cli(args: &[String]) -> i32 {
             let mut etype: Option<String> = None;
             let mut limit = 100usize;
             let mut max_depth = 6usize;
+            let mut cursor = None;
+            let mut max_scan = headless::MAX_SCAN;
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
@@ -238,6 +240,12 @@ fn run_cli(args: &[String]) -> i32 {
                     "--tag" => tag = Some(next_arg(args, &mut i, "--tag")?),
                     "--definition" => defn = Some(next_arg(args, &mut i, "--definition")?),
                     "--type" => etype = Some(next_arg(args, &mut i, "--type")?),
+                    "--cursor" => cursor = Some(next_arg(args, &mut i, "--cursor")?),
+                    "--max-scan" => {
+                        max_scan = next_arg(args, &mut i, "--max-scan")?
+                            .parse()
+                            .map_err(|_| "Invalid --max-scan")?
+                    }
                     "--limit" => {
                         limit = next_arg(args, &mut i, "--limit")?
                             .parse()
@@ -263,6 +271,8 @@ fn run_cli(args: &[String]) -> i32 {
                     None,
                     max_depth,
                     limit,
+                    max_scan,
+                    cursor.as_deref(),
                 )?,
                 0,
             ))

@@ -103,7 +103,7 @@ pub fn headless_tools() -> Vec<Value> {
         }),
         json!({
             "name": "skp_headless_find",
-            "description": "Headless (no desktop SketchUp required): millisecond recursive entity search across a .skp file by NFC-normalized name, tag, component definition, entity type, hidden state, or 3D bounding box (mm).",
+            "description": "Headless (no desktop SketchUp required): paged recursive entity search across a .skp file by NFC-normalized name, tag, component definition, entity type, hidden state, or 3D bounding box (mm). Follow next_cursor even on empty pages. If truncation_reasons includes max_depth, restart with greater depth to cover skipped branches.",
             "annotations": read,
             "inputSchema": {
                 "type": "object",
@@ -119,14 +119,16 @@ pub fn headless_tools() -> Vec<Value> {
                         "type": "array", "items": { "type": "number" }, "minItems": 6, "maxItems": 6,
                         "description": "[min_x, min_y, min_z, max_x, max_y, max_z] in mm"
                     },
-                    "max_depth": { "type": "integer", "minimum": 1, "maximum": 20, "default": 6 },
+                    "max_depth": { "type": "integer", "minimum": 1, "maximum": crate::headless::MAX_NESTING, "default": 6 },
+                    "cursor": { "type": "string", "description": "Pass next_cursor unchanged with the same model, filters and max_depth." },
+                    "max_scan": { "type": "integer", "minimum": 1, "maximum": crate::headless::MAX_SCAN, "default": crate::headless::MAX_SCAN, "description": "New nodes visited per page, including traversed groups and instances." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 }
                 }
             }
         }),
         json!({
             "name": "skp_headless_export_obj",
-            "description": "Headless (no desktop SketchUp required): tessellate a .skp file natively via SketchUpAPI.framework into Blender-ready <name>.obj (meters, Y-up, triangulated, inherited materials & UVs), <name>.mtl + textures, <name>_cameras.json, <name>_lights.json, and <name>_sun.json for direct handoff to scripts/blender_render.py.",
+            "description": "Headless (no desktop SketchUp required): tessellate a .skp file natively via SketchUpAPI.framework into Blender-ready <name>.obj (meters, Y-up, triangulated, inherited materials & UVs), <name>.mtl + textures, <name>_cameras.json, <name>_lights.json, and <name>_sun.json for direct handoff to scripts/blender_render.py. Cycles or nesting beyond 128 levels abort publication.",
             "annotations": write_destructive,
             "inputSchema": {
                 "type": "object",
@@ -399,8 +401,8 @@ pub fn desktop_extra_tools() -> Vec<Value> {
 
 pub const EXTRA_INSTRUCTIONS: &str = "\nSketchUp Dual-Engine MCP (sketchup-mcp-rs — Rust Headless + Desktop Live):\n\
 - Headless engine (skp_headless_*): reads .skp files directly via macOS SketchUpAPI.framework WITHOUT opening desktop SketchUp (info/audit/thumbnail, scenes, tags & materials, hierarchy, recursive NFC search, Blender-ready OBJ/MTL/textures/cameras/sun export, and format version conversion / repair / purge).\n\
-- Prefer skp_headless_* for inspecting, auditing, searching, converting, or exporting .skp files on disk before launching desktop SketchUp.\n\
-- Desktop live engine: prefer get_hierarchy, find_entities, inspect_entity, list_scenes, manage_scene, set_camera, set_visibility, set_shadow_info, capture_views, edit_material, and fix_geometry over hand-writing run_ruby.\n\
+- Choose skp_headless_* for on-disk data or desktop tools for live model state and viewport work.\n\
+- Choose desktop tools that fit the task. Use run_ruby for custom operations, supplementary queries, or independent checks.\n\
 - When calling run_ruby for read-only inspection, ALWAYS pass undo_step=false so the model is not dirtied.\n\
 - Use capture_views (JPEG default) for multi-angle or sunlight-sequence verification in a single call.\n\
 - Keep existing tag/group schemes on architectural or revision models instead of forcing interior BOQ codes (FL/WL/SK).\n\

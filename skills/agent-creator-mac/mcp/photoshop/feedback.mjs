@@ -14,13 +14,15 @@ const isVisual = name => visible.has(name) || /^photoshop_(apply_|adjust_|set_te
 const message = text => ({type:'text',text})
 const error = text => ({isError:true,content:[message(text)]})
 const hint = [
-  'Inspect each returned image before the next visual edit. In functions.exec, forward every image block with image(block) and text blocks with text(block.text). Do not print image bytes.',
-  'Keep the target tab open and active. Split long JSX by visual decision. For boards, compare the first composition to the reference, then inspect each region, fix deviations and inspect again before continuing.',
-  'Use photoshop_inspect_canvas for 1:1 checks of labels and linework. Layer bounds and overflow are left, top, right, bottom. If a frame fails, inspect separately without repeating the edit.'
+  'Keep the target document open and verify its ID. Inspect images at visual decision points.',
+  'For boards, check a sample before batching reversible edits to a known layout, then review each affected board.',
+  'Use photoshop_inspect_canvas for 1:1 checks of labels and linework. Layer bounds are left, top, right, bottom.',
+  'If a frame fails, inspect separately without repeating the edit.',
+  'In functions.exec, forward image blocks with image(block) and text with text(block.text). Do not print image bytes.',
 ].join(' ')
 const modes = ['auto','overview','detail','both']
 const controls = {
-  feedback:{type:'string',enum:[...modes,'off'],description:'Default auto returns overview and a 1:1 crop for small layers. Use off for nonvisual work only.'},
+  feedback:{type:'string',enum:[...modes,'off'],description:'Auto returns an overview and a 1:1 crop for small layers.'},
   focus_rect:{type:'array',items:{type:'integer',minimum:0},minItems:4,maxItems:4, description:'Optional native crop [x,y,width,height] in canvas px, max 1536 per side.'},
   compare:{type:'boolean', description:'Also show previous same-size overview if cached for this document.'}
 }
@@ -59,7 +61,7 @@ export function attach(registry, run, snapshot=capture) {
     if (!isVisual(t.name) || t.annotations?.readOnlyHint) continue
     enabled.add(t.name)
     t.inputSchema={...t.inputSchema,properties:{...t.inputSchema.properties,...controls}}
-    t.description+=(t.name===SCRIPT?'\n'+hint:'\nReturns visual feedback. Inspect returned image blocks before continuing.')
+    t.description+=(t.name===SCRIPT?'\n'+hint:'\nReturns visual feedback for review.')
   }
   registry.register(INSPECT,{tool:inspectTool,handler:async args=> {
     try {

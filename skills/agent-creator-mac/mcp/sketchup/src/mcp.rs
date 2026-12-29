@@ -724,6 +724,14 @@ impl McpServer {
                             None
                         }
                     });
+                let cursor = args
+                    .get("cursor")
+                    .map(|v| v.as_str().ok_or("Invalid cursor"))
+                    .transpose()?;
+                let max_scan = args
+                    .get("max_scan")
+                    .map(|v| v.as_u64().ok_or("Invalid max_scan"))
+                    .transpose()?;
                 headless_find(
                     &p,
                     args.get("name").and_then(|v| v.as_str()),
@@ -734,6 +742,8 @@ impl McpServer {
                     within,
                     args.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(6) as usize,
                     args.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize,
+                    max_scan.map_or(crate::headless::MAX_SCAN, |n| n as usize),
+                    cursor,
                 )
             })(),
             "skp_headless_export_obj" => (|| {

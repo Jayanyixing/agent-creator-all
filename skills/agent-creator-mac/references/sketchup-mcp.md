@@ -2,7 +2,7 @@
 
 在 macOS 上通过技能内置的原生 **Rust 双引擎 MCP**（[mcp/sketchup/](../mcp/sketchup/)，`sketchup-mcp-rs v2.0.0`，安装至 `~/.local/bin/sketchup-mcp-rs`）统一操作 SketchUp：
 
-1. **无头引擎（`skp_headless_*`，无需打开桌面 SketchUp）**：运行时动态 `dlopen` 本机已安装最新版 `SketchUp.app` 内的官方 `SketchUpAPI.framework`（arm64 原生 C API 14.0），带按 `(path, size, mtime)` 失效的只读模型热缓存，不开软件即可毫秒级读取 `.skp` 元数据/容器审计/缩略图、场景、标签/材质/组件定义、层级结构树、NFC 正则实体检索、无头导出 Blender 就绪 OBJ/MTL/贴图/相机/灯光/日光 JSON，以及旧版 SKP 转存与修复清理。
+1. **无头引擎**。`skp_headless_*` 通过本地 `SketchUpAPI.framework` 读取磁盘模型，可查询、检索、审计、导出 OBJ 或另存旧版，无需打开 SketchUp 桌面。正式验收用 `skp_headless_info` 或 `audit --verify-sdk` 核实模型能否重新打开。
 2. **桌面实时引擎（`127.0.0.1:9876`）**：懒加载对接上游 [2ez4gcx/sketchup-mcp](https://github.com/2ez4gcx/sketchup-mcp)（推荐 **v1.10.0+**，带 `token_<port>.txt` 鉴权）+ 12 项高频建筑增强工具（结构树、实体检索、构件深查、百场景过滤与无动画切换、自由相机/局部聚焦、标签显隐、日照时刻读写、批量多视角 JPEG/PNG 截图、材质贴图/清子面、反面修复与无弹窗导 CAD）。仅调用 `skp_headless_*` 时**不会拉起 Node 或连接桌面端**；设置 `SKETCHUP_MCP_ENHANCED=0` 可回退到上游原版。
 
 ---
@@ -24,7 +24,7 @@
 
 ## 2. 无头引擎工具与 CLI 速查（`skp_headless_*`，零桌面依赖）
 
-凡磁盘上已有 `.skp` 文件的只读查询、检索、审计、版本降级或 Blender 交接，**优先走无头引擎**（同一模型连续查询命内存热缓存，534 万面大模型场景列表仅 `0.4 ms`、结构树 `0.2 ms`）：
+检查磁盘定稿可直接用无头引擎。需要查看未保存修改或当前选区时使用桌面工具，并确认当前活动路径。
 
 | 无头 MCP 工具 | 等价 CLI 子命令（`sketchup-mcp-rs ...`） | 核心能力 |
 | :--- | :--- | :--- |
@@ -33,9 +33,17 @@
 | `skp_headless_scenes` | `scenes <file.skp> [--filter R]` | 列出场景、激活标记、保存标志位、对齐原生 `SUSceneActivate` 的真实隐藏标签（支持默认隐藏图层反转、父文件夹与仅存相机场景）及完整相机参数 |
 | `skp_headless_tags_materials` | `tags <file.skp> [--include-definitions]` | 列出全部标签（含标签文件夹路径、有效可见性、场景默认显隐与含边/面/组/组件/剖切面的实体计数）、材质（RGB、透明度、贴图物理毫米尺寸）及可选组件定义统计 |
 | `skp_headless_hierarchy` | `hierarchy <file.skp> [--max-depth N]` | 毫秒级群组与组件实例层级树，含 `entity_id`、`persistent_id`、标签、锁定状态与世界包围盒（mm） |
-| `skp_headless_find` | `find <file.skp> [--name R] [--tag R]` | NFC 规范化递归正则检索（名称/标签/组件定义/实体类型/3D 包围盒，含剖切面 3D 平面相交过滤） |
+| `skp_headless_find` | `find <file.skp> [--name R] [--tag R] [--cursor TOKEN]` | 按名称、标签、定义、类型、空间范围等检索，支持[分页与完整性检查](#大模型检索与导出)。 |
 | `skp_headless_export_obj` | `export-obj <file.skp> --folder <DIR>` | 临时目录完整暂存、全目标冲突与目录预检、`overwrite=true` 同卷备份/失败自动回滚的事务性无头三角化导出：Blender 就绪 `<name>.obj`（米、Y-up、处理镜像变换与继承材质/UV）、`<name>.mtl` + 内嵌贴图、`<name>_cameras.json`、`<name>_lights.json` 与 `<name>_sun.json` |
 | `skp_headless_save_version` | `save-version <in.skp> <out.skp> --version V` | 无需开桌面软件即可转存旧版或当前版 SKP（统一别名解析支持 `latest`/`current`/`2021+`/`versionless`/`2026`/`2020`/`v2020`/`2018`/`8` 等），写后回读校验目标版本、禁止原位覆盖输入文件，并逐项汇报已执行与跳过项（如 API 14.0 跳过未使用材质清理） |
+
+### 大模型检索与导出
+
+`skp_headless_find` 单次默认返回 100 项，最多 500 项。用返回的 `next_cursor` 原样作为下次的 `cursor`（CLI 用 `--cursor`）。保持文件、过滤条件和深度一致，模型变化后重新查询。`max_scan`（`--max-scan`）控制单页访问量，默认上限为 200000 个节点，途经的组和组件也占用额度。
+
+要查全或确认不存在时，即使本页没有命中，只要仍有下一页就继续查询。核对 `truncated` 和 `truncation_reasons`。若深度不足，增大 `max_depth`（`--max-depth`，默认 6，最多 128）后从头查询。需要完整盘点时，层级、场景或标签的返回数量不足也应分范围核查。
+
+OBJ 导出检测到循环或超出深度上限时停止发布。可先在副本整理层级，或改用经验证的其他导出路径。不要拿目录里的上一次导出当成本次结果。
 
 ---
 
@@ -51,9 +59,9 @@
 
 ---
 
-## 4. 桌面工具路由速查（避免滥用 `run_ruby`）
+## 4. 桌面工具路由速查
 
-日常操作优先用专用工具，把 `run_ruby` 留给复杂曲面、布尔/放样或自定义批处理：
+按任务选择专用工具或 `run_ruby`。复杂曲面、布尔放样、批处理、独立测量和专用工具未覆盖的查询可直接用脚本。只读 Ruby 传 `undo_step: false`，写入前核对活动路径和编辑上下文。
 
 | 需求 | 首选工具 | 关键要点 |
 | :--- | :--- | :--- |
@@ -71,14 +79,14 @@
 | 反面修复、阵列/镜像复制、炸开、无弹窗导 CAD | `fix_geometry` | `orient_faces` 闭环修复反面实体；`import_file` 自动关摘要弹窗并预警大坐标 |
 | 模型体检与清理 | `check_model` / `purge_unused` | 交付前必跑，定位未编组裸面、裸面挂标签、反面实体、重叠重复件与超大贴图 |
 | 安全保存与旧版 SKP 交付 | `save_model` / `skp_headless_save_version` | 自动建父目录、校验落盘字节数并回读 `.skp` 头版本；支持 `"2021"` / `"2020"` / `"2018"` 等 |
-| 导出默认效果图底图（未指定 Blender 时） | `capture_views` / `export_png` | 导出定稿机位高清底图，交由当前宿主 Agent 原生生图能力（如 Antigravity 自带 Nano Banana）渲染 |
-| 导出 Blender 渲染包（指定 Blender 时） | `skp_headless_export_obj` / `export_for_render` | 磁盘已定稿 `.skp` 可直接无头导出 OBJ/MTL/相机/灯光/`_sun.json` 送入 `scripts/blender_render.py`；桌面未保存修改走 `export_for_render` |
+| 导出效果图底图 | `capture_views` / `export_png` | 按[渲染路线](pipeline-handoff.md#渲染路线)选择图生图或三维流程，定稿先锁定机位和方案几何。 |
+| 导出三维渲染包 | `skp_headless_export_obj` / `export_for_render` | 磁盘定稿用无头导出，未保存修改走桌面。核对 OBJ、材质、相机、灯光和日光文件。 |
 
 ---
 
 ## 5. 建筑分析图在 SketchUp 中的操作规程
 
-配合 [建筑分析图制作规范](../SKILL.md#建筑分析图制作规范)，用 SketchUp 生产分析底图时遵循以下规程：
+配合 [建筑分析图制作规范](pipeline-handoff.md#建筑分析图制作规范)，用 SketchUp 生产分析底图时遵循以下规程：
 
 1. **体块生成序列**：
    - 将各推演阶段放在同源独立标签（如 `01_原始体量` → `02_退台` → `03_架空开廊` → `04_屋面生成`），或在同一视角下按步骤组织；
@@ -108,9 +116,9 @@
 
 ## 7. 建模与 L1–L4 分级验收
 
-交付可编辑 `.skp` 或跨软件交接前，按以下四级门禁执行并如实汇报（未执行不写通过）：
+正式交付可编辑 `.skp` 时按以下四级核验。只做盘点、局部研究或方案探索时，按任务核对所用数据和受影响部分。
 
-- **L1 执行回执**：工具返回 `ok`，核对返回 `bounds_mm` 的位置与量级是否符合预期；建错立刻 `undo` 重做，不往错误几何上打补丁。
+- **L1 执行回执**。核对 `ok`、`bounds_mm` 和预期位置。写入结果不明先回读，确认改错且可以安全撤销时才撤销。不要盲目重放或连续撤销。
 - **L2 模型健康（必跑 `check_model`）**：
   - 核查并清零本轮引入的 `raw_top_faces`（顶层裸面）、`raw_tagged`（原始边面挂标签）、`inside_out`（反面实体，可用 `fix_geometry(action="orient_faces")` 修正）、`duplicates`（同位重叠件）；
   - 复核 `mixed_orientation`、`heavy_textures`、`untagged_geometry`；正式交付前按需执行 `purge_unused` 瘦身。
@@ -123,8 +131,8 @@
     ```
   - 桌面端需要进一步逐层核对时，用 `open_model` 重开并抽查 `inspect_entity` 与各交付场景。
 - **L4 多视角视觉交叉审查（`capture_views`）**：
-  - 一次调用 `capture_views` 抓取总览轴测 + 分层平面 + 关键立面/剖面 + 本轮改造局部特写，肉眼排查反面发蓝发灰、穿模、悬空、贴图拉伸、文字/剖面错位及遮挡问题。
-  - **默认出效果图（未指定 Blender 时）**：先用 `capture_views` 或 `export_png` 输出定稿机位的高清无遮挡底图，直接调用当前宿主 Agent 的原生生图/图生图能力（例如 Antigravity 自带的 Nano Banana / `image-generator`）以底图为几何参考渲染，出图后必须对照原底图核查体量、洞口与透视未被改形。
-  - **指定 Blender 物理渲染**：仅当用户明确要求用 Blender 渲染、需要物理精准光影或交付 `.blend` 时，对已定稿 `.skp` 可直接调用无头 `skp_headless_export_obj`（或桌面未保存状态调用 `export_for_render`），交由 [blender_render.py](../scripts/blender_render.py) 自动读取 `_cameras.json`、`_lights.json`、`_sun.json` 并用 Apple Silicon Metal GPU 出图；见 [Blender 渲染指南](blender-render.md)。
+  - 按模型选择总览、分层、关键立面或剖面与修改特写，可分批调用 `capture_views`。检查反面、穿模、悬空、贴图、文字、剖切位置及遮挡。
+  - 需要效果图时按[任务选择渲染方法](pipeline-handoff.md#渲染路线)。单张快速试色可用机位底图做图生图，逐张比对方案几何。
+  - 多视角、光影和材质需一致或交付 `.blend` 时，可按 [Blender 渲染指南](blender-render.md)导入同版 OBJ、相机与日光。
 
 已在 macOS Apple Silicon + SketchUp 2026（26.0.428，C API 14.0）+ SU MCP Bridge v1.10.0 + `sketchup-mcp-rs v2.0.0` 实测 534 万面 / 1,372 万边 / 112 场景超大型建筑模型无头热缓存秒读（`0.4 ms` 场景 / `0.2 ms` 结构树）、无头旧版转存、无头 OBJ 导出直通 Blender 5.3.0（Metal GPU，坐标误差 `0.00 mm`）及桌面实时双引擎联调。

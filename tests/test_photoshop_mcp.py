@@ -683,6 +683,21 @@ esac
                 self.assertEqual(r_ok["structuredContent"]["audit_scope"], "layer_inventory_and_min_container")
                 self.assertTrue(r_ok["structuredContent"]["photoshop_reopen_required"])
 
+                # Removing a decorative layer must not force an otherwise complete board to fail.
+                simple = root / "simple.psd"
+                layers = make_layers((10, 10, 40, 150))
+                del layers[1]
+                simple.write_bytes(_build_binary_psd(1, 200, 300, layers))
+                request = {"path": str(simple), "expected_text": expected}
+                for strict in (None, False, True):
+                    opts = {} if strict is None else {"strict_structure": strict}
+                    result = mcp.call_tool("photoshop_audit_psd", {**request, **opts})
+                    self.assertFalse(result.get("isError", False))
+                    self.assertEqual(result["structuredContent"]["passed"], not strict)
+                    self.assertEqual(result["structuredContent"]["counts"]["layers"], 7)
+                invalid = mcp.call_tool("photoshop_audit_psd", {**request, "strict_structure": "false"})
+                self.assertTrue(invalid.get("isError"))
+
                 # 2. Off-canvas required title fails coverage and warns
                 r_off = mcp.call_tool("photoshop_audit_psd", {"path": str(off_canvas_psd), "expected_text": expected})
                 self.assertFalse(r_off.get("isError", False))

@@ -67,6 +67,14 @@ fn generative_re() -> &'static Regex {
     })
 }
 
+fn generative_default_name_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)^(generative (fill|expand)|生成式(填充|扩展)|生成填充|生成扩展)(\s*\d+)?(\s*(copy|拷贝|副本)(\s*\d+)?)?$")
+            .unwrap()
+    })
+}
+
 fn placeholder_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -1207,6 +1215,9 @@ struct WalkState {
     counts: Counts,
     default_named: Vec<String>,
     generative: Vec<String>,
+    generative_default_named: Vec<String>,
+    empty_groups: Vec<String>,
+    independent_layers: usize,
     empty: Vec<String>,
     placeholders: Vec<String>,
     hidden_text: Vec<String>,
@@ -1288,7 +1299,9 @@ fn walk_layers(
         if def_re.is_match(node.name.trim()) {
             st.default_named.push(p.clone());
         }
-        if gen_re.is_match(&node.name) {
+        if generative_default_name_re().is_match(node.name.trim()) {
+            st.generative_default_named.push(p.clone());
+        } else if gen_re.is_match(&node.name) {
             st.generative.push(p.clone());
         }
         if node.kind == LayerKind::Pixel && (node.width <= 0 || node.height <= 0) {
@@ -1296,7 +1309,23 @@ fn walk_layers(
         }
 
         if node.kind == LayerKind::Group {
+            let before = st.independent_layers;
             walk_layers(&node.children, &p, eff_visible, eff_zero_opacity, st);
+            if st.independent_layers == before {
+                st.empty_groups.push(p);
+            }
+        } else if match node.kind {
+            LayerKind::Pixel => node.width > 0 && node.height > 0,
+            LayerKind::Type => {
+                node.type_text
+                    .as_ref()
+                    .is_some_and(|t| !t.trim().is_empty())
+                    && node.width > 0
+                    && node.height > 0
+            }
+            _ => true,
+        } {
+            st.independent_layers += 1;
         }
     }
 }
@@ -1304,6 +1333,7 @@ fn walk_layers(
 pub fn audit_psd(
     path_str: &str,
     expected_text: Option<&IndexMap<String, usize>>,
+    strict_structure: bool,
 ) -> Result<AuditReport, String> {
     let psd = parse_psd(Path::new(path_str))?;
     let top_level: Vec<String> = psd.layers.iter().map(|l| l.name.clone()).collect();
@@ -1321,6 +1351,9 @@ pub fn audit_psd(
         },
         default_named: Vec::new(),
         generative: Vec::new(),
+        generative_default_named: Vec::new(),
+        empty_groups: Vec::new(),
+        independent_layers: 0,
         empty: Vec::new(),
         placeholders: Vec::new(),
         hidden_text: Vec::new(),
@@ -1341,16 +1374,35 @@ pub fn audit_psd(
     if only_background {
         fail.push("PSD 是拼合的（只有一个图层）：必须交付分层 PSD".to_string());
     }
-    if c.layers < MIN_LAYERS {
-        fail.push(format!(
-            "图层太少（{} < {MIN_LAYERS}）：展板元素没有分层",
-            c.layers
+    if st.independent_layers < 2 {
+        fail.push("独立图层不足：至少需要两个非空的独立图层".to_string());
+    }
+    let meaningful_groups = c.groups - st.empty_groups.len();
+    if meaningful_groups == 0 {
+        fail.push("没有真实图层组：必须按内容组织分组".to_string());
+    }
+    if !st.empty_groups.is_empty() {
+        warn.push(format!(
+            "空图层组 {} 个，未计入有效分组：{}",
+            st.empty_groups.len(),
+            py_list_repr(&st.empty_groups[..st.empty_groups.len().min(10)])
         ));
     }
-    if c.groups < MIN_GROUPS {
-        fail.push(format!(
-            "图层组太少（{} < {MIN_GROUPS}）：按版面区域分组",
-            c.groups
+    let structure_checks = if strict_structure {
+        &mut fail
+    } else {
+        &mut warn
+    };
+    if st.independent_layers < MIN_LAYERS {
+        structure_checks.push(format!(
+            "图层数量偏少（{} < {MIN_LAYERS}），请核对内容分层",
+            st.independent_layers
+        ));
+    }
+    if meaningful_groups < MIN_GROUPS {
+        structure_checks.push(format!(
+            "图层组数量偏少（{} < {MIN_GROUPS}），请核对内容分组",
+            meaningful_groups
         ));
     }
     if c.text == 0 {
@@ -1428,10 +1480,18 @@ pub fn audit_psd(
             py_list_repr(slice)
         ));
     }
+    if !st.generative_default_named.is_empty() {
+        let names = &st.generative_default_named;
+        fail.push(format!(
+            "残留生成式软件默认命名图层 {} 个，请按内容重命名：{}",
+            names.len(),
+            py_list_repr(&names[..names.len().min(10)])
+        ));
+    }
     if !st.generative.is_empty() {
         let slice = &st.generative[..st.generative.len().min(10)];
-        fail.push(format!(
-            "残留生成式/AI 命名图层 {} 个：{}",
+        warn.push(format!(
+            "图层名称含生成式相关关键词 {} 个，请核实名称是否恰当：{}",
             st.generative.len(),
             py_list_repr(slice)
         ));
@@ -1499,6 +1559,7 @@ fn read_expected_text_file(path: &Path) -> Result<IndexMap<String, usize>, Strin
 pub fn run(args: &[String]) -> u8 {
     let mut psd_path: Option<String> = None;
     let mut json_mode = false;
+    let mut strict_structure = false;
     let mut expected_text_path: Option<String> = None;
     let mut i = 0;
     let mut positional_only = false;
@@ -1513,14 +1574,19 @@ pub fn run(args: &[String]) -> u8 {
             }
             if arg == "-h" || arg == "--help" {
                 println!(
-                    "usage: ac-tools psd-audit [-h] [--json] [--expected-text FILE] psd\n\
+                    "usage: ac-tools psd-audit [-h] [--json] [--expected-text FILE] [--strict-structure] psd\n\
                      \n\
-                     Audit an exhibition-board PSD: must be layered, tidy, and free of leftover AI/default layers."
+                     Audit an exhibition-board PSD: must be layered, tidy, and with optional strict structure minimums."
                 );
                 return 0;
             }
             if arg == "--json" {
                 json_mode = true;
+                i += 1;
+                continue;
+            }
+            if arg == "--strict-structure" {
+                strict_structure = true;
                 i += 1;
                 continue;
             }
@@ -1568,7 +1634,7 @@ pub fn run(args: &[String]) -> u8 {
         None => None,
     };
 
-    let report = match audit_psd(&psd_path, expected_text.as_ref()) {
+    let report = match audit_psd(&psd_path, expected_text.as_ref(), strict_structure) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("无法读取 PSD：{e}");
@@ -1932,7 +1998,7 @@ mod tests {
     fn flattened_psd_fails() {
         let dir = TempDir::new().unwrap();
         let path = write_tmp(&dir, "flat.psd", &build_psd_bytes(1, 200, 300, &[]));
-        let r = audit_psd(&path, None).unwrap();
+        let r = audit_psd(&path, None, false).unwrap();
         assert_eq!(r.size_px, [200, 300]);
         assert_eq!(r.color_mode, "RGB");
         assert!(r.fail.iter().any(|m| m.contains("拼合")));
@@ -1980,7 +2046,7 @@ mod tests {
 
         for (ver, fname) in [(1u16, "board.psd"), (2u16, "board.psb")] {
             let path = write_tmp(&dir, fname, &build_psd_bytes(ver, 4961, 7016, &layers));
-            let r = audit_psd(&path, Some(&expected)).unwrap();
+            let r = audit_psd(&path, Some(&expected), false).unwrap();
             assert!(r.fail.is_empty(), "version {ver} failed: {:?}", r.fail);
             assert!(r.warn.is_empty(), "version {ver} warned: {:?}", r.warn);
             assert_eq!(r.counts.groups, 4);
@@ -2032,12 +2098,14 @@ mod tests {
         expected.insert("透明子项".to_string(), 1);
 
         let path = write_tmp(&dir, "issues.psd", &build_psd_bytes(1, 200, 300, &layers));
-        let r = audit_psd(&path, Some(&expected)).unwrap();
+        let r = audit_psd(&path, Some(&expected), false).unwrap();
 
         assert!(r.fail.iter().any(|m| m.contains("'透明子项' 缺 1 处")));
-        assert!(r.fail.iter().any(
-            |m| m.contains("残留生成式/AI 命名图层") && m.contains("零透明组/Generative Fill")
-        ));
+        assert!(r
+            .fail
+            .iter()
+            .any(|m| m.contains("残留生成式软件默认命名图层")
+                && m.contains("零透明组/Generative Fill")));
         assert!(r
             .fail
             .iter()
@@ -2059,7 +2127,7 @@ mod tests {
     fn corrupt_header_returns_error() {
         let dir = TempDir::new().unwrap();
         let path = write_tmp(&dir, "bad.psd", b"NOTAPSD123456789012345678901234567890");
-        assert!(audit_psd(&path, None).is_err());
+        assert!(audit_psd(&path, None, false).is_err());
     }
 
     #[test]
@@ -2097,7 +2165,7 @@ mod tests {
         let mut expected = IndexMap::new();
         expected.insert("入口大厅".to_string(), 1);
         let path = write_tmp(&dir, "clbl.psd", &build_psd_bytes(1, 400, 600, &layers));
-        let r = audit_psd(&path, Some(&expected)).unwrap();
+        let r = audit_psd(&path, Some(&expected), false).unwrap();
         assert!(r.fail.is_empty(), "{:?}", r.fail);
         assert_eq!(r.counts.adjustments, 0);
         assert_eq!(r.counts.masked, 0);
@@ -2180,7 +2248,7 @@ mod tests {
         expected.insert("副标题".to_string(), 1);
 
         let start = std::time::Instant::now();
-        let r = audit_psd(&path, Some(&expected)).unwrap();
+        let r = audit_psd(&path, Some(&expected), false).unwrap();
         assert!(start.elapsed().as_millis() < 50);
         assert!(r.fail.is_empty(), "{:?}", r.fail);
         assert_eq!(r.audit_scope, "layer_inventory_and_min_container");
@@ -2238,7 +2306,7 @@ mod tests {
                 &format!("off_canvas_{idx}.psd"),
                 &build_psd_bytes(1, 200, 300, &layers),
             );
-            let r = audit_psd(&path, Some(&expected)).unwrap();
+            let r = audit_psd(&path, Some(&expected), false).unwrap();
             assert!(
                 r.fail.iter().any(|m| m.contains("'展板总标题' 缺 1 处")),
                 "case {idx} bounds={bounds:?}: {:?}",
@@ -2264,7 +2332,7 @@ mod tests {
                 &format!("zero_bounds_{idx}.psd"),
                 &build_psd_bytes(1, 200, 300, &layers),
             );
-            let r = audit_psd(&path, Some(&expected)).unwrap();
+            let r = audit_psd(&path, Some(&expected), false).unwrap();
             assert!(
                 r.fail.iter().any(|m| m.contains("'展板总标题' 缺 1 处")),
                 "zero case {idx} bounds={bounds:?}: {:?}",
@@ -2282,7 +2350,7 @@ mod tests {
         // (c) Partially intersecting canvas still counts as valid visible text
         let partial = make_board((10, -20, 40, 80));
         let path = write_tmp(&dir, "partial.psd", &build_psd_bytes(1, 200, 300, &partial));
-        let r = audit_psd(&path, Some(&expected)).unwrap();
+        let r = audit_psd(&path, Some(&expected), false).unwrap();
         assert!(r.fail.is_empty(), "{:?}", r.fail);
     }
 
@@ -2309,7 +2377,7 @@ mod tests {
         // 1. Truncated right after Layer & Mask Info (0 bytes of Image Data)
         let trunc_after_lm = build_psd_without_image_data(1, 20, 30, &layers);
         let p_trunc = write_tmp(&dir, "trunc_after_lm.psd", &trunc_after_lm);
-        let err = audit_psd(&p_trunc, None).unwrap_err();
+        let err = audit_psd(&p_trunc, None, false).unwrap_err();
         assert!(err.contains("Image Data"), "unexpected error: {err}");
         assert_eq!(run(&["--json".to_string(), p_trunc]), 2);
 
@@ -2317,14 +2385,14 @@ mod tests {
         let mut trunc_1b = trunc_after_lm.clone();
         trunc_1b.push(0);
         let p_1b = write_tmp(&dir, "trunc_1b.psd", &trunc_1b);
-        assert!(audit_psd(&p_1b, None).is_err());
+        assert!(audit_psd(&p_1b, None, false).is_err());
 
         // 3. Unknown compression code (4)
         let mut bad_comp = trunc_after_lm.clone();
         bad_comp.extend_from_slice(&4u16.to_be_bytes());
         bad_comp.extend_from_slice(&[0u8; 64]);
         let p_bad_comp = write_tmp(&dir, "bad_comp.psd", &bad_comp);
-        assert!(audit_psd(&p_bad_comp, None)
+        assert!(audit_psd(&p_bad_comp, None, false)
             .unwrap_err()
             .contains("compression method"));
 
@@ -2334,12 +2402,12 @@ mod tests {
         raw_ok.extend_from_slice(&0u16.to_be_bytes());
         raw_ok.resize(raw_ok.len() + raw_len, 0);
         let p_raw_ok = write_tmp(&dir, "raw_ok.psd", &raw_ok);
-        let r_raw = audit_psd(&p_raw_ok, None).unwrap();
+        let r_raw = audit_psd(&p_raw_ok, None, false).unwrap();
         assert!(r_raw.fail.is_empty(), "{:?}", r_raw.fail);
 
         let raw_short = &raw_ok[..raw_ok.len() - 1];
         let p_raw_short = write_tmp(&dir, "raw_short.psd", raw_short);
-        assert!(audit_psd(&p_raw_short, None)
+        assert!(audit_psd(&p_raw_short, None, false)
             .unwrap_err()
             .contains("Truncated Raw Image Data"));
 
@@ -2350,7 +2418,7 @@ mod tests {
             "rle_short_payload.psd",
             &full_rle[..full_rle.len() - 1],
         );
-        assert!(audit_psd(&p_rle_short_payload, None)
+        assert!(audit_psd(&p_rle_short_payload, None, false)
             .unwrap_err()
             .contains("Truncated RLE Image Data"));
 
@@ -2358,7 +2426,7 @@ mod tests {
         rle_short_tbl.extend_from_slice(&1u16.to_be_bytes());
         rle_short_tbl.extend_from_slice(&[0u8; 10]);
         let p_rle_short_tbl = write_tmp(&dir, "rle_short_tbl.psd", &rle_short_tbl);
-        assert!(audit_psd(&p_rle_short_tbl, None)
+        assert!(audit_psd(&p_rle_short_tbl, None, false)
             .unwrap_err()
             .contains("Truncated RLE scanline"));
 
@@ -2367,20 +2435,20 @@ mod tests {
         zip_ok.extend_from_slice(&2u16.to_be_bytes());
         zip_ok.extend_from_slice(&[0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]);
         let p_zip_ok = write_tmp(&dir, "zip_ok.psd", &zip_ok);
-        assert!(audit_psd(&p_zip_ok, None).unwrap().fail.is_empty());
+        assert!(audit_psd(&p_zip_ok, None, false).unwrap().fail.is_empty());
 
         let mut zip_bad = trunc_after_lm.clone();
         zip_bad.extend_from_slice(&3u16.to_be_bytes());
         zip_bad.extend_from_slice(&[0xFF, 0xFF, 0, 0, 0, 0]);
         let p_zip_bad = write_tmp(&dir, "zip_bad.psd", &zip_bad);
-        assert!(audit_psd(&p_zip_bad, None)
+        assert!(audit_psd(&p_zip_bad, None, false)
             .unwrap_err()
             .contains("Invalid zlib header"));
 
         // 7. Layer & Mask Info truncated mid-section -> error
         let lm_short = &trunc_after_lm[..trunc_after_lm.len() - 4];
         let p_lm_short = write_tmp(&dir, "lm_short.psd", lm_short);
-        assert!(audit_psd(&p_lm_short, None)
+        assert!(audit_psd(&p_lm_short, None, false)
             .unwrap_err()
             .contains("Layer and mask section truncated"));
     }

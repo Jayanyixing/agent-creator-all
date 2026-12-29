@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Audit an exhibition-board PSD: must be layered, tidy, and free of leftover AI/default layers.
+"""Audit an exhibition-board PSD: must be layered, tidy, and with optional strict structure minimums.
 
 Usage:
-    uv run --with psd-tools python "$skill_dir/scripts/psd_audit.py" board.psd [--expected-text labels.txt] [--json]
+    uv run --with psd-tools python "$skill_dir/scripts/psd_audit.py" board.psd [--expected-text labels.txt] [--strict-structure] [--json]
 
 Exit code 0 = no FAIL, 1 = at least one FAIL, 2 = invalid arguments or unreadable input.
 """
@@ -59,6 +59,10 @@ DEFAULT_NAME_RE = re.compile(
     re.IGNORECASE,
 )
 GENERATIVE_RE = re.compile(r"generative|生成式|firefly|midjourney|stable ?diffusion|dall[- ]?e|\bai\b", re.IGNORECASE)
+GENERATIVE_DEFAULT_NAME_RE = re.compile(
+    r"^(generative (fill|expand)|生成式(填充|扩展)|生成填充|生成扩展)(\s*\d+)?(\s*(copy|拷贝|副本)(\s*\d+)?)?$",
+    re.IGNORECASE,
+)
 PLACEHOLDER_RE = re.compile(r"lorem ipsum|在此输入|输入文字|your text here|placeholder|标题文字", re.IGNORECASE)
 
 MIN_LAYERS = 8
@@ -88,7 +92,7 @@ def has_zero_opacity(layer):
     return False
 
 
-def audit(path, expected_text=None):
+def audit(path, expected_text=None, strict_structure=False):
     psd = PSDImage.open(path)
     report = {
         "file": path,
@@ -102,21 +106,28 @@ def audit(path, expected_text=None):
     }
     c = report["counts"]
     default_named, generative, empty, placeholders = [], [], [], []
+    generative_default_named = []
+    groups, nonempty_groups = [], set()
+    independent_layers = 0
     hidden_text, empty_text, unreadable_text = [], [], []
+    zero_bounds_text, off_canvas_text = [], []
     available_text = Counter()
 
     for layer, _depth, p in walk(psd):
         if layer.is_group():
             c["groups"] += 1
+            groups.append((id(layer), p))
         else:
             c["layers"] += 1
         kind = layer.kind
+        nonempty = kind not in ("pixel", "type") or (layer.width > 0 and layer.height > 0)
         if kind == "type":
             c["text"] += 1
             try:
                 text = layer.text
             except Exception:
                 text = None
+            nonempty = nonempty and isinstance(text, str) and bool(text.strip())
             if not isinstance(text, str):
                 unreadable_text.append(p)
             else:
@@ -127,6 +138,10 @@ def audit(path, expected_text=None):
                     empty_text.append(p)
                 elif not layer.is_visible() or has_zero_opacity(layer):
                     hidden_text.append(p)
+                elif layer.width <= 0 or layer.height <= 0:
+                    zero_bounds_text.append(p)
+                elif layer.right <= 0 or layer.bottom <= 0 or layer.left >= psd.width or layer.top >= psd.height:
+                    off_canvas_text.append(p)
                 else:
                     available_text.update(lines)
         elif kind == "smartobject":
@@ -135,9 +150,17 @@ def audit(path, expected_text=None):
             c["adjustments"] += 1
         if layer.has_mask():
             c["masked"] += 1
+        if not layer.is_group() and nonempty:
+            independent_layers += 1
+            parent = layer.parent
+            while parent is not None:
+                nonempty_groups.add(id(parent))
+                parent = getattr(parent, "parent", None)
         if DEFAULT_NAME_RE.search(layer.name.strip()):
             default_named.append(p)
-        if GENERATIVE_RE.search(layer.name):
+        if GENERATIVE_DEFAULT_NAME_RE.fullmatch(layer.name.strip()):
+            generative_default_named.append(p)
+        elif GENERATIVE_RE.search(layer.name):
             generative.append(p)
         if kind == "pixel" and (layer.width == 0 or layer.height == 0):
             empty.append(p)
@@ -145,14 +168,23 @@ def audit(path, expected_text=None):
     only_background = c["layers"] <= 1 and c["groups"] == 0
     if only_background:
         report["fail"].append("PSD 是拼合的（只有一个图层）：必须交付分层 PSD")
-    if c["layers"] < MIN_LAYERS:
-        report["fail"].append(f"图层太少（{c['layers']} < {MIN_LAYERS}）：展板元素没有分层")
-    if c["groups"] < MIN_GROUPS:
-        report["fail"].append(f"图层组太少（{c['groups']} < {MIN_GROUPS}）：按版面区域分组")
+    if independent_layers < 2:
+        report["fail"].append("独立图层不足：至少需要两个非空的独立图层")
+    empty_groups = [p for group_id, p in groups if group_id not in nonempty_groups]
+    meaningful_groups = len(groups) - len(empty_groups)
+    if not meaningful_groups:
+        report["fail"].append("没有真实图层组：必须按内容组织分组")
+    if empty_groups:
+        report["warn"].append(f"空图层组 {len(empty_groups)} 个，未计入有效分组：{empty_groups[:10]}")
+    structure_checks = report["fail"] if strict_structure else report["warn"]
+    if independent_layers < MIN_LAYERS:
+        structure_checks.append(f"图层数量偏少（{independent_layers} < {MIN_LAYERS}），请核对内容分层")
+    if meaningful_groups < MIN_GROUPS:
+        structure_checks.append(f"图层组数量偏少（{meaningful_groups} < {MIN_GROUPS}），请核对内容分组")
     if c["text"] == 0:
         report["fail"].append("没有可编辑文字图层：文字被栅格化或做成了位图")
     elif not available_text:
-        report["fail"].append("没有可用于覆盖核对的可编辑文字：文字为空、无法读取、已隐藏或透明度为零")
+        report["fail"].append("没有可用于覆盖核对的可编辑文字：文字为空、无法读取、已隐藏、透明度为零、空边界或在画布外")
     if expected_text is None:
         report["warn"].append("未提供应编辑文字清单，文字覆盖未核对，请在 Photoshop 重开终稿逐项检查")
     elif not expected_text:
@@ -164,12 +196,18 @@ def audit(path, expected_text=None):
             report["fail"].append(f"应编辑文字未在可用文字图层中找到：{details}")
     if hidden_text:
         report["warn"].append(f"文字图层或上级组已隐藏或透明度为零 {len(hidden_text)} 处：{hidden_text[:10]}")
+    if zero_bounds_text:
+        report["warn"].append(f"空边界文字图层 {len(zero_bounds_text)} 处，未计入覆盖核对，待在 Photoshop 复核：{zero_bounds_text[:10]}")
+    if off_canvas_text:
+        report["warn"].append(f"画布外文字图层 {len(off_canvas_text)} 处，未计入覆盖核对，待在 Photoshop 复核：{off_canvas_text[:10]}")
     if empty_text:
         report["warn"].append(f"空文字图层 {len(empty_text)} 处：{empty_text[:10]}")
     if unreadable_text:
         report["warn"].append(f"无法读取的文字图层 {len(unreadable_text)} 处：{unreadable_text[:10]}")
+    if generative_default_named:
+        report["fail"].append(f"残留生成式软件默认命名图层 {len(generative_default_named)} 个，请按内容重命名：{generative_default_named[:10]}")
     if generative:
-        report["fail"].append(f"残留生成式/AI 命名图层 {len(generative)} 个：{generative[:10]}")
+        report["warn"].append(f"图层名称含生成式相关关键词 {len(generative)} 个，请核实名称是否恰当：{generative[:10]}")
     if placeholders:
         report["fail"].append(f"占位文字 {len(placeholders)} 处：{placeholders[:10]}")
     if default_named:
@@ -198,6 +236,7 @@ def main():
     ap.add_argument("psd")
     ap.add_argument("--json", action="store_true", help="print machine-readable JSON")
     ap.add_argument("--expected-text", type=Path, metavar="FILE", help="UTF-8 checklist with one entry per line, including repeats")
+    ap.add_argument("--strict-structure", action="store_true", help="require at least 3 groups and 8 non-group layers")
     args = ap.parse_args()
     expected_text = None
     if args.expected_text is not None:
@@ -207,7 +246,7 @@ def main():
             sys.stderr.write(f"无法读取应编辑文字清单：{e}\n")
             return 2
     try:
-        r = audit(args.psd, expected_text)
+        r = audit(args.psd, expected_text, args.strict_structure)
     except Exception as e:
         sys.stderr.write(f"无法读取 PSD：{e}\n")
         return 2

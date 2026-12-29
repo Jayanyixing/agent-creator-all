@@ -71,29 +71,20 @@ pub const VISIBLE_TOOLS: &[&str] = &[
 ];
 
 pub const HINT: &str = concat!(
-    "Inspect each returned image before the next visual edit. ",
-    "In functions.exec, forward every image block with image(block) and text blocks with text(block.text). ",
-    "Do not print image bytes. ",
-    "Keep the target tab open and active. Split long JSX by visual decision. ",
-    "For boards, compare the first composition to the reference, then inspect each region, fix deviations and inspect again before continuing. ",
-    "Use photoshop_inspect_canvas for 1:1 checks of labels and linework. ",
-    "Layer bounds and overflow are left, top, right, bottom. ",
-    "If a frame fails, inspect separately without repeating the edit."
+    "Keep the target document open and verify its ID. Inspect images at visual decision points. ",
+    "For boards, check a sample before batching reversible edits to a known layout, then review each affected board. ",
+    "Use photoshop_inspect_canvas for 1:1 checks of labels and linework. Layer bounds are left, top, right, bottom. ",
+    "If a frame fails, inspect separately without repeating the edit. ",
+    "In functions.exec, forward image blocks with image(block) and text with text(block.text). Do not print image bytes.",
 );
 
-pub const SERVER_INSTRUCTIONS: &str = concat!(
-    "Photoshop MCP Server (photoshop-mcp-rs native Rust proxy).\n",
-    "Offline PSD/PSB auditing is available via photoshop_audit_psd without launching Photoshop.\n\n",
-    "Canvas feedback\n",
-    "Inspect each returned image before the next visual edit. ",
-    "In functions.exec, forward every image block with image(block) and text blocks with text(block.text). ",
-    "Do not print image bytes. ",
-    "Keep the target tab open and active. Split long JSX by visual decision. ",
-    "For boards, compare the first composition to the reference, then inspect each region, fix deviations and inspect again before continuing. ",
-    "Use photoshop_inspect_canvas for 1:1 checks of labels and linework. ",
-    "Layer bounds and overflow are left, top, right, bottom. ",
-    "If a frame fails, inspect separately without repeating the edit."
-);
+pub fn server_instructions() -> String {
+    format!(
+        "Photoshop MCP Server (photoshop-mcp-rs native Rust proxy).\n\
+         Offline PSD/PSB auditing is available via photoshop_audit_psd without launching Photoshop.\n\n\
+         Canvas feedback\n{HINT}"
+    )
+}
 
 pub fn is_visual_name(name: &str) -> bool {
     VISIBLE_TOOLS.contains(&name)
@@ -109,7 +100,7 @@ fn visual_controls() -> Map<String, Value> {
         json!({
             "type": "string",
             "enum": ["auto", "overview", "detail", "both", "off"],
-            "description": "Default auto returns overview and a 1:1 crop for small layers. Use off for nonvisual work only."
+            "description": "Auto returns an overview and a 1:1 crop for small layers."
         }),
     );
     m.insert(
@@ -157,7 +148,7 @@ pub fn inspect_canvas_tool() -> Value {
                 "feedback": {
                     "type": "string",
                     "enum": ["auto", "overview", "detail", "both"],
-                    "description": "Default auto returns overview and a 1:1 crop for small layers. Use off for nonvisual work only."
+                    "description": "Auto returns an overview and a 1:1 crop for small layers."
                 },
                 "focus_rect": {
                     "type": "array",
@@ -178,7 +169,7 @@ pub fn inspect_canvas_tool() -> Value {
 pub fn audit_psd_tool() -> Value {
     json!({
         "name": AUDIT_PSD_TOOL,
-        "description": "Offline zero-Photoshop PSD/PSB structural auditor via ac-tools (layer/group counts, editable text coverage, off-canvas/zero-bounds text checks, AI/placeholder/default layer checks, and minimal container/Image Data validation). Runs locally without launching Photoshop or Node. Audit scope is layer_inventory_and_min_container (photoshop_reopen_required=true): passing confirms layer/text inventory and minimal container integrity only — final delivery must still be reopened and verified in Photoshop.",
+        "description": "Offline zero-Photoshop PSD/PSB structural auditor via ac-tools (layer/group counts, editable text coverage, off-canvas/zero-bounds text checks, layer naming and placeholder checks, and minimal container/Image Data validation). Runs locally without launching Photoshop or Node. Audit scope is layer_inventory_and_min_container (photoshop_reopen_required=true): passing confirms layer/text inventory and minimal container integrity only — final delivery must still be reopened and verified in Photoshop.",
         "annotations": {
             "readOnlyHint": true,
             "destructiveHint": false,
@@ -207,6 +198,11 @@ pub fn audit_psd_tool() -> Value {
                         }
                     ],
                     "description": "Optional expected text checklist: either a UTF-8 file path or an inline array of strings."
+                },
+                "strict_structure": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Require at least 3 groups and 8 non-group layers. By default these counts are advisory. Editability and checklist checks still apply."
                 },
                 "expected_text_file": {
                     "type": "string",
@@ -284,8 +280,7 @@ pub fn decorate_tools(stock: Vec<Value>) -> DecoratedCatalog {
                 let suffix = if name == SCRIPT_TOOL {
                     format!("\n{HINT}")
                 } else {
-                    "\nReturns visual feedback. Inspect returned image blocks before continuing."
-                        .to_string()
+                    "\nReturns visual feedback for review.".to_string()
                 };
                 obj.insert(
                     "description".into(),
@@ -340,7 +335,7 @@ fn validate_regular_file(path: &Path, label: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Run `ac-tools psd-audit <path> --json [--expected-text <file>]` completely offline (zero Photoshop/Node).
+/// Run `ac-tools psd-audit <path> --json [--expected-text <file>] [--strict-structure]` completely offline (zero Photoshop/Node).
 pub fn run_audit_psd(args: &Map<String, Value>) -> Value {
     let path_str = match args.get("path").and_then(|v| v.as_str()).map(str::trim) {
         Some(s) if !s.is_empty() => s,
@@ -351,6 +346,11 @@ pub fn run_audit_psd(args: &Map<String, Value>) -> Value {
         return audit_error(e, None);
     }
 
+    let strict_structure = match args.get("strict_structure") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return audit_error("'strict_structure' must be a boolean", None),
+    };
     let has_exp = args.contains_key("expected_text") && !args["expected_text"].is_null();
     let has_exp_file =
         args.contains_key("expected_text_file") && !args["expected_text_file"].is_null();
@@ -433,6 +433,9 @@ pub fn run_audit_psd(args: &Map<String, Value>) -> Value {
 
     let mut cmd = Command::new(&ac_tools);
     cmd.arg("psd-audit").arg(&psd_path).arg("--json");
+    if strict_structure {
+        cmd.arg("--strict-structure");
+    }
     if let Some(ref exp) = expected_file {
         cmd.arg("--expected-text").arg(exp);
     }
@@ -649,6 +652,9 @@ mod tests {
         assert_eq!(audit["annotations"]["destructiveHint"], json!(false));
         assert_eq!(audit["annotations"]["idempotentHint"], json!(true));
         assert_eq!(audit["annotations"]["openWorldHint"], json!(false));
+        let strict = &audit["inputSchema"]["properties"]["strict_structure"];
+        assert_eq!(strict["type"], "boolean");
+        assert_eq!(strict["default"], false);
         let audit_desc = audit["description"].as_str().unwrap();
         assert!(audit_desc.contains("layer_inventory_and_min_container"));
         assert!(audit_desc.contains("reopened"));

@@ -35,7 +35,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "drawing_summary",
-            "description": "Rich structural overview of a DXF drawing: units, ModelSpace entities, PaperSpace layouts & viewports, detailed layer states (color/lineweight/on/frozen/locked), blocks, XREFs, proxy entity count, extents, and optional audit. Powered by native Rust parser with in-memory LRU read cache.",
+            "description": "Rich structural overview of a DXF drawing: units, ModelSpace entities, PaperSpace layouts & viewports, detailed layer states (color/lineweight/on/frozen/locked), blocks, XREFs, proxy entity count, extents, and optional audit. Check incomplete and warnings for partial extents caused by block cycles or expansion limits. Powered by native Rust parser with in-memory LRU read cache.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -51,7 +51,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "drawing_preview",
-            "description": "Render a DXF drawing (ModelSpace or any named PaperSpace layout) to a high-contrast white-paper PNG or SVG preview in native Rust without modifying the source DXF.",
+            "description": "Render a DXF drawing (ModelSpace or any named PaperSpace layout) to a high-contrast white-paper PNG or SVG preview in native Rust without modifying the source DXF. Check incomplete and warnings for skipped block geometry or viewport limitations even when ok is true.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

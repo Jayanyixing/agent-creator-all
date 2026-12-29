@@ -1607,3 +1607,36 @@ exit 0
 
     std::env::remove_var("CAD_ACCORECONSOLE");
 }
+
+#[test]
+fn viewport_projects_array_tail_and_merges_block_and_clip_warnings() {
+    let td = TempDir::new().unwrap();
+    let dxf = td.path().join("viewport.dxf");
+    let svg = td.path().join("viewport.svg");
+    // Only the final column of TAIL lies in the viewport. HUGE exceeds the
+    // preview budget and must not suppress that final column or the clip warning.
+    let source = paperspace_active_viewport_dxf(0x10000,2000.0,None)
+        .replace("  2\nBLOCKS\n", "  2\nBLOCKS\n0\nBLOCK\n2\nTAIL\n10\n0\n20\n0\n0\nLINE\n10\n0\n20\n0\n11\n0\n21\n100\n0\nENDBLK\n0\nBLOCK\n2\nHUGE\n10\n0\n20\n0\n0\nPOINT\n10\n0\n20\n0\n0\nENDBLK\n")
+        .replace("  2\nENTITIES\n", "  2\nENTITIES\n0\nINSERT\n2\nHUGE\n10\n0\n20\n0\n70\n1000\n71\n1000\n44\n1\n45\n1\n0\nINSERT\n2\nTAIL\n10\n-798500\n20\n1000\n70\n201\n44\n4000\n");
+    fs::write(&dxf, source).unwrap();
+    let result = preview(
+        dxf.to_str().unwrap(),
+        svg.to_str().unwrap(),
+        &PreviewOptions {
+            layout: "A1-VP".into(),
+            ..PreviewOptions::default()
+        },
+    );
+    assert_eq!(result["incomplete"], true, "{result}");
+    let warnings = result["warnings"].to_string();
+    assert!(
+        warnings.contains("HUGE") && warnings.contains("non-rectangular"),
+        "{warnings}"
+    );
+    let text = fs::read_to_string(svg).unwrap();
+    // Projected (420,300) to (420,315), with 13.615 padding and inverted SVG Y.
+    assert!(
+        text.contains("M 433.615 307.615 L 433.615 292.615"),
+        "{text}"
+    );
+}

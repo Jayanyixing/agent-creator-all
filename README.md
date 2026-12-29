@@ -23,7 +23,7 @@
 
 `agent-creator-mac` 把 macOS 上的原生软件桥接、跨软件单位交接、视觉自检闭环和国标验收门禁收口成一个统一技能，兼容 **Codex、Google Antigravity、Claude Code、Gemini CLI、Hermes** 五大客户端：
 
-- **先读再改，边做边看**：Photoshop 逐区回图与 1:1 局部裁图、SketchUp 单次调用批量多视角审图（`capture_views`）、AutoCAD 白纸矢量预览（`drawing_preview` / `autocad_live_snapshot`）、Blender 轮廓/局部剖面/双机位复核。
+- **按目标选方法**。核查按问题读取，探索可比较多种方案。可组合专用工具和脚本。定稿模板先验证样板再批量执行，逐份检查实际成果。
 - **跨软件同源一致**：统一管理 `DXF/DWG → SketchUp → Blender → PPT / PSD` 的单位、原点、大坐标归零、材质烘焙与日光角度同步（`_sun.json`）。
 - **全栈原生 Rust 引擎矩阵**：4 个 ARM64 原生二进制（`sketchup-mcp-rs`、`cad-dxf-rs`、`photoshop-mcp-rs`、`ac-tools`，一键构建 `skills/agent-creator-mac/rust/build_all.sh`）取代冷启动慢、依赖重的脚本/代理，实测提速 **5x–82x**；各宿主内嵌运行时（Blender `bpy`、AutoCAD `AcMcpBridge.cpp` CRX 插件、PPTX `python-pptx` 及 `drawing_run` 懒加载 `ezdxf` Worker）仍保留在对应宿主原生环境中。
 - **硬性 L1–L4 验收门禁**：所有交付物均有原生 Rust 加速的独立落盘审计（`ac-tools` / `sketchup-mcp-rs audit --verify-sdk` / `photoshop_audit_psd` 及同名 Python 兼容入口 `dxf_qa.py`、`skp_audit.py`、`psd_audit.py`、`delivery_version.py`、`blender-asset-qa`），未执行的检查绝不写成通过。
@@ -52,9 +52,9 @@
 | 规则 DXF ↔ DWG 批量互转、无界面 AutoLISP | `autocad_convert` / [dxf_to_dwg.py](skills/agent-creator-mac/scripts/dxf_to_dwg.py) | 只读回读比对单位、布局与实体数 |
 | SketchUp 无头盘点、审计、检索、降版本与无头导出 OBJ | `sketchup` 无头 Rust 引擎（`skp_headless_*` / `sketchup-mcp-rs` CLI） | 不开桌面软件，534 万面大模型热缓存场景查询 `0.4 ms` · [sketchup-mcp.md](skills/agent-creator-mac/references/sketchup-mcp.md#2-无头引擎工具与-cli-速查skp_headless_零桌面依赖) |
 | SketchUp 桌面方案建模、建筑改版、分析图、算量与 SKP 交付 | `sketchup` 桌面实时引擎（`sketchup-mcp-rs` + 上游 v1.10+） | `check_model` + `skp_headless_info` / `sketchup-mcp-rs audit` + `capture_views` |
-| 建筑/室内效果图与渲染图（**默认**，未指定 Blender 时） | 当前宿主 Agent 原生生图/图生图能力（如 Antigravity 自带 **Nano Banana**）+ SketchUp 定稿机位底图 | 与原 SKP 机位底图逐项比对体量/门窗/透视，严禁改形 · [pipeline-handoff.md](skills/agent-creator-mac/references/pipeline-handoff.md#sketchup--渲染图默认原生生图-vs-blender) |
-| SKP → Blender 导入、Metal Cycles 物理渲染、资产与复刻（指定 Blender 时） | [blender_render.py](skills/agent-creator-mac/scripts/blender_render.py) + `blender-core` / `blender-workbench` | [blender-asset-qa](skills/agent-creator-mac/blender-skills/blender-asset-qa/SKILL.md) · [interchange-qa](skills/agent-creator-mac/blender-skills/blender-interchange-qa/SKILL.md) |
-| 十大建筑分析图（区位/基地/场地/交通/理念/体块/功能/流线/日照/通风采光） | CAD 底图 + SketchUp 固定相机/阴影序列 + Blender / PS | [SKILL.md#建筑分析图制作规范](skills/agent-creator-mac/SKILL.md#建筑分析图制作规范) |
+| 建筑与室内效果图 | 单张氛围探索可用图生图。多视角、材质迭代或精确光影可直接用三维渲染 | 定稿逐张核对几何和机位 · [渲染路线](skills/agent-creator-mac/references/pipeline-handoff.md#渲染路线) |
+| SKP → Blender 导入、渲染与复刻 | [blender_render.py](skills/agent-creator-mac/scripts/blender_render.py) 和 Blender MCP | [渲染指南](skills/agent-creator-mac/references/blender-render.md) · [资产核验](skills/agent-creator-mac/blender-skills/blender-asset-qa/SKILL.md) |
+| 建筑分析图 | 依据勘测资料、批准图模和项目条件按需表达 | [建筑分析图制作规范](skills/agent-creator-mac/references/pipeline-handoff.md#建筑分析图制作规范) |
 | 建筑方案汇报 PPTX、保版局改、带水印客户 PDF | `architecture-ppt-design` 子技能 | [architecture-ppt-design/SKILL.md](skills/agent-creator-mac/architecture-ppt-design/SKILL.md) |
 | 建筑/室内竞赛与汇报展板（分层 PSD） | `photoshop`（原生 Rust `photoshop-mcp-rs` + `photoshop_audit_psd`） | `photoshop_audit_psd` / `ac-tools psd-audit` / [psd_audit.py](skills/agent-creator-mac/scripts/psd_audit.py) `--expected-text` 清零 `FAIL` |
 | 跨软件全链路交付（CAD → SU → Blender → 展板/PPT） | 统一核对单位、控制点间距、大坐标归零与版本 SHA-256 | [pipeline-handoff.md](skills/agent-creator-mac/references/pipeline-handoff.md) · [delivery-review.md](skills/agent-creator-mac/references/delivery-review.md) |
@@ -157,16 +157,22 @@ node --test feedback.test.mjs
 
 ---
 
+### 如何判断结果是否完整
+
+- CAD 查询与预览分别检查 `incomplete` 和 `warnings`。若触及安全上限，按受影响块分区核实或用 `drawing_run`、原生 CAD 补查。
+- SketchUp 检索按 `next_cursor` 续查，参见[分页和深层导出](skills/agent-creator-mac/references/sketchup-mcp.md#大模型检索与导出)。
+- PSD 默认把 3 个组、8 个非组图层作为提示值。明确要求该下限时使用 `--strict-structure` 或 MCP 的 `strict_structure: true`。正式展板仍需独立文字清单和逐板重开，见[终稿复核](skills/agent-creator-mac/references/photoshop-mcp.md#终稿复核)。
+
 ## 典型使用示例
 
 1. **大型 SketchUp 建筑改版与多视角审核**
    > 用 `agent-creator-mac` 检查当前 SketchUp 模型的结构树与“星空顶”相关场景，定位吊顶构件后调整材质并开启日照，用 `capture_views` 一次拍出 4 个对比视角，跑 `check_model` 和 `skp_audit.py` 后另存 SKP 2021 兼容版。
-2. **SketchUp 定稿机位 → 原生生图渲染（默认） / Blender 渲染（指定时）**
-   > 未指定 Blender 时，用 `agent-creator-mac` 从 SketchUp `capture_views` 导出定稿机位底图，直接调用当前客户端原生生图能力（如 Antigravity 的 Nano Banana）渲染效果图并核对几何一致性；明确指定 Blender 时，调用 `export_for_render` 导出 OBJ、相机与 `_sun.json`，用 `blender_render.py` 启用 Apple Silicon Metal GPU 对齐日光出图。
+2. **同一方案的多视角渲染**
+   > 从定稿 SKP 出五张不同视角的效果图，后续还要换两轮立面材料。保持模型几何、相机和光照一致，选择便于重复出图的方法。
 3. **AutoCAD 国标施工图绘制与原生出图**
    > 用 `agent-creator-mac` 通过原生桌面桥接在 AutoCAD 新建公制空白图，按 GB/T 规范绘制双视图与剖视后壁轮廓，保存 DWG、打印黑白 PDF 并完成 L1–L4 校验。
-4. **竞赛展板分层 PSD 逐区排版**
-   > 用 `agent-creator-mac` 用 Photoshop MCP 逐区排布 A1 展板，每完成一个区域看回图与 1:1 局部裁图并修偏差，最终交付可编辑分层 PSD 并通过 `psd_audit.py` 校验。
+4. **已定稿模板的展板修订**
+   > 用 `agent-creator-mac` 统一三张展板的图例字号。先在副本验证样板，再批量调整，逐板检查断行和遮挡。其他位置保持不变，交付可编辑分层 PSD 并通过文字清单复核。
 
 ---
 
@@ -178,7 +184,7 @@ agent-creator-mac/
 ├── README.md
 ├── LICENSE                                  # MIT
 ├── skills/agent-creator-mac/
-│   ├── SKILL.md                             # 主入口：路线路由、开工检查、分析图规范、验收与汇报
+│   ├── SKILL.md                             # 主入口：任务范围、工具选择、验收与汇报
 │   ├── agents/openai.yaml                   # 客户端元数据与默认提示
 │   ├── rust/
 │   │   ├── build_all.sh                     # 一键编译并安装全部 4 个原生 Rust 二进制到 ~/.local/bin

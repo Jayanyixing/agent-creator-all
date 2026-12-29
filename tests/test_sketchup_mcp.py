@@ -112,7 +112,7 @@ def _make_synthetic_skp(
         tmp_zip.unlink(missing_ok=True)
 
 
-def _build_scene_and_section_fixture(skp_path: Path) -> dict:
+def _build_scene_and_section_fixture(skp_path: Path, *, nesting: int = 0, copies: int = 1) -> dict:
     """Create a real .skp using SketchUpAPI.framework with:
     - A layer 'DefHiddenTag' whose default scene behavior is Hidden and current visibility is False.
     - A box (6 faces, 12 edges) inside a component placed on 'DefHiddenTag'.
@@ -186,6 +186,20 @@ def _build_scene_and_section_fixture(skp_path: Path) -> dict:
         cdef = ctypes.c_void_p(defs[0])
         d_ents = ctypes.c_void_p(0)
         lib.SUComponentDefinitionGetEntities(cdef, ctypes.byref(d_ents))
+
+        # Optional shared definitions exercise deep or very wide instance trees
+        # without creating hundreds of thousands of physical SDK objects.
+        for level in range(nesting):
+            child = ctypes.c_void_p()
+            assert lib.SUComponentDefinitionCreate(ctypes.byref(child)) == 0
+            assert lib.SUComponentDefinitionSetName(child, f"Child{level}".encode()) == 0
+            assert lib.SUModelAddComponentDefinitions(model, 1, ctypes.byref(child)) == 0
+            for _ in range(copies):
+                nested = ctypes.c_void_p()
+                assert lib.SUComponentDefinitionCreateInstance(child, ctypes.byref(nested)) == 0
+                assert lib.SUEntitiesAddInstance(d_ents, nested, None) == 0
+            d_ents = ctypes.c_void_p()
+            assert lib.SUComponentDefinitionGetEntities(child, ctypes.byref(d_ents)) == 0
 
         quad = (SUPoint3D * 4)(
             SUPoint3D(0.0, 0.0, 0.0),
@@ -583,6 +597,10 @@ class SketchUpRustMCPTest(unittest.TestCase):
             tools = by_id[2]["result"]["tools"]
             names = [t["name"] for t in tools]
             self.assertIn("skp_headless_extract_thumbnail", names)
+            props = next(t for t in tools if t["name"] == "skp_headless_find")["inputSchema"]["properties"]
+            self.assertEqual(props["max_scan"]["maximum"], 200_000)
+            self.assertEqual(props["cursor"]["type"], "string")
+            self.assertEqual(props["max_depth"]["maximum"], 128)
             info_tool = next(t for t in tools if t["name"] == "skp_headless_info")
             self.assertNotIn("extract_thumbnail", info_tool["inputSchema"]["properties"])
 
@@ -593,6 +611,92 @@ class SketchUpRustMCPTest(unittest.TestCase):
 
             self.assertFalse(by_id[7]["result"].get("isError", False), by_id[7])
             self.assertTrue(out_ok.is_file() and out_ok.read_bytes().startswith(b"\x89PNG"))
+
+    def _cli_json(self, *args, status=0):
+        proc = subprocess.run([str(self.bin_path), *args], capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, status, proc.stdout + proc.stderr)
+        return json.loads(proc.stdout)
+
+    @unittest.skipUnless(SKETCHUP_FW is not None, "requires SketchUpAPI.framework on macOS")
+    def test_find_pages_and_depth_across_mcp_and_cli(self):
+        with tempfile.TemporaryDirectory() as temp:
+            skp = Path(temp) / "pages.skp"
+            _build_scene_and_section_fixture(skp, nesting=2, copies=2)
+            args = ("find", skp, "--type", "Edge")
+            whole = self._cli_json(*args)
+            self.assertEqual(whole["returned"], 4 * 4 + 10)
+            export = self._cli_json("export-obj", skp, "--scene", "ShowInScene", "--folder", Path(temp) / "copies")
+            self.assertEqual(export["faces_exported"], 4)  # shared definitions are not cycles
+            first = self._cli_json(*args, "--max-scan", "1")
+            self.assertEqual(first["returned"], 0)
+            self.assertEqual(first["truncation_reasons"], ["max_scan"])
+            cursor = first["next_cursor"]
+            items = []
+            scanned = first["scanned"]
+            env = dict(os.environ, SKETCHUP_MCP_UPSTREAM=str(Path(temp) / "missing.mjs"))
+            with _McpSession(self.bin_path, env=env, timeout=30) as sess:
+                sess.request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+                for i in range(2, 20):
+                    res = sess.request({
+                        "jsonrpc": "2.0", "id": i, "method": "tools/call",
+                        "params": {"name": "skp_headless_find", "arguments": {
+                            "path": str(skp), "type": "Edge", "limit": 2, "max_scan": 6, "cursor": cursor,
+                        }},
+                    })["result"]
+                    self.assertFalse(res.get("isError"), res)
+                    page = json.loads(res["content"][0]["text"])
+                    scanned += page["scanned"]
+                    items.extend(page["items"])
+                    cursor = page["next_cursor"]
+                    if cursor is None:
+                        self.assertFalse(page["truncated"])
+                        break
+                    self.assertIn("limit", page["truncation_reasons"])
+            self.assertIsNone(cursor)
+            self.assertEqual(scanned, whole["scanned"])
+            self.assertEqual(items, whole["items"])
+            shallow = self._cli_json(*args, "--max-depth", "1", "--limit", "5")
+            self.assertEqual(shallow["truncation_reasons"], ["limit", "max_depth"])
+            final = self._cli_json(*args, "--max-depth", "1", "--cursor", shallow["next_cursor"])
+            self.assertIsNone(final["next_cursor"])
+            self.assertEqual(final["truncation_reasons"], ["max_depth"])
+            self.assertTrue(final["truncated"])
+            for token in ("bad", shallow["next_cursor"]):
+                self.assertIn("cursor", self._cli_json(*args, "--cursor", token, status=2)["error"])
+            skp.touch()
+            self.assertIn("cursor", self._cli_json(*args, "--cursor", first["next_cursor"], status=2)["error"])
+
+    @unittest.skipUnless(SKETCHUP_FW is not None, "requires SketchUpAPI.framework on macOS")
+    def test_find_resume_after_200k_nonmatches(self):
+        with tempfile.TemporaryDirectory() as temp:
+            skp = Path(temp) / "large.skp"
+            _build_scene_and_section_fixture(skp, nesting=16, copies=2)
+            args = ("find", skp, "--type", "Edge", "--tag", "^EdgeTag$", "--max-depth", "18")
+            first = self._cli_json(*args)
+            self.assertEqual(first["scanned"], 200_000)
+            self.assertEqual(first["returned"], 0)
+            self.assertEqual(first["truncation_reasons"], ["max_scan"])
+            second = self._cli_json(*args, "--cursor", first["next_cursor"])
+            self.assertEqual(second["returned"], 10)
+            self.assertFalse(second["truncated"])
+            self.assertEqual(first["scanned"] + second["scanned"], 2**17 - 1 + 4 * 2**16 + 10)
+
+    @unittest.skipUnless(SKETCHUP_FW is not None, "requires SketchUpAPI.framework on macOS")
+    def test_deep_obj_and_failed_export_keeps_previous_files(self):
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp) / "out"
+            skp = Path(temp) / "deep.skp"
+            _build_scene_and_section_fixture(skp, nesting=126)
+            find = self._cli_json("find", skp, "--type", "Face", "--max-depth", "128")
+            self.assertEqual(find["returned"], 1)
+            self.assertFalse(find["truncated"])
+            args = ("export-obj", skp, "--scene", "ShowInScene", "--folder", out, "--overwrite")
+            self.assertEqual(self._cli_json(*args)["faces_exported"], 1)
+            self.assertEqual((out / "deep.obj").read_text().count("\nf "), 2)
+            before = {p.name: p.read_bytes() for p in out.iterdir() if p.is_file()}
+            _build_scene_and_section_fixture(skp, nesting=128)
+            self.assertIn("128", self._cli_json(*args, status=2)["error"])
+            self.assertEqual(before, {p.name: p.read_bytes() for p in out.iterdir() if p.is_file()})
 
     @unittest.skipUnless(SKETCHUP_FW is not None, "requires SketchUpAPI.framework on macOS")
     def test_p1_p2_real_c_api_scene_visibility_export_overwrite_edges_section_and_save(self):

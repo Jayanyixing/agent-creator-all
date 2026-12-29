@@ -2789,6 +2789,38 @@ pub fn headless_hierarchy(
 
 // ---- Tool 5: skp_headless_find ----
 
+pub const MAX_NESTING: usize = 128;
+pub const MAX_SCAN: usize = 200_000;
+
+// Store the next DFS position as sibling indices (leaf first). Bind it to the
+// same model and query across processes, without storing SDK handles or paths.
+fn encode_find_cursor(query: &str, depth_limited: bool, position: &[usize]) -> String {
+    let body = hex::encode(json!([depth_limited, position]).to_string());
+    let checksum = Sha256::digest(format!("{query}:{body}"));
+    format!("{}.{body}", hex::encode(checksum))
+}
+
+fn decode_find_cursor(
+    query: &str,
+    token: &str,
+    depth: usize,
+) -> Result<(bool, Vec<usize>), String> {
+    let invalid = "Invalid cursor or changed model, filters or max_depth. Restart the search.";
+    let (_, body) = token
+        .split_once('.')
+        .filter(|_| token.len() <= 8192)
+        .ok_or(invalid)?;
+    let (limited, position): (bool, Vec<usize>) =
+        serde_json::from_slice(&hex::decode(body).map_err(|_| invalid)?).map_err(|_| invalid)?;
+    if position.is_empty()
+        || position.len() > depth
+        || encode_find_cursor(query, limited, &position) != token
+    {
+        return Err(invalid.into());
+    }
+    Ok((limited, position))
+}
+
 struct FindCtx<'a> {
     api: &'a SketchUpApi,
     default_layer: SULayerRef,
@@ -2802,8 +2834,49 @@ struct FindCtx<'a> {
     limit: usize,
     max_scan: usize,
     scanned: usize,
-    truncated: bool,
+    resume: Vec<usize>,
+    next: Vec<usize>,
+    depth_limited: bool,
     items: Vec<Value>,
+}
+
+impl FindCtx<'_> {
+    // Stop before the first unvisited node, never immediately after a match.
+    fn visit(&mut self, index: usize) -> bool {
+        if self.items.len() >= self.limit || self.scanned >= self.max_scan {
+            self.next.push(index);
+            return false;
+        }
+        self.scanned += 1;
+        true
+    }
+
+    // Ignore empty branches and leaf kinds outside this search. If the SDK
+    // can't count children, conservatively report the incomplete traversal.
+    fn check_depth_limit(&mut self, ents: SUEntitiesRef) {
+        if self.depth_limited {
+            return;
+        }
+        let api = self.api;
+        let mut n = 0;
+        unsafe {
+            self.depth_limited = (api.SUEntitiesGetNumGroups)(ents, &mut n) != SU_ERROR_NONE
+                || n > 0
+                || (api.SUEntitiesGetNumInstances)(ents, &mut n) != SU_ERROR_NONE
+                || n > 0
+                || match self.want_type.as_deref() {
+                    Some("Edge") => {
+                        (api.SUEntitiesGetNumEdges)(ents, false, &mut n) != SU_ERROR_NONE
+                    }
+                    Some("Face") => (api.SUEntitiesGetNumFaces)(ents, &mut n) != SU_ERROR_NONE,
+                    None | Some("SectionPlane") => {
+                        (api.SUEntitiesGetNumSectionPlanes)(ents, &mut n) != SU_ERROR_NONE
+                    }
+                    _ => false,
+                }
+                || n > 0;
+        }
+    }
 }
 
 fn find_walk(
@@ -2811,11 +2884,11 @@ fn find_walk(
     ents: SUEntitiesRef,
     parent_tr: &SUTransformation,
     path_segs: &mut Vec<String>,
-    depth: usize,
 ) {
-    if ctx.truncated {
-        return;
-    }
+    // Child order is groups, instances, then exactly one selected leaf kind.
+    // Reconstruct only the ancestors leading to the cursor, skipping siblings.
+    let depth = path_segs.len() + 1;
+    let start = ctx.resume.pop().unwrap_or_default();
     let api = ctx.api;
     let match_group = matches!(ctx.want_type.as_deref(), None | Some("Group"));
     let match_inst = matches!(ctx.want_type.as_deref(), None | Some("ComponentInstance"));
@@ -2825,8 +2898,9 @@ fn find_walk(
 
     // Groups
     let groups = get_entities_groups(api, ents);
-    for g in &groups {
-        if ctx.truncated {
+    for (index, g) in groups.iter().enumerate().skip(start) {
+        let replay = !ctx.resume.is_empty();
+        if !replay && !ctx.visit(index) {
             return;
         }
         unsafe {
@@ -2840,12 +2914,7 @@ fn find_walk(
             let mut sub_ents = SUEntitiesRef::null();
             let _ = (api.SUGroupGetEntities)(*g, &mut sub_ents);
 
-            if match_group {
-                ctx.scanned += 1;
-                if ctx.scanned > ctx.max_scan {
-                    ctx.truncated = true;
-                    return;
-                }
+            if match_group && !replay {
                 let mut hidden = false;
                 let _ = (api.SUDrawingElementGetHidden)(de, &mut hidden);
                 let mut layer = SULayerRef::null();
@@ -2898,10 +2967,6 @@ fn find_walk(
                         "path": path_segs.join(" / "),
                         "bounds_mm": wbb.as_ref().map(bbox_mm_json)
                     }));
-                    if ctx.items.len() >= ctx.limit {
-                        ctx.truncated = true;
-                        return;
-                    }
                 }
             }
 
@@ -2912,16 +2977,28 @@ fn find_walk(
                     name
                 };
                 path_segs.push(seg);
-                find_walk(ctx, sub_ents, &world_tr, path_segs, depth + 1);
+                find_walk(ctx, sub_ents, &world_tr, path_segs);
                 path_segs.pop();
+                if !ctx.next.is_empty() {
+                    ctx.next.push(index);
+                    return;
+                }
+            } else if sub_ents.is_valid() {
+                ctx.check_depth_limit(sub_ents);
             }
         }
     }
 
     // ComponentInstances
     let insts = get_entities_instances(api, ents);
-    for inst in &insts {
-        if ctx.truncated {
+    for (i, inst) in insts
+        .iter()
+        .enumerate()
+        .skip(start.saturating_sub(groups.len()))
+    {
+        let index = groups.len() + i;
+        let replay = !ctx.resume.is_empty();
+        if !replay && !ctx.visit(index) {
             return;
         }
         unsafe {
@@ -2944,12 +3021,7 @@ fn find_walk(
                 let _ = (api.SUComponentDefinitionGetEntities)(def, &mut sub_ents);
             }
 
-            if match_inst {
-                ctx.scanned += 1;
-                if ctx.scanned > ctx.max_scan {
-                    ctx.truncated = true;
-                    return;
-                }
+            if match_inst && !replay {
                 let mut hidden = false;
                 let _ = (api.SUDrawingElementGetHidden)(de, &mut hidden);
                 let mut layer = SULayerRef::null();
@@ -3010,10 +3082,6 @@ fn find_walk(
                         "path": path_segs.join(" / "),
                         "bounds_mm": wbb.as_ref().map(bbox_mm_json)
                     }));
-                    if ctx.items.len() >= ctx.limit {
-                        ctx.truncated = true;
-                        return;
-                    }
                 }
             }
 
@@ -3026,21 +3094,28 @@ fn find_walk(
                     format!("[ComponentInstance#{id}]")
                 };
                 path_segs.push(seg);
-                find_walk(ctx, sub_ents, &world_tr, path_segs, depth + 1);
+                find_walk(ctx, sub_ents, &world_tr, path_segs);
                 path_segs.pop();
+                if !ctx.next.is_empty() {
+                    ctx.next.push(index);
+                    return;
+                }
+            } else if sub_ents.is_valid() {
+                ctx.check_depth_limit(sub_ents);
             }
         }
     }
 
+    let offset = groups.len() + insts.len();
+    let skip = start.saturating_sub(offset);
     // SectionPlanes (with exact 3D plane-AABB spatial intersection)
     if scan_sections {
-        for sp in get_entities_section_planes(api, ents) {
-            if ctx.truncated {
-                return;
-            }
-            ctx.scanned += 1;
-            if ctx.scanned > ctx.max_scan {
-                ctx.truncated = true;
+        for (i, sp) in get_entities_section_planes(api, ents)
+            .into_iter()
+            .enumerate()
+            .skip(skip)
+        {
+            if !ctx.visit(offset + i) {
                 return;
             }
             unsafe {
@@ -3104,10 +3179,6 @@ fn find_walk(
                         row["plane_normal"] = vec_round(wn, 5);
                     }
                     ctx.items.push(row);
-                    if ctx.items.len() >= ctx.limit {
-                        ctx.truncated = true;
-                        return;
-                    }
                 }
             }
         }
@@ -3115,13 +3186,12 @@ fn find_walk(
 
     // Faces (only when explicitly requested)
     if scan_faces {
-        for f in get_entities_faces(api, ents) {
-            if ctx.truncated {
-                return;
-            }
-            ctx.scanned += 1;
-            if ctx.scanned > ctx.max_scan {
-                ctx.truncated = true;
+        for (i, f) in get_entities_faces(api, ents)
+            .into_iter()
+            .enumerate()
+            .skip(skip)
+        {
+            if !ctx.visit(offset + i) {
                 return;
             }
             unsafe {
@@ -3172,10 +3242,6 @@ fn find_walk(
                         "path": path_segs.join(" / "),
                         "bounds_mm": wbb.as_ref().map(bbox_mm_json)
                     }));
-                    if ctx.items.len() >= ctx.limit {
-                        ctx.truncated = true;
-                        return;
-                    }
                 }
             }
         }
@@ -3183,13 +3249,12 @@ fn find_walk(
 
     // Edges (only when explicitly requested)
     if scan_edges {
-        for ed in get_entities_edges(api, ents) {
-            if ctx.truncated {
-                return;
-            }
-            ctx.scanned += 1;
-            if ctx.scanned > ctx.max_scan {
-                ctx.truncated = true;
+        for (i, ed) in get_entities_edges(api, ents)
+            .into_iter()
+            .enumerate()
+            .skip(skip)
+        {
+            if !ctx.visit(offset + i) {
                 return;
             }
             unsafe {
@@ -3240,10 +3305,6 @@ fn find_walk(
                         "path": path_segs.join(" / "),
                         "bounds_mm": wbb.as_ref().map(bbox_mm_json)
                     }));
-                    if ctx.items.len() >= ctx.limit {
-                        ctx.truncated = true;
-                        return;
-                    }
                 }
             }
         }
@@ -3261,14 +3322,43 @@ pub fn headless_find(
     within_bounds_mm: Option<[f64; 6]>,
     max_depth: usize,
     limit: usize,
+    max_scan: usize,
+    cursor: Option<&str>,
 ) -> Result<Value, String> {
     let t0 = Instant::now();
+    if !(1..=MAX_SCAN).contains(&max_scan) {
+        return Err(format!("max_scan must be between 1 and {MAX_SCAN}"));
+    }
+    if !(1..=MAX_NESTING).contains(&max_depth) {
+        return Err(format!("max_depth must be between 1 and {MAX_NESTING}"));
+    }
     let name_re = compile_nfc_regex(name)?;
     let tag_re = compile_nfc_regex(tag)?;
     let def_re = compile_nfc_regex(definition)?;
 
+    let identity = FileIdentity::from_path(path)?;
+    let filters = json!([
+        name,
+        tag,
+        definition,
+        entity_type,
+        hidden,
+        within_bounds_mm,
+        max_depth
+    ]);
+    let query = format!("find-v1:{identity:?}:{filters}");
+    let (depth_limited, resume) = cursor
+        .map(|token| decode_find_cursor(&query, token, max_depth))
+        .transpose()?
+        .unwrap_or_default();
+    let lookup = CacheLookup {
+        expected_identity: Some(&identity),
+        required_sha256: None,
+        force_fresh: false,
+        allow_cache_store: true,
+    };
     let api = SketchUpApi::global()?;
-    api.with_cached_model(path, |model, _load_status, cache_hit| {
+    api.with_cached_model_verified(path, lookup, |model, _load_status, cache_hit| {
         let mut default_layer = SULayerRef::null();
         let mut root_ents = SUEntitiesRef::null();
         unsafe {
@@ -3285,23 +3375,37 @@ pub fn headless_find(
             want_type: entity_type.map(String::from),
             want_hidden: hidden,
             within_mm: within_bounds_mm,
-            max_depth: max_depth.clamp(1, 20),
+            max_depth,
             limit: limit.clamp(1, 500),
-            max_scan: 200_000,
+            max_scan,
             scanned: 0,
-            truncated: false,
+            depth_limited,
+            resume,
+            next: Vec::new(),
             items: Vec::new(),
         };
 
-        let mut segs = Vec::new();
-        if root_ents.is_valid() {
-            find_walk(
-                &mut ctx,
-                root_ents,
-                &SUTransformation::identity(),
-                &mut segs,
-                1,
-            );
+        if !root_ents.is_valid() {
+            return Err("Cannot read model entities".into());
+        }
+        find_walk(
+            &mut ctx,
+            root_ents,
+            &SUTransformation::identity(),
+            &mut Vec::new(),
+        );
+        let mut reasons = Vec::new();
+        let next_cursor = (!ctx.next.is_empty()).then(|| {
+            if ctx.items.len() == ctx.limit {
+                reasons.push("limit");
+            }
+            if ctx.scanned == ctx.max_scan {
+                reasons.push("max_scan");
+            }
+            encode_find_cursor(&query, ctx.depth_limited, &ctx.next)
+        });
+        if ctx.depth_limited {
+            reasons.push("max_depth");
         }
 
         Ok(json!({
@@ -3310,10 +3414,13 @@ pub fn headless_find(
             "cache_hit": cache_hit,
             "returned": ctx.items.len(),
             "scanned": ctx.scanned,
-            "truncated": ctx.truncated,
+            "truncated": !reasons.is_empty(),
+            "truncation_reasons": reasons,
+            "next_cursor": next_cursor,
             "items": ctx.items
         }))
     })
+    .map_err(CacheLoadError::into_string)
 }
 
 // ---- Tool 6: skp_headless_export_obj (staged + atomic conflict check) ----
@@ -3345,6 +3452,37 @@ fn sanitize_ident(s: &str, fallback: &str) -> String {
     }
 }
 
+// Track only the current instance path. Siblings can share a definition.
+fn check_obj_branch(
+    ancestors: &[SUEntitiesRef],
+    ents: SUEntitiesRef,
+    group_label: &str,
+) -> Result<(), String> {
+    if ancestors.len() > MAX_NESTING {
+        return Err(format!(
+            "OBJ nesting exceeds {MAX_NESTING} levels at '{group_label}'; export cancelled"
+        ));
+    }
+    if ancestors.contains(&ents) {
+        return Err(format!(
+            "OBJ traversal cycle at '{group_label}'; export cancelled"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn obj_rejects_cycles_on_the_active_path() {
+    let root = SUEntitiesRef::null();
+    let child = SUEntitiesRef {
+        ptr: std::ptr::dangling_mut(),
+    };
+    assert!(check_obj_branch(&[root], child, "child").is_ok());
+    assert!(check_obj_branch(&[root, child], root, "loop")
+        .unwrap_err()
+        .contains("cycle"));
+}
+
 struct ObjExportCtx<'a> {
     api: &'a SketchUpApi,
     default_layer: SULayerRef,
@@ -3361,6 +3499,7 @@ struct ObjExportCtx<'a> {
     current_mtl: String,
     current_group: String,
     lights: Vec<Value>,
+    ancestors: Vec<SUEntitiesRef>,
 }
 
 impl ObjExportCtx<'_> {
@@ -3737,11 +3876,10 @@ impl ObjExportCtx<'_> {
         world_tr: &SUTransformation,
         inherited_mat: Option<SUMaterialRef>,
         group_label: &str,
-        depth: usize,
     ) -> Result<(), String> {
-        if depth > 32 {
-            return Ok(());
-        }
+        let depth = self.ancestors.len();
+        check_obj_branch(&self.ancestors, ents, group_label)?;
+        self.ancestors.push(ents);
         let api = self.api;
         for f in get_entities_faces(api, ents) {
             self.emit_face(f, world_tr, inherited_mat, group_label, depth)?;
@@ -3786,7 +3924,7 @@ impl ObjExportCtx<'_> {
                     } else {
                         group_label.to_string()
                     };
-                    self.walk_entities(sub_ents, &child_tr, child_mat, &lbl, depth + 1)?;
+                    self.walk_entities(sub_ents, &child_tr, child_mat, &lbl)?;
                 }
             }
         }
@@ -3837,11 +3975,12 @@ impl ObjExportCtx<'_> {
                         } else {
                             group_label.to_string()
                         };
-                        self.walk_entities(sub_ents, &child_tr, child_mat, &lbl, depth + 1)?;
+                        self.walk_entities(sub_ents, &child_tr, child_mat, &lbl)?;
                     }
                 }
             }
         }
+        self.ancestors.pop();
         Ok(())
     }
 }
@@ -4118,13 +4257,15 @@ pub fn headless_export_obj(
             current_mtl: String::new(),
             current_group: String::new(),
             lights: Vec::new(),
+            ancestors: Vec::new(),
         };
 
         let mut root_ents = SUEntitiesRef::null();
         let _ = (api.SUModelGetEntities)(model, &mut root_ents);
-        if root_ents.is_valid() {
-            ctx.walk_entities(root_ents, &SUTransformation::identity(), None, "Model", 0)?;
+        if !root_ents.is_valid() {
+            return Err("Cannot read model entities for OBJ export".into());
         }
+        ctx.walk_entities(root_ents, &SUTransformation::identity(), None, "Model")?;
         ctx.obj_out
             .flush()
             .map_err(|e| format!("OBJ flush error: {e}"))?;

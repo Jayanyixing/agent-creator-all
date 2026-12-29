@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -40,7 +41,8 @@ class PsdAuditTest(unittest.TestCase):
 
     def audit(self, path):
         result = subprocess.run([sys.executable, str(CLI), "--json", str(path)],
-                                capture_output=True, text=True)
+                                capture_output=True, text=True,
+                                env={**os.environ, "AC_TOOLS_DISABLE": "1"})
         return result.returncode, json.loads(result.stdout)
 
     def test_flattened_psd_fails(self):
@@ -78,7 +80,7 @@ class PsdAuditTest(unittest.TestCase):
         })
         return path, PSDImage.open(path)
 
-    def run_with_text(self, path, psd, text_by_layer, checklist=None):
+    def run_with_text(self, path, psd, text_by_layer, checklist=None, *, strict_structure=False):
         """Stub text extraction only; exercise real PSD hierarchy and CLI parsing."""
         from psd_tools.api.layers import PixelLayer
 
@@ -94,6 +96,8 @@ class PsdAuditTest(unittest.TestCase):
         args = [str(CLI), "--json", str(path)]
         if checklist is not None:
             args.extend(["--expected-text", str(checklist)])
+        if strict_structure:
+            args.append("--strict-structure")
         stdout, stderr = io.StringIO(), io.StringIO()
         with ExitStack() as stack:
             stack.enter_context(patch.object(module.PSDImage, "open", return_value=psd))
@@ -112,6 +116,53 @@ class PsdAuditTest(unittest.TestCase):
         path = self.root / "文字清单.txt"
         path.write_text(text, encoding="utf-8-sig")
         return path
+
+    def test_simplified_structure_and_project_names(self):
+        from psd_tools import PSDImage
+
+        path = self.build("简洁展板.psd", {"标题与图纸": ["AI 实训室", "Firefly Garden"]})
+        psd = PSDImage.open(path)
+        checklist = self.checklist("入口大厅")
+        texts = {"AI 实训室": "入口大厅"}
+        code, report, _ = self.run_with_text(path, psd, texts, checklist)
+        self.assertEqual(code, 0, report)
+        self.assertTrue(any("图层组数量偏少" in m for m in report["warn"]))
+        self.assertTrue(any("图层数量偏少" in m for m in report["warn"]))
+        self.assertTrue(any("AI 实训室" in m and "Firefly Garden" in m for m in report["warn"]))
+        code, report, _ = self.run_with_text(path, psd, texts, checklist, strict_structure=True)
+        self.assertEqual(code, 1)
+        self.assertTrue(any("图层组数量偏少" in m for m in report["fail"]))
+        self.assertTrue(any("图层数量偏少" in m for m in report["fail"]))
+
+    def test_structure_failures_even_without_strict_mode(self):
+        from psd_tools import PSDImage
+
+        checklist = self.checklist("入口大厅")
+        texts = {"标题": "入口大厅"}
+        for groups, message in (
+            ({"内容": ["标题"]}, "独立图层不足"),
+            ({"空组": []}, "没有真实图层组"),
+            ({"内容": ["标题", "Generative Fill 2"]}, "残留生成式软件默认命名"),
+        ):
+            with self.subTest(groups=groups):
+                path = self.build("异常展板.psd", groups)
+                psd = PSDImage.open(path)
+                code, report, _ = self.run_with_text(path, psd, texts, checklist)
+                self.assertEqual(code, 1)
+                self.assertTrue(any(message in m for m in report["fail"]), report)
+        path = self.build("模板预留.psd", {"内容": ["标题", "图纸"], "预留": []})
+        code, report, _ = self.run_with_text(path, PSDImage.open(path), texts, checklist)
+        self.assertEqual(code, 0, report)
+        self.assertTrue(any("空图层组" in m for m in report["warn"]))
+        path = self.build("无组展板.psd", {"内容": ["标题", "图纸"]})
+        psd = PSDImage.open(path)
+        group = psd[0]
+        for layer in list(group):
+            psd.append(layer)
+        psd.remove(group)
+        code, report, _ = self.run_with_text(path, psd, texts, checklist)
+        self.assertEqual(code, 1)
+        self.assertTrue(any("没有真实图层组" in m for m in report["fail"]))
 
     def test_visible_text_covers_multiline_checklist_and_repeats(self):
         path, psd = self.open_board()
@@ -155,6 +206,17 @@ class PsdAuditTest(unittest.TestCase):
                 self.assertTrue(any("'入口大厅' 缺 1 处" in m for m in report["fail"]))
                 self.assertTrue(any("标题区/主标题" in m and "已隐藏或透明度为零" in m
                                     for m in report["warn"]))
+
+    def test_off_canvas_text_cannot_cover_checklist(self):
+        path, psd = self.open_board()
+        title = psd[1][0]
+        title.left = psd.width
+        code, report, _ = self.run_with_text(
+            path, psd, {"主标题": "入口大厅"}, self.checklist("入口大厅"),
+        )
+        self.assertEqual(code, 1)
+        self.assertTrue(any("画布外文字图层" in m and "主标题" in m for m in report["warn"]))
+        self.assertTrue(any("'入口大厅' 缺 1 处" in m for m in report["fail"]))
 
     def test_empty_text_layer_cannot_cover_checklist(self):
         path, psd = self.open_board()
@@ -320,10 +382,12 @@ class NativePsdAuditTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
-    def audit(self, path: Path, checklist: Path | None = None):
+    def audit(self, path: Path, checklist: Path | None = None, *, strict_structure=False):
         cmd = [sys.executable, str(CLI), "--json", str(path)]
         if checklist is not None:
             cmd.extend(["--expected-text", str(checklist)])
+        if strict_structure:
+            cmd.append("--strict-structure")
         result = subprocess.run(cmd, capture_output=True, text=True)
         payload = json.loads(result.stdout) if result.stdout.strip() else None
         return result.returncode, payload, result.stderr
@@ -372,6 +436,54 @@ class NativePsdAuditTest(unittest.TestCase):
         code, report, _ = self.audit(path)
         self.assertEqual(code, 1)
         self.assertTrue(any("拼合" in m for m in report["fail"]))
+
+    def test_simplified_structure_and_project_names(self):
+        layers = [
+            {"name": "</Layer group>", "divider": 3, "bounds": (0, 0, 0, 0)},
+            {"name": "AI 实训室", "text": "入口大厅"},
+            {"name": "Firefly Garden"},
+            {"name": "标题与图纸", "divider": 1, "bounds": (0, 0, 0, 0)},
+        ]
+        path = self.root / "简洁展板.psd"
+        path.write_bytes(_build_binary_psd(1, 200, 300, layers))
+        checklist = self.checklist("入口大厅")
+        code, report, _ = self.audit(path, checklist)
+        self.assertEqual(code, 0, report)
+        self.assertTrue(any("图层组数量偏少" in m for m in report["warn"]))
+        self.assertTrue(any("图层数量偏少" in m for m in report["warn"]))
+        self.assertTrue(any("AI 实训室" in m and "Firefly Garden" in m for m in report["warn"]))
+        code, report, _ = self.audit(path, checklist, strict_structure=True)
+        self.assertEqual(code, 1)
+        self.assertTrue(any("图层组数量偏少" in m for m in report["fail"]))
+        self.assertTrue(any("图层数量偏少" in m for m in report["fail"]))
+
+        cases = (
+            (layers[1:3], "没有真实图层组"),
+            ([layers[0], layers[1], layers[3]], "独立图层不足"),
+            ([layers[0], layers[3], *layers[1:3]], "没有真实图层组"),
+            ([layers[0], layers[1], {"name": "Generative Fill 2"}, layers[3]], "残留生成式软件默认命名"),
+        )
+        for case, message in cases:
+            with self.subTest(message=message):
+                path.write_bytes(_build_binary_psd(1, 200, 300, case))
+                code, report, _ = self.audit(path, checklist)
+                self.assertEqual(code, 1)
+                self.assertTrue(any(message in m for m in report["fail"]), report)
+
+    def test_empty_template_group_is_advisory_and_cannot_pad_strict_counts(self):
+        layers = self.board_layers()
+        # Leave the first group's two layers at root. Keep three group records,
+        # but only two with content.
+        layers[1:4] = [layers[3], layers[1], layers[2]]
+        path = self.root / "预留组.psd"
+        path.write_bytes(_build_binary_psd(1, 200, 300, layers))
+        checklist = self.checklist("入口大厅")
+        code, report, _ = self.audit(path, checklist)
+        self.assertEqual(code, 0, report)
+        self.assertTrue(any("空图层组" in m for m in report["warn"]))
+        code, report, _ = self.audit(path, checklist, strict_structure=True)
+        self.assertEqual(code, 1, report)
+        self.assertTrue(any("图层组数量偏少" in m for m in report["fail"]))
 
     def test_valid_psd_and_psb_pass_with_cjk_text_and_repeats(self):
         checklist = self.checklist("入口大厅\n 一层 平面 \n入口大厅\n")

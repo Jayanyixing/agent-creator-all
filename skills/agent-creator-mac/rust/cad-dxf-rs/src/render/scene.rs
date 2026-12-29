@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 
 use crate::dxf::colors::{aci_to_rgb, paper_color, true_color_to_rgb};
+use crate::dxf::expansion::{Expansion, Grid, PREVIEW_WORK};
 use crate::dxf::geom::{
     clean_mtext, decode_dxf_text, ocs_point_to_wcs_2d, tessellate_arc, tessellate_bulge_segment,
     tessellate_circle, tessellate_ellipse, tessellate_spline, Point2, Point3, Transform2D,
@@ -341,7 +342,7 @@ pub fn build_scene(doc: &DxfDocument, layout_name: &str, mono: bool) -> Result<S
         incomplete: false,
         warnings: Vec::new(),
     };
-    let mut visited = Vec::new();
+    let mut expansion = Expansion::new(PREVIEW_WORK);
     let inherited = InheritedProps::default();
     let mut ps_viewports: Vec<&Entity> = Vec::new();
 
@@ -367,8 +368,7 @@ pub fn build_scene(doc: &DxfDocument, layout_name: &str, mono: bool) -> Result<S
                 &inherited,
                 mono,
                 None,
-                &mut visited,
-                0,
+                &mut expansion,
                 &mut target,
             );
         }
@@ -514,8 +514,7 @@ pub fn build_scene(doc: &DxfDocument, layout_name: &str, mono: bool) -> Result<S
                         &inherited,
                         mono,
                         Some(&frozen_set),
-                        &mut visited,
-                        0,
+                        &mut expansion,
                         &mut vp_target,
                     );
                 }
@@ -525,6 +524,10 @@ pub fn build_scene(doc: &DxfDocument, layout_name: &str, mono: bool) -> Result<S
         }
     }
 
+    if !expansion.warnings.is_empty() {
+        scene.incomplete = true;
+        scene.warnings.extend(expansion.warnings);
+    }
     Ok(scene)
 }
 
@@ -591,11 +594,10 @@ fn emit_entity(
     inherited: &InheritedProps,
     mono: bool,
     vp_frozen_layers: Option<&HashSet<String>>,
-    visited: &mut Vec<String>,
-    depth: usize,
+    expansion: &mut Expansion,
     target: &mut PrimTarget<'_>,
 ) {
-    if ent.common.invisible || depth > 16 {
+    if ent.common.invisible {
         return;
     }
 
@@ -1021,72 +1023,63 @@ fn emit_entity(
             row_spacing,
             attribs,
         } => {
-            if let Some(blk) = doc.find_block(block_name) {
-                let key = blk.name.to_ascii_uppercase();
-                if !visited.contains(&key) {
-                    visited.push(key);
-                    let child_inherited = InheritedProps {
-                        block_layer: eff_layer_name.to_string(),
-                        block_rgb: raw_rgb,
-                        block_lw_mm: lw_mm,
-                    };
-                    let cols = (*col_count).clamp(1, 200);
-                    let rows = (*row_count).clamp(1, 200);
-                    let base = Transform2D::translate(-blk.base_point.x, -blk.base_point.y);
-                    let sc = Transform2D::scale(*xscale, *yscale);
-                    let rot = Transform2D::rotate_deg(*rotation_deg);
-                    let z_shift = Point2::new(
-                        z_vec.x * (insert.z - blk.base_point.z * zscale),
-                        z_vec.y * (insert.z - blk.base_point.z * zscale),
-                    );
-                    let child_z_vec = Point2::new(z_vec.x * zscale, z_vec.y * zscale);
-                    for r in 0..rows {
-                        for c in 0..cols {
-                            let gx = (c as f64) * col_spacing;
-                            let gy = (r as f64) * row_spacing;
-                            let grid = Transform2D::translate(gx, gy);
-                            let ins = Transform2D::translate(insert.x, insert.y);
-                            let mut child_tf = ocs_tf
-                                .compose(ins)
-                                .compose(rot)
-                                .compose(grid)
-                                .compose(sc)
-                                .compose(base);
-                            child_tf.tx += z_shift.x;
-                            child_tf.ty += z_shift.y;
-                            for child in &blk.entities {
-                                emit_entity(
-                                    doc,
-                                    child,
-                                    child_tf,
-                                    child_z_vec,
-                                    &child_inherited,
-                                    mono,
-                                    vp_frozen_layers,
-                                    visited,
-                                    depth + 1,
-                                    target,
-                                );
-                            }
+            let blk = doc.find_block(block_name);
+            let children = blk.map_or(&[][..], |b| b.entities.as_slice());
+            if (children.is_empty() && attribs.is_empty()) || !expansion.enter(block_name) {
+                return;
+            }
+            let cols = (*col_count).max(1);
+            let rows = (*row_count).max(1);
+            if !expansion.allow_grid(cols, rows) {
+                expansion.leave();
+                return;
+            }
+            let child_inherited = InheritedProps {
+                block_layer: eff_layer_name.to_string(),
+                block_rgb: raw_rgb,
+                block_lw_mm: lw_mm,
+            };
+            let frame = ocs_tf
+                .compose(Transform2D::translate(insert.x, insert.y))
+                .compose(Transform2D::rotate_deg(*rotation_deg));
+            let grid = Grid::new(frame, *col_spacing, *row_spacing);
+            let base = blk.map_or(Point3::ZERO, |b| b.base_point);
+            let mut first = frame
+                .compose(Transform2D::scale(*xscale, *yscale))
+                .compose(Transform2D::translate(-base.x, -base.y));
+            first.tx += z_vec.x * (insert.z - base.z * zscale);
+            first.ty += z_vec.y * (insert.z - base.z * zscale);
+            let child_z_vec = Point2::new(z_vec.x * zscale, z_vec.y * zscale);
+            'cells: for r in 0..rows {
+                for c in 0..cols {
+                    let d = grid.offset(c, r);
+                    let shift = Transform2D::translate(d.x, d.y);
+                    let tf = shift.compose(first);
+                    // Attached attributes already have parent-space coordinates.
+                    let attrs_tf = shift.compose(xform);
+                    for (child, transform, z, props) in children
+                        .iter()
+                        .map(|e| (e, tf, child_z_vec, &child_inherited))
+                        .chain(attribs.iter().map(|e| (e, attrs_tf, z_vec, inherited)))
+                    {
+                        if !expansion.take(child) {
+                            break 'cells;
                         }
+                        emit_entity(
+                            doc,
+                            child,
+                            transform,
+                            z,
+                            props,
+                            mono,
+                            vp_frozen_layers,
+                            expansion,
+                            target,
+                        );
                     }
-                    visited.pop();
                 }
             }
-            for attr in attribs {
-                emit_entity(
-                    doc,
-                    attr,
-                    xform,
-                    z_vec,
-                    inherited,
-                    mono,
-                    vp_frozen_layers,
-                    visited,
-                    depth + 1,
-                    target,
-                );
-            }
+            expansion.leave();
         }
         EntityKind::Dimension {
             block_name,
@@ -1099,15 +1092,16 @@ fn emit_entity(
         } => {
             if !block_name.is_empty() {
                 if let Some(blk) = doc.find_block(block_name) {
-                    let key = blk.name.to_ascii_uppercase();
-                    if !visited.contains(&key) {
-                        visited.push(key);
+                    if expansion.enter(&blk.name) {
                         let child_inherited = InheritedProps {
                             block_layer: eff_layer_name.to_string(),
                             block_rgb: raw_rgb,
                             block_lw_mm: lw_mm,
                         };
                         for child in &blk.entities {
+                            if !expansion.take(child) {
+                                break;
+                            }
                             emit_entity(
                                 doc,
                                 child,
@@ -1116,14 +1110,13 @@ fn emit_entity(
                                 &child_inherited,
                                 mono,
                                 vp_frozen_layers,
-                                visited,
-                                depth + 1,
+                                expansion,
                                 target,
                             );
                         }
-                        visited.pop();
-                        return;
+                        expansion.leave();
                     }
+                    return;
                 }
             }
             // Fallback geometry when anonymous *D block is absent

@@ -29,6 +29,14 @@ for x, y in [(20, 20), (100, 20), (20, 60), (100, 60)]:
     msp.add_circle((x, y), 5, dxfattribs={"layer": "HOLES"})
 ```
 
+## 不完整结果的复核
+
+查看 `drawing_summary` 与 `drawing_preview` 各自的 `incomplete` 和 `warnings`。即使 `ok=true`，也可能有递归块、深度过大、展开量超限或不支持的视口。不要把部分范围用于定位、缩放或出图，也不要仅凭预览为空判断原图为空。
+
+- 按警告中的块名、父块和布局定位。可用 `drawing_run` 只读查询，或用 ezdxf、AutoCAD 原生回读和分区出图交叉核实。无需先尝试专用工具才能写脚本。
+- 规则阵列的范围可以按首个实例与行列偏移极值计算，预览逐实例展开。复杂阵列核实方向、行列数、间距和末端实例。超大图先缩小范围，避免一次性展开所有实例。
+- 发现循环引用时报告受影响的块，不把缺失部分当作已验收。需要实时读写时见[桌面操作](autocad-operations.md#autocad-桌面操作)。
+
 ## 实时连接 AutoCAD 桌面端（`autocad_live_*`）
 
 - **查状态或拉起**：`autocad_live_status(auto_launch=True)` 可在后台以 `acadiso.dwt` 拉起 AutoCAD 并等待桥接就绪（不抢焦点）。

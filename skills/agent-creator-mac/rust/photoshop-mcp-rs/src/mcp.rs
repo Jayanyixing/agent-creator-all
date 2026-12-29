@@ -16,8 +16,8 @@ use crate::camera::{
 use crate::config::{McpConfig, FULL_VERSION};
 use crate::extendscript::{extract_script_result, json_safe_int, parse_active_id};
 use crate::tools::{
-    audit_psd_tool, decorate_tools, is_visual_name, run_audit_psd, AUDIT_PSD_TOOL, CLOSE_DOC_TOOL,
-    INSPECT_TOOL, SCRIPT_TOOL, SERVER_INSTRUCTIONS,
+    audit_psd_tool, decorate_tools, is_visual_name, run_audit_psd, server_instructions,
+    AUDIT_PSD_TOOL, CLOSE_DOC_TOOL, INSPECT_TOOL, SCRIPT_TOOL,
 };
 use crate::upstream::{UpstreamClient, UpstreamErr};
 
@@ -547,7 +547,7 @@ impl McpServer {
                         "prompts": {},
                         "resources": {}
                     },
-                    "instructions": SERVER_INSTRUCTIONS
+                    "instructions": server_instructions()
                 }))
             }
             "ping" => Ok(json!({})),

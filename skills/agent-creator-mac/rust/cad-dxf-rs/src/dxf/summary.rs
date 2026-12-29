@@ -9,9 +9,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{json, Map, Value};
 
+use crate::dxf::expansion::{Expansion, Grid, EXTENTS_WORK};
 use crate::dxf::geom::{
-    ocs_point_to_wcs_2d, tessellate_arc, tessellate_bulge_segment, tessellate_circle,
-    tessellate_ellipse, tessellate_spline, Point2, Transform2D,
+    ocs_point_to_wcs_2d, tessellate_arc, tessellate_bulge_segment, tessellate_ellipse,
+    tessellate_spline, Point2, Transform2D,
 };
 use crate::dxf::model::{
     unit_name, DxfDocument, DxfLoadError, Entity, EntityKind, HatchBoundary, HatchEdge,
@@ -275,14 +276,22 @@ impl BBox2D {
     }
 }
 
-/// Compute 2D extents of a set of entities (recursively resolving INSERT and DIMENSION blocks).
+/// Legacy bounds-only API. Use `compute_entities_extents_checked` for diagnostics.
 pub fn compute_entities_extents(doc: &DxfDocument, entities: &[&Entity]) -> BBox2D {
+    compute_entities_extents_checked(doc, entities).0
+}
+
+/// Return partial bounds with warnings if block traversal could not finish.
+pub fn compute_entities_extents_checked(
+    doc: &DxfDocument,
+    entities: &[&Entity],
+) -> (BBox2D, Vec<String>) {
     let mut bbox = BBox2D::default();
-    let mut visited = Vec::new();
+    let mut expansion = Expansion::new(EXTENTS_WORK);
     for e in entities {
-        accumulate_entity_bbox(doc, e, Transform2D::IDENTITY, &mut bbox, &mut visited, 0);
+        accumulate_entity_bbox(doc, e, Transform2D::IDENTITY, &mut bbox, &mut expansion);
     }
-    bbox
+    (bbox, expansion.warnings.into_iter().collect())
 }
 
 fn accumulate_entity_bbox(
@@ -290,10 +299,9 @@ fn accumulate_entity_bbox(
     ent: &Entity,
     xform: Transform2D,
     bbox: &mut BBox2D,
-    visited: &mut Vec<String>,
-    depth: usize,
+    expansion: &mut Expansion,
 ) {
-    if ent.common.invisible || depth > 16 {
+    if ent.common.invisible {
         return;
     }
     let ext = ent.common.extrusion;
@@ -309,10 +317,13 @@ fn accumulate_entity_bbox(
         }
         EntityKind::Circle { center, radius } => {
             if *radius > 0.0 && radius.is_finite() {
-                let c = ocs_point_to_wcs_2d(*center, ext);
-                for p in tessellate_circle(c, *radius, 32) {
-                    bbox.expand(xform.apply(p));
-                }
+                // A rotated, nonuniformly scaled circle has axis extrema
+                // between tessellation samples. Use the affine row norms.
+                let c = xform.apply(ocs_point_to_wcs_2d(*center, ext));
+                let rx = radius * ocs_tf.a.hypot(ocs_tf.b);
+                let ry = radius * ocs_tf.c.hypot(ocs_tf.d);
+                bbox.expand(Point2::new(c.x - rx, c.y - ry));
+                bbox.expand(Point2::new(c.x + rx, c.y + ry));
             }
         }
         EntityKind::Arc {
@@ -526,44 +537,43 @@ fn accumulate_entity_bbox(
             attribs,
             ..
         } => {
-            if let Some(blk) = doc.find_block(block_name) {
-                let key = blk.name.to_ascii_uppercase();
-                if !visited.contains(&key) {
-                    visited.push(key);
-                    let cols = (*col_count).clamp(1, 200);
-                    let rows = (*row_count).clamp(1, 200);
-                    let base = Transform2D::translate(-blk.base_point.x, -blk.base_point.y);
-                    let sc = Transform2D::scale(*xscale, *yscale);
-                    let rot = Transform2D::rotate_deg(*rotation_deg);
-                    for r in 0..rows {
-                        for c in 0..cols {
-                            let gx = (c as f64) * col_spacing;
-                            let gy = (r as f64) * row_spacing;
-                            let grid = Transform2D::translate(gx, gy);
-                            let ins = Transform2D::translate(insert.x, insert.y);
-                            let child_tf = ocs_tf
-                                .compose(ins)
-                                .compose(rot)
-                                .compose(grid)
-                                .compose(sc)
-                                .compose(base);
-                            for child in &blk.entities {
-                                accumulate_entity_bbox(
-                                    doc,
-                                    child,
-                                    child_tf,
-                                    bbox,
-                                    visited,
-                                    depth + 1,
-                                );
-                            }
-                        }
-                    }
-                    visited.pop();
-                }
+            let blk = doc.find_block(block_name);
+            let children = blk.map_or(&[][..], |b| b.entities.as_slice());
+            if (children.is_empty() && attribs.is_empty()) || !expansion.enter(block_name) {
+                return;
             }
-            for attr in attribs {
-                accumulate_entity_bbox(doc, attr, xform, bbox, visited, depth + 1);
+            let frame = ocs_tf
+                .compose(Transform2D::translate(insert.x, insert.y))
+                .compose(Transform2D::rotate_deg(*rotation_deg));
+            let child_tf = blk.map_or(frame, |b| {
+                frame
+                    .compose(Transform2D::scale(*xscale, *yscale))
+                    .compose(Transform2D::translate(-b.base_point.x, -b.base_point.y))
+            });
+
+            // Bound actual geometry in world axes once. All other instances
+            // differ only by translation, even for nested, skewed arrays.
+            let mut cell = BBox2D::default();
+            for (child, tf) in children
+                .iter()
+                .map(|e| (e, child_tf))
+                .chain(attribs.iter().map(|e| (e, xform)))
+            {
+                if !expansion.take(child) {
+                    break;
+                }
+                accumulate_entity_bbox(doc, child, tf, &mut cell, expansion);
+            }
+            expansion.leave();
+            if cell.has_data {
+                let grid = Grid::new(frame, *col_spacing, *row_spacing);
+                for c in [0, (*col_count).max(1) - 1] {
+                    for r in [0, (*row_count).max(1) - 1] {
+                        let d = grid.offset(c, r);
+                        bbox.expand(Point2::new(cell.min_x + d.x, cell.min_y + d.y));
+                        bbox.expand(Point2::new(cell.max_x + d.x, cell.max_y + d.y));
+                    }
+                }
             }
         }
         EntityKind::Dimension {
@@ -576,15 +586,16 @@ fn accumulate_entity_bbox(
         } => {
             if !block_name.is_empty() {
                 if let Some(blk) = doc.find_block(block_name) {
-                    let key = blk.name.to_ascii_uppercase();
-                    if !visited.contains(&key) {
-                        visited.push(key);
+                    if expansion.enter(&blk.name) {
                         for child in &blk.entities {
-                            accumulate_entity_bbox(doc, child, xform, bbox, visited, depth + 1);
+                            if !expansion.take(child) {
+                                break;
+                            }
+                            accumulate_entity_bbox(doc, child, xform, bbox, expansion);
                         }
-                        visited.pop();
-                        return;
+                        expansion.leave();
                     }
+                    return;
                 }
             }
             bbox.expand(xform.apply(defpoint.xy()));
@@ -895,7 +906,11 @@ pub fn summary(
     }
 
     if compute_extents {
-        let bbox = compute_entities_extents(&doc, &msp);
+        let (bbox, warnings) = compute_entities_extents_checked(&doc, &msp);
+        if !warnings.is_empty() {
+            out.insert("incomplete".into(), json!(true));
+            out.insert("warnings".into(), json!(warnings));
+        }
         if bbox.has_data
             && bbox.min_x.is_finite()
             && bbox.min_y.is_finite()

@@ -1,6 +1,6 @@
 # SKP 到 Blender 导入、实时 MCP 控制与渲染
 
-> **路由提示**：若任务仅需建筑/室内效果图且用户**未明确指定 Blender**，优先从 SketchUp 导出定稿机位底图并调用当前宿主 Agent 的原生生图能力（如 Antigravity 自带的 Nano Banana / `image-generator`）直接渲染，见 [跨软件衔接](pipeline-handoff.md#sketchup--渲染图默认原生生图-vs-blender)。用户明确要求 Blender 渲染、物理精准光影、实物/空间复刻或交付 `.blend` 时使用本指南。
+按[渲染路线](pipeline-handoff.md#渲染路线)选择方法。用户未指定软件时，连续机位、材质迭代、几何一致性和精确光照都可直接采用三维流程。单张氛围图可用原生生图或图生图。
 
 批量渲染使用 [blender_render.py](../scripts/blender_render.py)。需要观察桌面实时改动时用 `blender` MCP。通用建模、材质、动画与 QA 见 [blender-core](../blender-skills/blender-core/SKILL.md)。相机、灯光和陈设见[建筑与室内参考库](../blender-library/index.md)。按照片复刻时选[实物比对](../blender-workbench/SKILL.md)或[空间尺寸核对](../blender-reference-scene/SKILL.md)。
 
@@ -10,7 +10,7 @@ SketchUp 桥用 9876，桌面 Blender 桥用 9877，可选 Blender Lab 独立会
 
 ## 2. 从 SKP 导出中间文件
 
-- **优先用 `sketchup` MCP 的 `export_for_render`**：保持 `blender_script: false`（由本技能的 `blender_render.py` 统一接管，不生成重复的 CPU 脚本）与 `export_sun: true`，在目标目录生成米制 Y-up `<name>.obj`、`.mtl`、贴图文件夹、`<name>_cameras.json`、`<name>_lights.json` 与 `<name>_sun.json`（临时将组/组件继承材质烘焙到面后回滚，不改原 `.skp`）。若模型含难以逐个清理的局部反面，可传 `doublesided_faces: true` 防止 Blender 中变黑或漏面。
+- **按源件选择导出方式**。已保存的定稿用 `skp_headless_export_obj`，桌面未保存的修改用 `export_for_render`，先核对当前模型路径。使用 `blender_render.py` 时，桌面导出可设 `blender_script: false` 和 `export_sun: true`。核对米制 Y-up OBJ、MTL、贴图、相机、灯光和日光文件。需要双面时可传 `doublesided_faces: true`，交付模型的反面仍需修正。
 - **未注册 `sketchup` MCP 但运行 SU MCP Bridge 时**：向 `127.0.0.1:9876` 发 `export_for_render` JSON 行请求；也可在 SketchUp 桌面端 **文件 → 导出 → 三维模型** 导出 `.obj` / `.glb` / 二进制 `.fbx`。
 - **避坑要点**：
   - **不要导出 `.dae`（Collada）**：Blender 5.0 起已永久移除原生 Collada 导入器；SketchUp ASCII FBX 亦无法在 Blender 读取。
