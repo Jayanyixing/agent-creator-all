@@ -91,77 +91,57 @@ enum HashError {
     Other(String),
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    if out.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        out
-    }
-}
-
-fn absolute_lexical(path: &Path) -> Result<PathBuf, String> {
-    if path.is_absolute() {
-        Ok(normalize_lexical(path))
-    } else {
-        let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-        Ok(normalize_lexical(&cwd.join(path)))
-    }
-}
-
-/// Match Python's `Path.resolve()` even for non-existent leaves or dangling symlinks
-/// (crucial on macOS where `/var` -> `/private/var`).
+/// Match Path.resolve(strict=False) for missing files too. Resolve each link
+/// before applying a following "..", including links to missing directories.
 pub fn resolve_best_effort(path: &Path) -> PathBuf {
     if let Ok(canon) = fs::canonicalize(path) {
         return canon;
     }
-    let mut cur = absolute_lexical(path).unwrap_or_else(|_| path.to_path_buf());
-    for _ in 0..40 {
-        if let Ok(canon) = fs::canonicalize(&cur) {
-            return canon;
-        }
-        if let Ok(link_target) = fs::read_link(&cur) {
-            let next = if link_target.is_absolute() {
-                link_target
-            } else {
-                cur.parent()
-                    .map(|p| p.join(&link_target))
-                    .unwrap_or(link_target)
-            };
-            cur = normalize_lexical(&next);
-            continue;
-        }
-        break;
-    }
-    let mut existing = cur.as_path();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    while !existing.exists() {
-        if let Some(name) = existing.file_name() {
-            tail.push(name.to_os_string());
-        } else {
-            break;
-        }
-        match existing.parent() {
-            Some(p) if !p.as_os_str().is_empty() => existing = p,
-            _ => break,
+    fn walk(base: &mut PathBuf, path: &Path, links: &mut usize) {
+        for component in path.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    base.pop();
+                }
+                Component::Normal(part) => {
+                    base.push(part);
+                    if *links > 0 {
+                        if let Ok(target) = fs::read_link(&*base) {
+                            *links -= 1;
+                            base.pop();
+                            walk(base, &target, links);
+                        }
+                    }
+                }
+                other => base.push(other.as_os_str()),
+            }
         }
     }
-    let mut base = fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
-    for part in tail.into_iter().rev() {
-        base.push(part);
-    }
+    let mut base = std::env::current_dir().unwrap_or_default();
+    walk(&mut base, path, &mut 40);
     base
+}
+
+/// Preserve links below the project directory: a reviewed final/plan.pdf
+/// must follow a later change to final. Only rebase the receipt directory
+/// itself and system aliases such as /tmp -> /private/tmp.
+fn review_path(path: &Path, receipt: &Path, parent: &Path) -> Result<PathBuf, String> {
+    let absolute = std::path::absolute(path).map_err(|e| e.to_string())?;
+    let receipt_abs = std::path::absolute(receipt).map_err(|e| e.to_string())?;
+    if let Some(dir) = receipt_abs.parent() {
+        if let Ok(tail) = absolute.strip_prefix(dir) {
+            return Ok(parent.join(tail));
+        }
+    }
+    let prefix: PathBuf = absolute.components().take(2).collect();
+    if prefix != absolute && !parent.starts_with(&prefix) {
+        let physical = fs::canonicalize(&prefix).map_err(|e| e.to_string())?;
+        if parent.starts_with(&physical) {
+            return Ok(physical.join(absolute.strip_prefix(&prefix).unwrap()));
+        }
+    }
+    Ok(absolute)
 }
 
 /// Lexical `os.path.relpath(target, base_dir)`.
@@ -344,7 +324,7 @@ fn record_impl(receipt_str: &str, reviews: &[(String, String)]) -> Result<Value,
     let mut identities = HashSet::new();
 
     for (filename, scope) in reviews {
-        let path_abs = physical_parent_path(Path::new(filename))?;
+        let path_abs = review_path(Path::new(filename), receipt_path, receipt_parent)?;
         let name = relpath(&path_abs, receipt_parent);
         let path_resolved = resolve_best_effort(&path_abs);
         let meta = fs::metadata(&path_abs).map_err(|e| e.to_string())?;

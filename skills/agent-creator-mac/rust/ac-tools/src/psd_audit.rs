@@ -303,6 +303,92 @@ fn skip_cur(cur: &mut Cursor<&[u8]>, n: usize) -> Result<(), String> {
     Ok(())
 }
 
+fn descriptor_header<'a>(cur: &mut Cursor<&'a [u8]>) -> Result<(&'a [u8], u32), String> {
+    let _name = read_unicode_string(cur)?;
+    let class_id = read_desc_key(cur)?;
+    let count = read_u32_be(cur)?;
+    if count > 100_000 {
+        return Err("Unreasonable descriptor item count".to_string());
+    }
+    Ok((class_id, count))
+}
+
+/// Only an enabled effect itself counts. Nested flags in e.g. gradient
+/// definitions are unrelated, even when they use the same descriptor key.
+fn effect_enabled(cur: &mut Cursor<&[u8]>, kind: &[u8; 4]) -> Result<bool, String> {
+    if !matches!(kind, b"Objc" | b"GlbO") {
+        skip_or_scan_descriptor_value(cur, kind, 2)?;
+        return Ok(false);
+    }
+    let (class, count) = descriptor_header(cur)?;
+    let mut enabled = false;
+    for _ in 0..count {
+        let key = read_desc_key(cur)?;
+        let kind = read_exact_arr::<_, 4>(cur)?;
+        if key == b"enab" && &kind == b"bool" {
+            enabled = read_exact_arr::<_, 1>(cur)?[0] != 0;
+        } else {
+            skip_or_scan_descriptor_value(cur, &kind, 3)?;
+        }
+    }
+    Ok(enabled
+        && matches!(
+            class,
+            b"DrSh"
+                | b"IrSh"
+                | b"OrGl"
+                | b"IrGl"
+                | b"SoFi"
+                | b"GrFl"
+                | b"patternFill"
+                | b"FrFX"
+                | b"ebbl"
+                | b"ChFX"
+        ))
+}
+
+fn enabled_effects(data: &[u8]) -> Result<bool, String> {
+    let mut cur = Cursor::new(data);
+    skip_cur(&mut cur, 8)?; // DescriptorBlock2 version and data version
+    let (_, count) = descriptor_header(&mut cur)?;
+    let mut master = false;
+    let mut singles = HashSet::new();
+    let mut replaced = HashSet::new();
+    let mut any_multi = false;
+    for _ in 0..count {
+        let key = read_desc_key(&mut cur)?;
+        let kind = read_exact_arr::<_, 4>(&mut cur)?;
+        if key == b"masterFXSwitch" && &kind == b"bool" {
+            master = read_exact_arr::<_, 1>(&mut cur)?[0] != 0;
+        } else if &kind == b"VlLs" {
+            // A list replaces its single counterpart even when empty or
+            // entirely disabled, regardless of the serialized key order.
+            let single = match key {
+                b"dropShadowMulti" => Some(b"DrSh"),
+                b"innerShadowMulti" => Some(b"IrSh"),
+                b"solidFillMulti" => Some(b"SoFi"),
+                b"gradientFillMulti" => Some(b"GrFl"),
+                b"frameFXMulti" => Some(b"FrFX"),
+                _ => None,
+            };
+            if let Some(single) = single {
+                replaced.insert(single.as_slice());
+            }
+            let len = read_u32_be(&mut cur)?;
+            if len > 100_000 {
+                return Err("Unreasonable effect list length".to_string());
+            }
+            for _ in 0..len {
+                let item = read_exact_arr::<_, 4>(&mut cur)?;
+                any_multi |= effect_enabled(&mut cur, &item)?;
+            }
+        } else if effect_enabled(&mut cur, &kind)? {
+            singles.insert(key);
+        }
+    }
+    Ok(master && (any_multi || !singles.is_subset(&replaced)))
+}
+
 /// Parse a Photoshop Action Descriptor and extract `b"Txt "` string value if present.
 fn parse_descriptor_for_txt(
     cur: &mut Cursor<&[u8]>,
@@ -311,12 +397,7 @@ fn parse_descriptor_for_txt(
     if depth > 64 {
         return Err("Descriptor recursion limit exceeded".to_string());
     }
-    let _name = read_unicode_string(cur)?;
-    let _class_id = read_desc_key(cur)?;
-    let num_items = read_u32_be(cur)?;
-    if num_items > 100_000 {
-        return Err("Unreasonable descriptor item count".to_string());
-    }
+    let (_, num_items) = descriptor_header(cur)?;
     let mut found_txt: Option<String> = None;
     for _ in 0..num_items {
         let key = read_desc_key(cur)?;
@@ -568,8 +649,7 @@ fn parse_layer_record<R: Read + Seek>(
     let mut lsct_divider: Option<u32> = None;
     let mut lsdk_divider: Option<u32> = None;
     let mut zero_fill = false;
-    let mut modern_effects = None;
-    let mut legacy_effects = false;
+    let mut effects = [None; 3];
     let mut is_type = false;
     let mut type_text: Option<String> = None;
     let mut is_smart_object = false;
@@ -630,14 +710,11 @@ fn parse_layer_record<R: Read + Seek>(
                 }
             }
             b"iOpa" => zero_fill = payload.first() == Some(&0),
-            // Photoshop can leave an empty effects block after the last style is removed.
-            // Check both serialized boolean flags. A style still needs a visual recheck.
-            b"lfx2" | b"lmfx" | b"lfxs" => {
-                let enabled = |marker: &[u8]| payload.windows(marker.len()).any(|w| w == marker);
-                modern_effects =
-                    Some(enabled(b"masterFXSwitchbool\x01") && enabled(b"enabbool\x01"));
-            }
-            b"lrFX" => legacy_effects = payload.len() > 4,
+            // Match psd-tools' descriptor precedence, independent of file order.
+            // A legacy lrFX block alone does not establish visible effects.
+            b"lfx2" => effects[0] = Some(payload),
+            b"lmfx" => effects[1] = Some(payload),
+            b"lfxs" => effects[2] = Some(payload),
             b"TySh" => {
                 is_type = true;
                 if let Some(txt) = parse_tysh_text(payload) {
@@ -695,7 +772,13 @@ fn parse_layer_record<R: Read + Seek>(
             right,
             opacity,
             zero_fill,
-            has_effects: modern_effects.unwrap_or(legacy_effects),
+            has_effects: zero_fill
+                && is_type
+                && effects
+                    .into_iter()
+                    .flatten()
+                    .find_map(|block| enabled_effects(block).ok())
+                    .unwrap_or(false),
             visible,
             pixel_data_irrelevant,
             has_mask,

@@ -302,11 +302,13 @@ impl<'a> LiteralReader<'a> {
                     b'\'' => out.push('\''),
                     b'\\' => out.push('\\'),
                     b'/' => out.push('/'),
+                    b'0' if !self.peek().is_some_and(|b| b.is_ascii_digit()) => out.push('\0'),
                     b'b' => out.push('\u{0008}'),
                     b'f' => out.push('\u{000C}'),
                     b'n' => out.push('\n'),
                     b'r' => out.push('\r'),
                     b't' => out.push('\t'),
+                    b'v' => out.push('\u{000B}'),
                     b'x' => {
                         let hex = self.src.get(self.pos..self.pos + 2)?;
                         if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -490,6 +492,14 @@ mod tests {
         });
         let v2 = extract_script_result(&res_num).unwrap();
         assert_eq!(parse_active_id(&v2), Some(0));
+    }
+
+    #[test]
+    fn parses_null_and_vertical_tab_without_accepting_octal() {
+        let value = parse_to_source_literal(r#"({x:'a\0b\v', y:"\v\0"})"#).unwrap();
+        assert_eq!(value["x"], "a\0b\u{b}");
+        assert_eq!(value["y"], "\u{b}\0");
+        assert!(parse_to_source_literal(r#"({x:'\012'})"#).is_none());
     }
 
     #[test]

@@ -236,7 +236,13 @@ pub fn resolve_drawings_py() -> Result<PathBuf, String> {
         }
     }
 
+    const WORKER: &str = "skills/agent-creator-mac/mcp/autocad/drawings.py";
     let mut candidates: Vec<PathBuf> = Vec::new();
+    for key in ["CODEX_HOME", "HERMES_HOME"] {
+        if let Some(root) = env::var_os(key).filter(|v| !v.is_empty()) {
+            candidates.push(PathBuf::from(root).join(WORKER));
+        }
+    }
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
             for up in [
@@ -249,16 +255,16 @@ pub fn resolve_drawings_py() -> Result<PathBuf, String> {
             }
         }
     }
-    candidates
-        .push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../mcp/autocad/drawings.py"));
-
     if let Ok(home) = env::var("HOME") {
         let h = PathBuf::from(home);
-
-        candidates.push(h.join(".gemini/config/skills/agent-creator-mac/mcp/autocad/drawings.py"));
-        candidates.push(h.join(".codex/skills/agent-creator-mac/mcp/autocad/drawings.py"));
+        for root in [".gemini/config", ".gemini", ".codex", ".hermes"] {
+            candidates.push(h.join(root).join(WORKER));
+        }
         candidates.push(h.join(".local/share/autocad-mcp/drawings.py"));
     }
+    // An installed binary may still have a build-time path to an older checkout.
+    candidates
+        .push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../mcp/autocad/drawings.py"));
 
     for cand in candidates {
         if cand.is_file() {

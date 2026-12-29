@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -41,12 +42,12 @@ print("__CAD_LAYOUT_COUNT="+str(len(doc.layouts)))
         self.env = dict(CAD_ACCORECONSOLE=str(self.console), CAD_DRAWINGS_PY=str(MCP_DIR / "drawings.py"),
                         CAD_DRAWING_PYTHON=sys.executable, AUTOCAD_MCP_SOCKET=str(self.root / 'unused.sock'))
 
-    def rpc(self, queries):
+    def rpc(self, queries, binary=None):
         if CAD_DXF_BIN is None:
             self.skipTest('build cad-dxf-rs')
         data = ''.join(json.dumps(dict(jsonrpc="2.0",id=i,method="tools/call",
                      params=dict(name=n,arguments=a)))+'\n' for i,(n,a) in enumerate(queries))
-        p = subprocess.run([str(CAD_DXF_BIN)],input=data,env=dict(os.environ,**self.env),
+        p = subprocess.run([str(binary or CAD_DXF_BIN)],input=data,env=dict(os.environ,**self.env),
                            capture_output=True,text=True,timeout=25,check=True)
         return [json.loads(line)['result'] for line in p.stdout.splitlines()]
 
@@ -67,6 +68,74 @@ print("__CAD_LAYOUT_COUNT="+str(len(doc.layouts)))
         self.assertIn('index',results[1]['content'][0]['text'])
         self.assertFalse((self.root / "bad").exists())
         self.assertFalse((self.root / "called").exists())
+
+    @unittest.skipUnless(CAD_DXF_BIN, 'build cad-dxf-rs')
+    def test_worker_discovery_in_installed_profiles(self):
+        # Simulate an installed binary without a sibling checkout.
+        binary = shutil.copy2(str(CAD_DXF_BIN), self.root / 'cad-dxf-rs')
+        self.env.update(CAD_DRAWINGS_PY='')
+        for name in ('gemini', 'CODEX_HOME', 'HERMES_HOME'):
+            with self.subTest(profile=name):
+                home = self.root / name
+                self.env.update(HOME=str(home), CODEX_HOME='', HERMES_HOME='')
+                root = home / '.gemini'
+                if name != 'gemini':
+                    root = home / 'custom'
+                    self.env[name] = str(root)
+                worker = root / 'skills/agent-creator-mac/mcp/autocad/drawings.py'
+                worker.parent.mkdir(parents=True)
+                worker.write_text('import json\ninput()\nprint(json.dumps({"ok": True, "path": __file__}))\n')
+                response = self.rpc([('drawing_run', dict(code='pass'))], binary=binary)[0]
+                result = json.loads(response['content'][0]['text'])
+                self.assertEqual(result.get('path'), str(worker), result)
+
+    @unittest.skipUnless(HAS_EZDXF, 'requires ezdxf')
+    def test_invalid_timeout_never_starts_worker(self):
+        import drawings
+        with patch.object(drawings._WORKER, '_ensure_started') as start:
+            for timeout in (float('nan'), float('inf'), -float('inf'), -1, 0, 3600.1, True):
+                with self.subTest(timeout=timeout):
+                    result = drawings.run_isolated('pass', timeout=timeout)
+                    self.assertFalse(result['ok'])
+                    self.assertIn('timeout', result['error'])
+            start.assert_not_called()
+
+    @unittest.skipUnless(HAS_EZDXF, 'requires ezdxf')
+    def test_snapshot_escapes_literal_path_characters(self):
+        import accore
+        import live
+        special = self.root / 'literal\\path"\n\r'
+        with patch.object(live.tempfile, 'TemporaryDirectory') as directory, \
+             patch.object(live, 'run_lisp', return_value={'ok': False}) as run:
+            directory.return_value.__enter__.return_value = str(special)
+            live.snapshot(layout='Model')
+        escaped = accore.lisp_escape((special / 'live_snap.dxf').as_posix())
+        self.assertEqual(run.call_args.args[0], f'(command "_.DXFOUT" "{escaped}" "16") T')
+
+    @unittest.skipUnless(HAS_EZDXF, 'requires ezdxf')
+    def test_retarget_preserves_multiline_attributes_and_layer_colors(self):
+        import ezdxf
+        from ezdxf.entities import MText
+        src, dest = self.root / 'base.dxf', self.root / 'delivery.dxf'
+        for key, version in [('multiline_attributes', 'R2010'), ('layer_true_colors', 'R2000')]:
+            with self.subTest(diff=key):
+                doc = ezdxf.new('R2018', units=4)
+                if key == 'multiline_attributes':
+                    doc.blocks.new('ROOM').add_line((0, 0), (300, 0))
+                    insert = doc.modelspace().add_blockref('ROOM', (0, 0))
+                    attr = insert.add_attrib('NAME', '')
+                    attr.set_mtext(MText.new(dxfattribs={'text': r'OFFICE\PAREA: 30 sqm'}))
+                else:
+                    doc.layers.add('WALL', color=7).rgb = (255, 0, 0)
+                    doc.modelspace().add_line((0, 0), (200, 400), dxfattribs={'layer': 'WALL'})
+                doc.saveas(src)
+                dest.write_bytes(b'previous delivery')
+                args = dict(input_path=str(src), output_path=str(dest), version=version, verify=True)
+                result = self.rpc([('autocad_convert', args)])[0]
+                report = json.loads(result['content'][0]['text'])
+                self.assertFalse(report['ok'], report)
+                self.assertIn(key, report['verification']['diffs'])
+                self.assertEqual(dest.read_bytes(), b'previous delivery')
 
     @unittest.skipUnless(HAS_EZDXF, 'requires ezdxf')
     def test_retarget_checks_the_final_file_and_keeps_existing_output(self):

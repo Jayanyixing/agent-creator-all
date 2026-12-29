@@ -100,7 +100,9 @@ for client in ${requested:-$all_clients}; do
     previous="$legacy"
   fi
   if [ -L "$previous" ]; then
-    echo "[$client] 跳过：$previous 是指向 $(readlink "$previous") 的符号链接"
+    if [ "$dry_run" = 0 ] || [ -n "$requested" ]; then
+      echo "[$client] 跳过：$previous 是指向 $(readlink "$previous") 的符号链接"
+    fi
     continue
   fi
   for target in "$dst" "$previous"; do
@@ -118,7 +120,7 @@ for client in ${requested:-$all_clients}; do
       exit 1
     fi
   elif [ -z "$requested" ]; then
-    echo "[$client] 未安装，跳过"
+    if [ "$dry_run" = 0 ]; then echo "[$client] 未安装，跳过"; fi
     continue
   fi
 
@@ -129,9 +131,14 @@ for client in ${requested:-$all_clients}; do
       echo "[$client] 将完成未结束的迁移：$dst"
     fi
     if [ -d "$previous" ]; then
-      echo "[$client] $previous 与仓库的差异（*deleting 标记将移除的项目）："
-      # Use the same path-specific filters as the actual sync, including nested dist/target.
-      rsync -an --checksum --itemize-changes --delete "${excludes[@]}" "$src/" "$previous/" | sed 's/^/  /'
+      # Compare the same contents as the sync, ignoring timestamp-only changes.
+      # macOS openrsync can still itemize a time-only change as .f..T....
+      changes="$(rsync -rlpgoDn --checksum --itemize-changes --delete "${excludes[@]}" "$src/" "$previous/" |
+        sed -E '/^[.][fdLDS][.][.][tT][.]+[[:space:]]/d')"
+      if [ -n "$changes" ]; then
+        echo "[$client] $previous 与仓库的差异（*deleting 标记将移除的项目）："
+        printf '%s\n' "$changes" | sed 's/^/  /'
+      fi
     else
       echo "[$client] 将新装到 $dst"
     fi
@@ -178,7 +185,7 @@ for client in ${requested:-$all_clients}; do
     fi
   fi
   mkdir -p "$dst"
-  rsync -a --delete "${excludes[@]}" "$src/" "$dst/"
+  rsync -a --checksum --delete "${excludes[@]}" "$src/" "$dst/"
   if [ -d "$dst/$pending" ]; then rmdir "$dst/$pending"; fi
   echo "[$client] 已同步到 $dst"
   if [ -d "$dst/mcp/photoshop/node_modules" ] && [ "$old_lock" != "$(cksum < "$dst/$lock")" ]; then

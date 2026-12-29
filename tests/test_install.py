@@ -233,3 +233,25 @@ cp "$HOME/new binary" "$target/release/$EXPECTED_NAME"
                 subprocess.run(['bash', str(script)], env=env, check=True, capture_output=True, timeout=10)
                 for installed in [local / 'dist' / name, self.home / '.local/bin' / name]:
                     self.assertEqual(fresh.read_bytes(), installed.read_bytes())
+
+    def test_dry_run_is_quiet_for_mtime_but_syncs_same_size_changes(self):
+        self.install('--client', 'codex')
+        dest = self.codex / NEW
+        linked = self.home / '.claude/skills' / NEW
+        linked.parent.mkdir(parents=True)
+        linked.symlink_to(dest, target_is_directory=True)
+        rel = 'rust/cad-dxf-rs/src/mcp.rs'
+        src = ROOT / 'skills' / NEW / rel
+        dst = dest / rel
+        os.utime(dst, (1, 1))
+        self.assertEqual(self.install('--dry-run'), '')
+        original = src.read_bytes()
+        edited = original.replace(b'drawing_preview', b'drawing_PreView', 1)
+        self.assertNotEqual(edited, original)
+        dst.write_bytes(edited)
+        shutil.copystat(src, dst)
+        self.assertIn(rel, self.install('--dry-run'))
+        self.assertEqual(dst.read_bytes(), edited)
+        self.install('--client', 'codex')
+        self.assertEqual(dst.read_bytes(), original)
+        self.assertEqual(self.install('--dry-run'), '')

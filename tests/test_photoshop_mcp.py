@@ -392,6 +392,30 @@ class PhotoshopRustMCPTest(unittest.TestCase):
     def setUpClass(cls):
         cls.bin = build_binary("photoshop-mcp-rs")
 
+    def test_client_upstream_discovery(self):
+        for key in ("CODEX_HOME", "HERMES_HOME", "gemini"):
+            with self.subTest(client=key), tempfile.TemporaryDirectory() as td:
+                root = Path(td).resolve()
+                binary = shutil.copy2(self.bin, root / self.bin.name)
+                env = dict(os.environ, HOME=str(root), PHOTOSHOP_MCP_NODE=sys.executable, PSMCP_VISUAL="0")
+                for name in ("PHOTOSHOP_MCP_UPSTREAM", "CODEX_HOME", "HERMES_HOME"):
+                    env.pop(name, None)
+                profile = root / (".gemini" if key == "gemini" else "用户 目录")
+                if key != "gemini":
+                    env[key] = str(profile)
+                entry = profile / PS / "node_modules/@alisaitteke/photoshop-mcp/dist/index.js"
+                entry.parent.mkdir(parents=True)
+                entry.write_text("""import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" in msg:
+        print(json.dumps({"jsonrpc":"2.0", "id":msg["id"], "result":__file__}), flush=True)
+""", encoding="utf-8")
+                request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+                out = subprocess.check_output([binary], input=request + "\n", text=True,
+                                              cwd=root, env=env, timeout=10)
+                self.assertEqual(json.loads(out).get("result"), str(entry), out)
+
     def test_queued_and_inflight_cancel_and_independent_disk_audit(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -450,10 +474,11 @@ echo '{"fail":[],"warn":[]}'
                 reply = json.loads(proc.stdout.readline())
                 self.assertEqual(reply["id"], 43)
                 self.assertTrue(reply["result"]["structuredContent"]["passed"])
-                send("notifications/cancelled", {"requestId":"running"})
                 send("ping", {}, 44)
+                self.assertEqual(json.loads(proc.stdout.readline()), {"jsonrpc":"2.0", "id":44, "result":{}})
+                send("notifications/cancelled", {"requestId":"running"})
                 out, _ = proc.communicate(timeout=5)
-                self.assertEqual([json.loads(line)["id"] for line in out.splitlines()], [44])
+                self.assertEqual(out, "")
             events = [json.loads(line) for line in (root / "log").read_text().splitlines()]
             calls = [e for e in events if e["method"] == "tools/call"]
             self.assertEqual([e["params"]["name"] for e in calls], ["photoshop_get_state"])

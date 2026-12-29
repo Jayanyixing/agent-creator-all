@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Map, Value};
 use tempfile::Builder;
 
-use crate::accore::{expand_path, lisp_escape};
+use crate::accore::{expand_path, lisp_path};
 use crate::dxf::model::{blank_dxf_bytes, unit_name};
 use crate::render::{preview, PreviewOptions};
 
@@ -856,7 +856,7 @@ pub fn snapshot(
             return json!({ "ok": false, "error": "Failed to create snapshot temp dir" });
         };
         let tmp_dxf = td.path().join("live_snap.dxf");
-        let esc = lisp_escape(&tmp_dxf.to_string_lossy().replace('\\', "/"));
+        let esc = lisp_path(&tmp_dxf);
         let exp = run_lisp(
             &format!("(command \"_.DXFOUT\" \"{esc}\" \"16\") T"),
             false,

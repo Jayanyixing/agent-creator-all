@@ -535,12 +535,12 @@ pub fn handle_jsonrpc_message(msg: &Value) -> Option<Value> {
             "id": id,
             "result": { "prompts": [] }
         }),
-        other => json!({
+        _ => json!({
             "jsonrpc": "2.0",
             "id": id,
             "error": {
                 "code": -32601,
-                "message": format!("Method not found: {other}")
+                "message": "Method not found"
             }
         }),
     };

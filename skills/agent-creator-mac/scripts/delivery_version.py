@@ -73,6 +73,24 @@ def file_version(path, root=None):
     return digest.hexdigest()
 
 
+def review_name(filename, receipt, parent):
+    # Keep project links such as final/plan.pdf live across version changes.
+    # Resolve the receipt directory and system aliases only, as in ac-tools.
+    path = Path.cwd() / filename
+    directory = Path.cwd() / receipt.parent
+    if path.is_relative_to(directory):
+        path = parent / path.relative_to(directory)
+    elif len(path.parts) > 2:
+        prefix = Path(*path.parts[:2])
+        if not parent.is_relative_to(prefix):
+            physical = prefix.resolve(strict=True)
+            if parent.is_relative_to(physical):
+                path = physical / path.relative_to(prefix)
+    # os.path.relpath would collapse ".." after a directory link.
+    common = Path(os.path.commonpath([parent, path]))
+    return str(Path(*([".."] * len(parent.relative_to(common).parts))) / path.relative_to(common))
+
+
 def record(receipt, reviews):
     files = {}
     parent = receipt.parent.resolve(strict=True)
@@ -81,9 +99,8 @@ def record(receipt, reviews):
         meta = receipt.stat()
         identities.add((meta.st_dev, meta.st_ino))
     for filename, scope in reviews:
-        path = Path(filename)
-        path = path.parent.resolve(strict=True) / path.name
-        name = os.path.relpath(path, parent)
+        name = review_name(filename, receipt, parent)
+        path = parent / name
         meta = path.stat()
         identity = (meta.st_dev, meta.st_ino)
         if not scope.strip() or name in files or identity in identities or path.resolve() == receipt.resolve():

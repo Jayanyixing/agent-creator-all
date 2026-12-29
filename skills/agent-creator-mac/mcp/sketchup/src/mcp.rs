@@ -207,7 +207,11 @@ fn normalize_args(name: &str, raw: Option<Value>) -> Result<Value, String> {
             }
         }
     } else if matches!(name, "save_model" | "export_for_render" | "screenshot") {
-        if name == "save_model" && map.get("path").is_some_and(Value::is_null) {
+        if name == "save_model"
+            && map.get("path").is_some_and(|path| {
+                path.is_null() || path.as_str().is_some_and(|s| s.trim().is_empty())
+            })
+        {
             map.remove("path");
         }
         for key in [
@@ -460,14 +464,22 @@ enum UpstreamErr {
     /// Transport/process died or timed out -> drop and clear the child so next call reconnects.
     Transport(String),
     /// Upstream stayed alive and returned a JSON-RPC protocol error.
-    Rpc(String),
+    Rpc { code: i64, message: String },
 }
 
 impl UpstreamErr {
     fn into_string(self) -> String {
         match self {
-            Self::Transport(s) | Self::Rpc(s) => s,
+            Self::Transport(s) | Self::Rpc { message: s, .. } => s,
         }
+    }
+
+    fn into_error(self) -> Value {
+        let (code, message) = match self {
+            Self::Transport(message) => (-32603, message),
+            Self::Rpc { code, message } => (code, message),
+        };
+        json!({ "code": code, "message": message })
     }
 }
 
@@ -628,7 +640,10 @@ impl UpstreamClient {
                         .get("message")
                         .and_then(|v| v.as_str())
                         .unwrap_or("Upstream MCP error");
-                    return Err(UpstreamErr::Rpc(msg.to_string()));
+                    return Err(UpstreamErr::Rpc {
+                        code: err["code"].as_i64().unwrap_or(-32603),
+                        message: msg.to_string(),
+                    });
                 }
                 return Ok(resp.get("result").cloned().unwrap_or(Value::Null));
             }
@@ -691,19 +706,15 @@ impl McpServer {
         method: &str,
         params: Option<Value>,
         timeout: Duration,
-    ) -> Result<Value, String> {
-        let res = {
-            let up = self.ensure_upstream(method)?;
-            up.request_with_timeout(method, params, timeout)
-        };
-        match res {
-            Ok(val) => Ok(val),
-            Err(UpstreamErr::Transport(e)) => {
-                self.reset_upstream();
-                Err(e)
-            }
-            Err(UpstreamErr::Rpc(e)) => Err(e),
+    ) -> Result<Value, UpstreamErr> {
+        let up = self
+            .ensure_upstream(method)
+            .map_err(UpstreamErr::Transport)?;
+        let res = up.request_with_timeout(method, params, timeout);
+        if matches!(res, Err(UpstreamErr::Transport(_))) {
+            self.reset_upstream();
         }
+        res
     }
 
     fn call_upstream_tool(&mut self, name: &str, args: Value) -> Result<Value, String> {
@@ -713,6 +724,7 @@ impl McpServer {
             Some(json!({ "name": name, "arguments": args })),
             timeout,
         )
+        .map_err(UpstreamErr::into_string)
     }
 
     fn run_ruby_json(&mut self, code: String, undo_step: bool) -> Result<Value, String> {
@@ -1195,6 +1207,7 @@ impl McpServer {
             self.run_ruby_json(
                 build_save_model_versioned(&json!({
                     "path":explicit.unwrap_or_default(), "version":ruby_ver,
+                    "expected_path": explicit.is_none().then_some(&target),
                 })),
                 false,
             )?
@@ -1776,12 +1789,12 @@ impl McpServer {
             return Some(match res {
                 Ok(r) => json!({ "jsonrpc": "2.0", "id": id, "result": r }),
                 Err(e) => {
-                    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": e } })
+                    json!({ "jsonrpc": "2.0", "id": id, "error": e.into_error() })
                 }
             });
         }
 
-        let res: Result<Value, String> = match method {
+        let res: Result<Value, UpstreamErr> = match method {
             "initialize" => {
                 if let Some(p) = params {
                     self.init_params = p;
@@ -1844,7 +1857,7 @@ impl McpServer {
         Some(match res {
             Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
             Err(e) => {
-                json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": e } })
+                json!({ "jsonrpc": "2.0", "id": id, "error": e.into_error() })
             }
         })
     }

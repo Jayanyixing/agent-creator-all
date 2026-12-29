@@ -693,8 +693,10 @@ pub fn run_mcp_stdio(cfg: McpConfig) -> Result<(), String> {
                 }
             }
             let offline = enhanced
-                && method == Some("tools/call")
-                && msg.pointer("/params/name").and_then(Value::as_str) == Some(AUDIT_PSD_TOOL);
+                && (method == Some("ping")
+                    || (method == Some("tools/call")
+                        && msg.pointer("/params/name").and_then(Value::as_str)
+                            == Some(AUDIT_PSD_TOOL)));
             let tx = if offline { &audit_tx } else { &canvas_tx };
             if tx
                 .send(IncomingMsg {
@@ -709,7 +711,7 @@ pub fn run_mcp_stdio(cfg: McpConfig) -> Result<(), String> {
         }
         Ok(())
     });
-    // Serialize disk audits separately. They never touch the upstream or the canvas cache.
+    // Disk audits and enhanced pings never touch the upstream or the canvas cache.
     let audit_cfg = cfg.clone();
     let audit_pending = pending.clone();
     let audit = thread::spawn(move || serve_queue(audit_cfg, audit_rx, audit_pending));

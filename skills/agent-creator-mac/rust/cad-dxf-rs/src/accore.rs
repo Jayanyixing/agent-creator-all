@@ -96,6 +96,19 @@ pub fn lisp_escape(text: &str) -> String {
         .replace('\n', "\\n")
 }
 
+pub(crate) fn lisp_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    #[cfg(windows)]
+    let raw = raw.replace('\\', "/");
+    lisp_escape(&raw)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn posix_lisp_path_preserves_literal_backslashes() {
+    assert_eq!(lisp_path(Path::new("/a\\b/\"\r\n")), r#"/a\\b/\"\r\n"#);
+}
+
 pub fn expand_path(raw: &str) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("~/") {
         if let Ok(home) = env::var("HOME") {
@@ -660,8 +673,7 @@ pub fn autocad_run_lisp(code: &str, opts: &RunLispOptions) -> Value {
 }
 
 fn run_lisp_in_workdir(accore_bin: &str, code: &str, opts: &RunLispOptions, wdir: &Path) -> Value {
-    let wdir_posix = wdir.to_string_lossy().replace('\\', "/");
-    let gdir = lisp_escape(&wdir_posix);
+    let gdir = lisp_path(wdir);
     let ver_upper = opts.dwg_version.trim().to_ascii_uppercase();
 
     let in_ext = if opts.input_dwg.is_empty() {

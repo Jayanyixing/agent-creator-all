@@ -1227,6 +1227,10 @@ pub fn build_save_model_versioned(params: &Value) -> String {
         r#"
 fp = __p['path'].to_s.strip
 ver_s = __p['version'].to_s.strip
+if fp.empty?
+  expected = __p['expected_path'].to_s
+  raise 'Active model changed before save' if expected.empty? || __utf8.call(__m.path) != expected
+end
 FileUtils.mkdir_p(File.dirname(fp)) unless fp.empty?
 ver_low = ver_s.downcase
 ok = if ver_s.empty? || %w[current latest 2021+ versionless zip].include?(ver_low)

@@ -117,6 +117,50 @@ class DeliveryVersionTest(unittest.TestCase):
         moved = self.folder.rename(self.root / "新目录")
         self.assertEqual(self.cli(0, "verify", moved / self.receipt.name)["status"], "matched")
 
+    def test_directory_link_switch_and_dangling_ancestor(self):
+        for disabled in AC_MODES:
+            with self.subTest(disabled=disabled), patch.dict(os.environ, AC_TOOLS_DISABLE=disabled):
+                project = self.root / ("工程" + disabled)
+                first, second = project / "初版", project / "修订"
+                first.mkdir(parents=True)
+                second.mkdir()
+                (first / "plan.pdf").write_bytes(b"first")
+                (second / "plan.pdf").write_bytes(b"second")
+                link = project / "交付"
+                link.symlink_to(first.name, target_is_directory=True)
+                receipt = project / "版本.json"
+                rec = self.cli(0, "record", receipt, "--review", link / "plan.pdf", "图纸")
+                self.assertEqual(list(rec["files"]), ["交付/plan.pdf"])
+                self.cli(0, "verify", receipt, "--root", project)
+                link.unlink()
+                link.symlink_to(second.name, target_is_directory=True)
+                changed = self.cli(1, "verify", receipt, "--root", project)
+                self.assertEqual(changed["files"][0]["status"], "changed")
+                link.unlink()
+                link.symlink_to("中转", target_is_directory=True)
+                bridge = project / "中转"
+                bridge.symlink_to("缺少", target_is_directory=True)
+                missing = self.cli(1, "verify", receipt, "--root", project)
+                self.assertEqual(missing["files"][0]["status"], "missing")
+                bridge.unlink()
+                bridge.symlink_to("../外部/缺少", target_is_directory=True)
+                denied = self.cli(2, "verify", receipt, "--root", project)
+                self.assertIn("outside root", denied["reason"])
+
+    @unittest.skipUnless(Path("/tmp").is_symlink(), "requires /tmp directory alias")
+    def test_mixed_tmp_paths_survive_relocation(self):
+        for disabled in AC_MODES:
+            with self.subTest(disabled=disabled), patch.dict(os.environ, AC_TOOLS_DISABLE=disabled), \
+                    tempfile.TemporaryDirectory(dir="/tmp") as folder:
+                source = Path(folder) / "项目"
+                source.mkdir()
+                file = source / "plan.pdf"
+                file.write_bytes(b"first")
+                rec = self.cli(0, "record", source.resolve() / "版本.json", "--review", file, "图纸")
+                self.assertEqual(list(rec["files"]), ["plan.pdf"])
+                moved = source.rename(source.parent / "迁移")
+                self.cli(0, "verify", moved / "版本.json", "--root", moved)
+
     def test_verify_root_permits_sibling_paths_but_checks_resolved_targets(self):
         logs = self.root / "记录"
         logs.mkdir()

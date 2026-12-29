@@ -1640,3 +1640,20 @@ fn viewport_projects_array_tail_and_merges_block_and_clip_warnings() {
         "{text}"
     );
 }
+
+#[test]
+fn discovery_distinguishes_empty_lists_from_missing_methods() {
+    use cad_dxf_rs::mcp::handle_jsonrpc_message;
+    use serde_json::json;
+
+    let request = |method: &str| {
+        handle_jsonrpc_message(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":{}}))
+            .unwrap()
+    };
+    assert_eq!(request("prompts/list")["result"], json!({"prompts":[]}));
+    assert_eq!(request("resources/list")["result"], json!({"resources":[]}));
+    assert_eq!(
+        request("resources/templates/list")["error"],
+        json!({"code": -32601, "message":"Method not found"})
+    );
+}

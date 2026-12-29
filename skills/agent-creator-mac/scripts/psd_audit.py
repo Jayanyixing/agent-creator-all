@@ -146,6 +146,34 @@ def validate_image_data(psd):
         raise ValueError(f"Invalid compression: {compression}")
 
 
+def has_enabled_style(layer):
+    """Use the same effect precedence on both old and new psd-tools."""
+    from psd_tools.psd.descriptor import Descriptor, List
+
+    for tag in (b"lfx2", b"lmfx", b"lfxs"):
+        block = layer.tagged_blocks.get_data(tag)
+        if isinstance(block, Descriptor):
+            break
+    else:
+        return False
+    if not block.get(b"masterFXSwitch"):
+        return False
+    # Older psd-tools also counts the obsolete single style behind a list.
+    replacements = {b"dropShadowMulti": b"DrSh", b"innerShadowMulti": b"IrSh",
+                    b"solidFillMulti": b"SoFi", b"gradientFillMulti": b"GrFl",
+                    b"frameFXMulti": b"FrFX"}
+    overridden = {single for key, single in replacements.items() if isinstance(block.get(key), List)}
+    styles = {b"DrSh", b"IrSh", b"OrGl", b"IrGl", b"SoFi", b"GrFl", b"patternFill",
+              b"FrFX", b"ebbl", b"ChFX"}
+    for key, value in block.items():
+        if key in overridden:
+            continue
+        for item in value if isinstance(value, List) else (value,):
+            if isinstance(item, Descriptor) and item.classID in styles and item.get(b"enab"):
+                return True
+    return False
+
+
 def audit(path, expected_text=None, strict_structure=False):
     with open_regular(path) as fp:
         psd = PSDImage.open(fp)
@@ -197,7 +225,7 @@ def audit(path, expected_text=None, strict_structure=False):
                     empty_text.append(p)
                 elif not layer.is_visible() or has_zero_opacity(layer):
                     hidden_text.append(p)
-                elif getattr(layer, "fill_opacity", 255) == 0 and not layer.has_effects():
+                elif getattr(layer, "fill_opacity", 255) == 0 and not has_enabled_style(layer):
                     zero_fill_text.append(p)
                 elif layer.width <= 0 or layer.height <= 0:
                     zero_bounds_text.append(p)

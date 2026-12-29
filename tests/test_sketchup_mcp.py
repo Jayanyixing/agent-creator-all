@@ -1040,6 +1040,35 @@ class SketchUpRustMCPTest(unittest.TestCase):
                 self.assertTrue((root / fname).is_file())
 
     @unittest.skipUnless(NODE, "requires a simulated Node.js desktop upstream")
+    def test_upstream_rpc_codes_and_transport_errors(self):
+        with tempfile.TemporaryDirectory() as temp:
+            stub = Path(temp) / "methods.mjs"
+            stub.write_text(r"""
+import readline from 'node:readline';
+for await (const line of readline.createInterface({input:process.stdin})) {
+  const {id, method} = JSON.parse(line);
+  if (id === undefined) continue;
+  if (method === "exit") process.exit(1);
+  const code = method === "bad_params" ? -32602 : -32601;
+  const body = method === "initialize" ? {result:{}} : {error:{code, message:"Method not found"}};
+  console.log(JSON.stringify({jsonrpc:"2.0", id, ...body}));
+}
+""", encoding="utf-8")
+            methods = ["prompts/list", "resources/list", "resources/templates/list", "bad_params", "exit"]
+            requests = [{"jsonrpc":"2.0", "id":1, "method":"initialize",
+                         "params":{"protocolVersion":"2025-11-25"}}]
+            requests.extend({"jsonrpc":"2.0", "id":i, "method":method} for i, method in enumerate(methods, 2))
+            for enhanced in ("0", "1"):
+                with self.subTest(enhanced=enhanced):
+                    env = dict(os.environ, SKETCHUP_MCP_UPSTREAM=str(stub), SKETCHUP_MCP_NODE=NODE,
+                               SKETCHUP_MCP_ENHANCED=enhanced)
+                    replies = _run_mcp_session(self.bin_path, requests, env=env)
+                    errors = [item["error"] for item in replies[1:]]
+                    self.assertEqual(errors[:3], [{"code":-32601, "message":"Method not found"}] * 3)
+                    self.assertEqual(errors[3]["code"], -32602)
+                    self.assertEqual(errors[4]["code"], -32603)
+
+    @unittest.skipUnless(NODE, "requires a simulated Node.js desktop upstream")
     def test_desktop_receipts_and_passthrough_reconnect(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
@@ -1083,6 +1112,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     }
     if (name === "save_model") {
       const path = a.path || (base + "/active.skp");
+      if (!("path" in a)) fs.writeFileSync(path, fs.readFileSync(path));
       if (path.endsWith("/empty.skp")) fs.writeFileSync(path, "");
       if (path.endsWith("/fresh.skp")) fs.copyFileSync(base + "/active.skp", path);
       reply = {ok:true, path:path.endsWith("/wrong.skp") ? base + "/active.skp" : path};
@@ -1111,6 +1141,9 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
                 self.assertTrue(reply.get("isError"), reply)
                 self.assertIn("overwrite=true", reply["content"][0]["text"])
             self.assertEqual(good.read_bytes(), before)
+            blank, = self._tool_calls(env, ("save_model", dict(path=" \t ", version="current")))
+            self.assertFalse(blank.get("isError"), blank)
+            self.assertEqual(json.loads(blank["content"][0]["text"])["path"], str(good))
             unchanged = dict(path=str(stale), overwrite=True)
             calls = [
                 ("save_model", unchanged),
@@ -1476,6 +1509,13 @@ module Sketchup
     def folders; []; end
   end
   class FakeModel
+    VERSION_2020 = 20
+    def path; ENV['RUBY_ACTIVE_PATH']; end
+    def save(target, version)
+      raise 'wrong save target or version' unless target == path && version == VERSION_2020
+      FileUtils.cp(ENV.fetch('LEGACY_TEMPLATE'), target)
+      true
+    end
     def active_view; @v ||= FakeView.new; end
     def pages; @p ||= FakePages.new; end
     def layers; @l ||= FakeLayers.new; end
@@ -1483,6 +1523,7 @@ module Sketchup
     def shadow_info; {{}}; end
     def bounds; Geom::BoundingBox.new; end
   end
+  Model = FakeModel
   def self.active_model; @m ||= FakeModel.new; end
 end
 
@@ -1763,6 +1804,21 @@ rl.on('close', () => process.exit(0));
             save_ok_payload = json.loads(r_save_ok[2]["result"]["content"][0]["text"])
             self.assertTrue(save_ok_payload["version_verified"])
             self.assertEqual(save_ok_payload["skp_header_version"], "20.2.172")
+
+            # Run the generated Ruby after switching documents between model_info and save.
+            other_before = other_skp.read_bytes()
+            env = dict(base_env, MOCK_ACTIVE_PATH=str(target_skp), RUBY_ACTIVE_PATH=str(other_skp),
+                       LEGACY_TEMPLATE=str(skp_20_path))
+            save = ("save_model", dict(version="2020", overwrite=True))
+            switched, = self._tool_calls(env, save)
+            self.assertTrue(switched.get("isError"), switched)
+            self.assertIn("Active model changed", switched["content"][0]["text"])
+            self.assertEqual(other_skp.read_bytes(), other_before)
+            self.assertEqual(target_skp.read_bytes(), skp_26_bytes)
+            env["RUBY_ACTIVE_PATH"] = str(target_skp)
+            saved, = self._tool_calls(env, save)
+            self.assertFalse(saved.get("isError"), saved)
+            self.assertEqual(target_skp.read_bytes(), skp_20_bytes)
 
     @unittest.skipUnless(shutil.which("rsync"), "requires rsync")
     def test_p2_install_sh_detects_rust_source_only_changes(self):

@@ -84,6 +84,54 @@ class PsdAuditTest(unittest.TestCase):
                 self.assertTrue(report["photoshop_reopen_required"])
                 self.assertTrue(any("填充为零" in w for w in report["warn"]))
 
+    def test_zero_fill_effect_precedence_and_disabled_styles(self):
+        from psd_tools import PSDImage
+        from psd_tools.constants import EffectOSType, Tag
+        from psd_tools.psd.descriptor import Bool, Descriptor, DescriptorBlock, List, String
+        from psd_tools.psd.effects_layer import CommonStateInfo, ShadowInfo
+
+        def style(enabled, kind=b"FrFX"):
+            return Descriptor(items={b"enab": Bool(enabled), b"present": Bool(True)}, classID=kind)
+
+        def effects(enabled):
+            return {b"masterFXSwitch": Bool(True), b"FrFX": style(enabled)}
+
+        high = Tag.OBJECT_BASED_EFFECTS_LAYER_INFO
+        middle = Tag.OBJECT_BASED_EFFECTS_LAYER_INFO_V0
+        low = Tag.OBJECT_BASED_EFFECTS_LAYER_INFO_V1
+        legacy = {EffectOSType.COMMON_STATE: CommonStateInfo(visible=0),
+                  EffectOSType.DROP_SHADOW: ShadowInfo(version=2, enabled=0, opacity=255)}
+        cases = [
+            ([(high, effects(False)), (middle, effects(True))], 1),
+            ([(middle, effects(False)), (high, effects(True))], 0),
+            ([(middle, effects(True)), (low, effects(False))], 0),
+            ([(middle, {**effects(True), b"frameFXMulti": List([])})], 1),
+            ([(middle, {**effects(True), b"frameFXMulti": List([style(False)])})], 1),
+            ([(middle, {b"frameFXMulti": List([style(False), style(True)]), **effects(False)})], 0),
+            ([(middle, {b"dropShadowMulti": List([style(False, b"DrSh")]),
+                        b"DrSh": style(True, b"DrSh"), b"masterFXSwitch": Bool(True)})], 1),
+            ([(high, {**effects(True), b"masterFXSwitch": Bool(False)})], 1),
+            ([(Tag.EFFECTS_LAYER, legacy)], 1),
+        ]
+        for blocks, code in cases:
+            path = self.build("样式.psd", {"内容": ["标题", "图纸"]})
+            psd = PSDImage.open(path)
+            tagged = psd[0][0].tagged_blocks
+            text = DescriptorBlock(items={b"Txt ": String("主入口")}, classID=b"TxLr")
+            tagged.set_data(Tag.TYPE_TOOL_OBJECT_SETTING, text_version=50, text_data=text, right=20, bottom=20)
+            tagged.set_data(Tag.BLEND_FILL_OPACITY, 0)
+            for tag, items in blocks:
+                tagged.set_data(tag, items=items)
+            with path.open("wb") as stream:
+                psd._record.write(stream)
+            for disabled in AC_MODES:
+                with self.subTest(blocks=blocks, disabled=disabled):
+                    result = subprocess.run(
+                        [sys.executable, str(CLI), str(path), "--expected-text", str(self.checklist("主入口")), "--json"],
+                        capture_output=True, text=True, env=dict(os.environ, AC_TOOLS_DISABLE=disabled))
+                    self.assertEqual(result.returncode, code, result)
+                    self.assertEqual(any("主入口" in m for m in json.loads(result.stdout)["fail"]), code == 1)
+
     def test_fallback_checks_composite_truncation_and_zip_stream_end(self):
         from psd_tools import PSDImage
         path = self.build("合成图.psd", {"内容": ["图纸", "标题"]})

@@ -15,8 +15,11 @@ Key upgrades over upstream:
 
 Self-check:  python3 drawings.py
 """
+from __future__ import annotations
+
 from collections import Counter
 import contextlib
+import hashlib
 import io
 import json
 import logging
@@ -380,6 +383,8 @@ class _DrawingWorker:
                     pass
 
     def call(self, op: str, kwargs: dict, timeout: float = 60.0) -> dict:
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= 3600:
+            return {"ok": False, "error": "Invalid worker timeout: expected 0 < seconds <= 3600"}
         with self._lock:
             self._ensure_started()
             assert self._proc is not None and self._proc.stdin and self._proc.stdout
@@ -395,7 +400,7 @@ class _DrawingWorker:
                 self._proc.stdin.flush()
 
             fd = self._proc.stdout.fileno()
-            deadline = time.monotonic() + max(1.0, float(timeout))
+            deadline = time.monotonic() + max(1.0, timeout)
             buf = bytearray()
             while True:
                 remaining = deadline - time.monotonic()
@@ -470,12 +475,23 @@ def _retarget_inventory(doc):
     # Preserve explicitly assigned colours on downgrade. Older formats
     # can discard true colour/transparency even with unchanged entity counts.
     appearance = Counter()
+    layer_true_colors = {layer.dxf.name: layer.dxf.true_color for layer in doc.layers
+                         if layer.dxf.hasattr("true_color")}
+    multiline_attributes = {}
     for block in doc.blocks:
         for e in block:
+            # ATTRIB children are not separate layout entities. A downgrade
+            # can silently keep just the first line of their embedded MTEXT.
+            if e.dxftype() == "INSERT":
+                for attr in e.attribs:
+                    if attr.has_embedded_mtext_entity:
+                        data = attr.virtual_mtext_entity().text.encode("utf-8")
+                        multiline_attributes[attr.dxf.handle] = hashlib.sha256(data).hexdigest()
             if e.dxf.hasattr("true_color") or e.dxf.hasattr("transparency"):
                 key = (e.dxftype(), e.dxf.get("true_color"), e.dxf.get("transparency"))
                 appearance[str(key)] += 1
     return {"insunits": doc.units, "layouts": sorted(layouts), "appearance": dict(appearance),
+            "layer_true_colors": layer_true_colors, "multiline_attributes": multiline_attributes,
             "total_entities": sum(sum(group.values()) for group in layouts.values()),
             "model_entities": len(doc.modelspace()), "by_layout": layouts, "by_block": blocks}
 

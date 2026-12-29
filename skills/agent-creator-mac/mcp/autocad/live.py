@@ -4,6 +4,8 @@ Communicates over a same-user Unix Domain Socket (`/tmp/autocad_mcp_bridge_<uid>
 with zero port conflicts, zero macOS Firewall dialogs, and zero GUI/Accessibility
 automation.
 """
+from __future__ import annotations
+
 import glob
 import json
 import os
@@ -15,6 +17,7 @@ import time
 import uuid
 from pathlib import Path
 
+import accore
 import drawings
 import render
 
@@ -544,7 +547,6 @@ def snapshot(
                     "Use mode='dxf_preview' for headless rendering or unminimize AutoCAD."
                 ),
             }
-        from accore import atomic_write_bytes
         with tempfile.TemporaryDirectory(prefix="cadwindow") as td:
             frame = Path(td) / "snapshot.png"
             proc = subprocess.run(
@@ -554,7 +556,7 @@ def snapshot(
             data = frame.read_bytes() if frame.is_file() else b""
             if proc.returncode or not data.startswith(b"\x89PNG\r\n\x1a\n"):
                 return {"ok": False, "error": f"Window capture failed: {proc.stderr.strip()}"}
-            atomic_write_bytes(out_path, data)
+            accore.atomic_write_bytes(out_path, data)
         return {
             "ok": True,
             "mode": "window",
@@ -571,7 +573,7 @@ def snapshot(
 
         with tempfile.TemporaryDirectory(prefix="cadmcp_snap_") as td:
             tmp_dxf = Path(td) / "live_snap.dxf"
-            esc = tmp_dxf.as_posix().replace("\\", "\\\\").replace('"', '\\"')
+            esc = accore.lisp_escape(tmp_dxf.as_posix())
             exp = run_lisp(
                 f'(command "_.DXFOUT" "{esc}" "16") T',
                 undo_group=False,

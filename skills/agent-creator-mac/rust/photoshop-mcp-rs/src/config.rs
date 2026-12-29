@@ -90,9 +90,12 @@ pub fn discover_upstream_script() -> Option<PathBuf> {
         }
     }
 
-    if let Ok(codex_home) = env::var("CODEX_HOME") {
-        let trimmed = codex_home.trim();
-        if !trimmed.is_empty() {
+    for key in ["CODEX_HOME", "HERMES_HOME"] {
+        if let Ok(profile) = env::var(key) {
+            let trimmed = profile.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
             candidates.push(
                 PathBuf::from(trimmed)
                     .join("skills/agent-creator-mac")
@@ -108,6 +111,7 @@ pub fn discover_upstream_script() -> Option<PathBuf> {
             ".claude/skills/agent-creator-mac",
             ".gemini/antigravity/skills/agent-creator-mac",
             ".gemini/config/skills/agent-creator-mac",
+            ".gemini/skills/agent-creator-mac",
             ".hermes/skills/agent-creator-mac",
         ] {
             candidates.push(h.join(rel).join(UPSTREAM_REL));
