@@ -1107,3 +1107,99 @@ raise ValueError('drawing failed')
         ov_cir.write_text("0\nSECTION\n2\nENTITIES\n0\nCIRCLE\n5\nC1\n8\n0\n10\n1e308\n20\n0\n40\n1e308\n0\nENDSEC\n0\nEOF\n", encoding="utf-8")
         sum_ov = json.loads(subprocess.run([str(CAD_DXF_BIN), "summary", str(ov_cir)], capture_output=True, text=True, check=True).stdout)
         self.assertTrue(sum_ov.get("incomplete"), sum_ov)
+
+        # R18 CAD checks:
+        # 1. C1: live.snapshot(mode="window") must unpack accore.atomic_write_bytes dict cleanly.
+        win_png = self.root / "win_snap.png"
+        def _fake_sc(cmd, **_kw):
+            Path(cmd[-1]).write_bytes(b"\x89PNG\r\n\x1a\nFAKE_WINDOW_DATA")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        with patch.object(py_live, "status", return_value={"ok": True, "pid": 12345}), \
+             patch.object(py_live, "_find_autocad_window_id", return_value=77), \
+             patch.object(py_live.subprocess, "run", side_effect=_fake_sc):
+            snap_res = py_live.snapshot(str(win_png), mode="window")
+        self.assertTrue(snap_res["ok"], snap_res)
+        self.assertEqual(snap_res["bytes"], len(b"\x89PNG\r\n\x1a\nFAKE_WINDOW_DATA"))
+        self.assertEqual(Path(snap_res["path"]).read_bytes(), b"\x89PNG\r\n\x1a\nFAKE_WINDOW_DATA")
+
+        # 2. C3: SPLINE with knots [0, 0, 1e308, 1e308] must render valid non-empty path without NaN/inf.
+        sp_big = self.root / "r18_spline_1e308.dxf"
+        sp_big.write_text(
+            "0\nSECTION\n2\nENTITIES\n"
+            "0\nSPLINE\n5\nS1\n8\n0\n70\n8\n71\n1\n72\n4\n73\n2\n74\n0\n"
+            "40\n0\n40\n0\n40\n1e308\n40\n1e308\n"
+            "10\n0\n20\n0\n10\n100\n20\n50\n"
+            "0\nENDSEC\n0\nEOF\n",
+            encoding="utf-8",
+        )
+        sp_svg = self.root / "r18_spline_1e308.svg"
+        subprocess.run([str(CAD_DXF_BIN), "preview", str(sp_big), str(sp_svg)], capture_output=True, text=True, check=True)
+        sp_txt = sp_svg.read_text(encoding="utf-8")
+        self.assertIn("<path ", sp_txt)
+        self.assertNotIn("NaN", sp_txt)
+        self.assertNotIn("inf", sp_txt.lower())
+
+        # 3. C4/C7/C8/C9: CLASSES decoy (2, HEADER) before real HEADER; 1001 XDATA/102 appdata isolation on LINE;
+        #    embedded ATTDEF with only 230=-1; stray tag after ENDTAB fails; 62=-2147483648/2147483648 & 70=5000000001 safe.
+        cls_decoy = self.root / "r18_classes_decoy_gb.dxf"
+        cls_decoy.write_bytes(
+            (
+                "0\nSECTION\n2\nCLASSES\n0\nCLASS\n1\nDUMMY\n2\nHEADER\n0\nENDSEC\n"
+                "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n9\n$DWGCODEPAGE\n3\nANSI_936\n0\nENDSEC\n"
+                "0\nSECTION\n2\nENTITIES\n0\nTEXT\n5\nT1\n8\n0\n10\n0\n20\n0\n40\n10\n1\n真实标题\n0\nENDSEC\n0\nEOF\n"
+            ).encode("gb18030")
+        )
+        decoy_svg = self.root / "r18_classes_decoy_gb.svg"
+        subprocess.run([str(CAD_DXF_BIN), "preview", str(cls_decoy), str(decoy_svg)], capture_output=True, text=True, check=True)
+        self.assertIn("真实标题", decoy_svg.read_text(encoding="utf-8"))
+
+        xdata_line = self.root / "r18_xdata_line.dxf"
+        xdata_line.write_text(
+            "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n"
+            "0\nLAYER\n5\nL1\n2\nMINCOL\n62\n-2147483648\n70\n0\n"
+            "0\nLAYER\n5\nL2\n2\nBIGPOS\n62\n2147483648\n70\n0\n"
+            "0\nLAYER\n5\nL3\n2\nFROZ64\n62\n7\n70\n5000000001\n"
+            "0\nENDTAB\n0\nENDSEC\n"
+            "0\nSECTION\n2\nENTITIES\n"
+            "0\nLINE\n5\nE1\n8\nBIGPOS\n10\n0\n20\n0\n11\n100\n21\n0\n"
+            "102\n{MYAPP\n10\n99999\n60\n1\n102\n}\n"
+            "1001\nMYXDATA\n10\n88888\n60\n1\n"
+            "0\nATTDEF\n5\nE2\n100\nAcDbEntity\n8\n0\n100\nAcDbText\n10\n0\n20\n0\n40\n10\n1\nFB\n"
+            "100\nAcDbAttributeDefinition\n3\nP\n2\nT\n70\n2\n71\n4\n"
+            "102\n{APP\n101\nFAKE_EMB\n102\n}\n"
+            "101\nEmbedded Object\n100\nAcDbMText\n10\n10\n20\n0\n230\n-1\n40\n10\n71\n1\n72\n5\n1\nREAL_EMB\n"
+            "0\nENDSEC\n0\nEOF\n",
+            encoding="utf-8",
+        )
+        sum_xd = json.loads(subprocess.run([str(CAD_DXF_BIN), "summary", str(xdata_line)], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(sum_xd["extents"]["max"][0], 100.0, sum_xd["extents"])
+        layers_by_name = {l["name"]: l for l in sum_xd["layers_detail"]}
+        self.assertFalse(layers_by_name["MINCOL"]["on"])
+        self.assertTrue(layers_by_name["BIGPOS"]["on"])
+        self.assertTrue(layers_by_name["FROZ64"]["frozen"])
+
+        stray_endtab = self.root / "r18_stray_after_endtab.dxf"
+        stray_endtab.write_text(
+            "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n0\nLAYER\n5\n1\n2\n0\n0\nENDTAB\n8\nJUNK\n0\nENDSEC\n0\nEOF\n",
+            encoding="utf-8",
+        )
+        p_se = subprocess.run([str(CAD_DXF_BIN), "summary", str(stray_endtab)], capture_output=True, text=True)
+        self.assertNotEqual(p_se.returncode, 0, p_se.stdout)
+
+        # 4. C5/C6: Overflowing INSERT scale 1e308 on LINE/SOLID/HATCH sets incomplete=true in BOTH summary & preview.
+        ov_ins = self.root / "r18_ov_ins.dxf"
+        ov_ins.write_text(
+            "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n5\nB1\n2\nBIGBLK\n10\n0\n20\n0\n"
+            "0\nLINE\n5\nBL1\n8\n0\n10\n0\n20\n0\n11\n10\n21\n0\n"
+            "0\nSOLID\n5\nBS1\n8\n0\n10\n0\n20\n0\n11\n10\n21\n0\n12\n0\n22\n10\n13\n10\n23\n10\n"
+            "0\nENDBLK\n5\nB2\n0\nENDSEC\n"
+            "0\nSECTION\n2\nENTITIES\n"
+            "0\nINSERT\n5\nI1\n8\n0\n2\nBIGBLK\n10\n0\n20\n0\n41\n1e308\n42\n1e308\n"
+            "0\nVIEWPORT\n5\nV1\n67\n1\n69\n2\n68\n2\n10\n50\n20\n50\n40\n100\n41\n100\n12\n0\n22\n0\n45\n10\n"
+            "0\nENDSEC\n0\nEOF\n",
+            encoding="utf-8",
+        )
+        sum_ovi = json.loads(subprocess.run([str(CAD_DXF_BIN), "summary", str(ov_ins)], capture_output=True, text=True, check=True).stdout)
+        self.assertTrue(sum_ovi.get("incomplete"), sum_ovi)
+        prev_ovi = json.loads(subprocess.run([str(CAD_DXF_BIN), "preview", str(ov_ins), str(self.root / "r18_ov_ins.svg"), "--layout", "Layout1"], capture_output=True, text=True, check=True).stdout)
+        self.assertTrue(prev_ovi.get("incomplete"), prev_ovi)

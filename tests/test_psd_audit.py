@@ -961,6 +961,37 @@ class NativePsdAuditTest(unittest.TestCase):
             self.assertEqual(pr_d.returncode, 2, (disable, pr_d.stdout, pr_d.stderr))
             self.assertIn("嵌套过深", pr_d.stderr)
 
+        # 7. R18 (O4): Deep 100-level long-named group hierarchy with 100 default-named layers & 15 empty groups
+        #    must finish fast with bounded memory and identical JSON parity between Rust and Python.
+        long_seg = "G" * 180
+        deep_ok: list[dict] = []
+        for _ in range(100):
+            deep_ok.append({"name": "</Layer group>", "divider": 3, "bounds": (0, 0, 0, 0)})
+        for j in range(100):
+            deep_ok.append({"name": f"图层 {j + 1}", "bounds": (0, 0, 10, 10)})
+        for j in range(15):
+            deep_ok.append({"name": "</Layer group>", "divider": 3, "bounds": (0, 0, 0, 0)})
+            deep_ok.append({"name": f"空子组_{j}", "divider": 1, "bounds": (0, 0, 0, 0)})
+        for i in range(100):
+            deep_ok.append({"name": f"{long_seg}_{i}", "divider": 1, "bounds": (0, 0, 0, 0)})
+        p_deep_ok = self.root / "deep_100_long.psd"
+        p_deep_ok.write_bytes(_build_binary_psd(1, 20, 30, deep_ok, image_data=raw_full))
+        reports = {}
+        for disable in AC_MODES:
+            pr_l = subprocess.run(
+                [sys.executable, str(CLI), str(p_deep_ok), "--json"],
+                capture_output=True, text=True, env=dict(os.environ, AC_TOOLS_DISABLE=disable), timeout=15,
+            )
+            self.assertEqual(pr_l.returncode, 1, (disable, pr_l.stdout, pr_l.stderr))
+            rep_l = json.loads(pr_l.stdout)
+            self.assertEqual(rep_l["counts"]["groups"], 115)
+            self.assertEqual(rep_l["counts"]["layers"], 100)
+            self.assertTrue(any("空图层组 15 个" in w for w in rep_l["warn"]), rep_l["warn"])
+            self.assertTrue(any("默认命名图层 100 个" in w for w in rep_l["warn"]), rep_l["warn"])
+            reports[disable] = rep_l
+        if "0" in reports and "1" in reports:
+            self.assertEqual(reports["0"], reports["1"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -723,6 +723,49 @@ def _in_blender(root):
     with check.assertRaises(ValueError):
         render(seq_blend, "-o", root / "bad_cam.png", "--cameras", bad_cams, "--samples", 1, "--width", 32)
 
+    # R18: <regular_file>/.. rejected on -o/--save-blend, zero up rejected, ±Y look-at fallback non-degenerate,
+    #      non-finite/bool --lights rejected, and explicit malformed --sun JSON raises ValueError.
+    reg_f = root / "reg_parent_blocker"
+    reg_f.write_bytes(b"FILE")
+    leaked_r18 = root / "leaked_r18.png"
+    with check.assertRaises(ValueError):
+        render(seq_blend, "-o", reg_f / ".." / leaked_r18.name, "--samples", 1, "--width", 32)
+    check.assertFalse(leaked_r18.exists())
+    with check.assertRaises(ValueError):
+        render(seq_blend, "--save-blend", reg_f / ".." / "leaked_r18.blend")
+    check.assertFalse((root / "leaked_r18.blend").exists())
+
+    zero_up_cams = root / "zero_up_cams.json"
+    zero_up_cams.write_text('[{"name":"ZeroUp","eye":[0,-5,2],"target":[0,0,0],"up":[0,0,0],"fov":35,"perspective":true}]', encoding="utf-8")
+    with check.assertRaises(ValueError):
+        render(seq_blend, "-o", root / "zu.png", "--cameras", zero_up_cams, "--samples", 1, "--width", 32)
+
+    bad_lights = root / "bad_lights.json"
+    bad_lights.write_text('[{"name":"L1","type":"point","position":[0,0,2],"power_w":NaN}]', encoding="utf-8")
+    with check.assertRaises(ValueError):
+        render(seq_blend, "-o", root / "bl.png", "--lights", bad_lights, "--samples", 1, "--width", 32)
+    bool_lights = root / "bool_lights.json"
+    bool_lights.write_text('[{"name":"L2","type":"point","position":[0,0,2],"power_w":true}]', encoding="utf-8")
+    with check.assertRaises(ValueError):
+        render(seq_blend, "-o", root / "bl2.png", "--lights", bool_lights, "--samples", 1, "--width", 32)
+
+    malformed_sun = root / "malformed_sun.json"
+    malformed_sun.write_text('{not valid json', encoding="utf-8")
+    with check.assertRaises(ValueError):
+        render(seq_blend, "-o", root / "ms.png", "--sun", malformed_sun, "--samples", 1, "--width", 32)
+    bool_sun = root / "bool_sun.json"
+    bool_sun.write_text('{"sun_elevation_deg": true, "sun_azimuth_deg": 45}', encoding="utf-8")
+    with check.assertRaises(ValueError):
+        render(seq_blend, "-o", root / "bs.png", "--sun", bool_sun, "--samples", 1, "--width", 32)
+
+    # Collinear eye->target along ±Y with up=(0,1,0) produces valid orthonormal camera matrix.
+    y_cams = root / "y_axis_cams.json"
+    y_cams.write_text('[{"name":"YCam","eye":[0,-5,0],"target":[0,0,0],"up":[0,1,0],"fov":35,"perspective":true}]', encoding="utf-8")
+    y_out = root / "y_cam_ok.png"
+    res_y = render(seq_blend, "-o", y_out, "--cameras", y_cams, "--camera", "YCam", "--engine", "BLENDER_EEVEE", "--samples", 1, "--width", 32, "--height", 32)
+    check.assertEqual(res_y["active_camera"], "YCam")
+    check.assertTrue(y_out.is_file())
+
     print("HANDOFF_OK")
 
 

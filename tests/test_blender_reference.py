@@ -393,6 +393,14 @@ def _in_blender(root):
     check.assertEqual(p_dim.returncode, 2, p_dim.stdout + p_dim.stderr)
     check.assertFalse(json.loads(p_dim.stderr)["ok"])
 
+    # 8. R18: scene_probe.py must reject `<regular_file>/../leaked_probe_out` without collapsing `..`.
+    reg_file = root / "probe_reg_file"
+    reg_file.write_bytes(b"NOT_A_DIR")
+    leaked_probe = root / "leaked_probe_out"
+    with check.assertRaisesRegex(ValueError, "non-directory parent"):
+        probe["run"](dict(out=reg_file / ".." / leaked_probe.name, render=False))
+    check.assertFalse(leaked_probe.exists())
+
     print("PROBE_OK")
 
 

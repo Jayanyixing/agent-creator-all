@@ -34,6 +34,38 @@ def checked_json(value):
     return json.dumps(value, indent=2, allow_nan=False)
 
 
+def _check_no_nondir_parent_traversal(path: Path) -> None:
+    """Reject macOS Path.resolve() silently collapsing `<regular_file>/..` or `<dangling_symlink>/..`."""
+    parts = path.parts
+    if ".." not in parts:
+        return
+    cur = Path(parts[0]) if path.is_absolute() else Path.cwd()
+    start = 1 if path.is_absolute() else 0
+    for part in parts[start:]:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            try:
+                st = os.lstat(cur)
+            except FileNotFoundError:
+                cur = cur.parent
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                try:
+                    target_st = os.stat(cur)
+                except FileNotFoundError as exc:
+                    raise ValueError(f"Output path traverses through dangling symlink parent: {path}") from exc
+                if not stat.S_ISDIR(target_st.st_mode):
+                    raise ValueError(f"Output path traverses through non-directory parent: {path}")
+                cur = Path(os.path.realpath(cur)).parent
+            else:
+                if not stat.S_ISDIR(st.st_mode):
+                    raise ValueError(f"Output path traverses through non-directory parent: {path}")
+                cur = cur.parent
+        else:
+            cur = cur / part
+
+
 def _same_file(a: Path, b: Path) -> bool:
     a, b = a.resolve(), b.resolve()
     if a == b or (a.exists() and b.exists() and a.samefile(b)):
@@ -365,7 +397,9 @@ def capture(scene, camera, depsgraph, out, index, resolved_landmarks):
 def run(spec):
     scene = bpy.context.scene
     objects, cameras, resolved_landmarks = validate_spec(spec, scene)
-    out = Path(spec["out"]).expanduser().resolve()
+    raw_out = Path(spec["out"]).expanduser()
+    _check_no_nondir_parent_traversal(raw_out)
+    out = raw_out.resolve()
     report_path = out / "scene-probe.json"
     protect_source(report_path, *(capture_path(out, camera, index) for index, camera in enumerate(cameras)))
     out.mkdir(parents=True, exist_ok=spec.get("overwrite", False))

@@ -280,6 +280,7 @@ pub struct BBox2D {
     pub max_x: f64,
     pub max_y: f64,
     pub has_data: bool,
+    pub overflowed: bool,
 }
 
 impl Default for BBox2D {
@@ -290,6 +291,7 @@ impl Default for BBox2D {
             max_x: f64::NEG_INFINITY,
             max_y: f64::NEG_INFINITY,
             has_data: false,
+            overflowed: false,
         }
     }
 }
@@ -302,6 +304,8 @@ impl BBox2D {
             self.max_x = self.max_x.max(p.x);
             self.max_y = self.max_y.max(p.y);
             self.has_data = true;
+        } else {
+            self.overflowed = true;
         }
     }
 
@@ -348,6 +352,23 @@ fn accumulate_entity_bbox(
     if ent.common.invisible {
         return;
     }
+    let prev_overflow = bbox.overflowed;
+    bbox.overflowed = false;
+    accumulate_entity_bbox_inner(doc, ent, xform, z_vec, bbox, expansion);
+    if bbox.overflowed {
+        expansion.partial(ent, "coordinates overflowed f64 bounds");
+    }
+    bbox.overflowed = prev_overflow || bbox.overflowed;
+}
+
+fn accumulate_entity_bbox_inner(
+    doc: &DxfDocument,
+    ent: &Entity,
+    xform: Transform2D,
+    z_vec: Point2,
+    bbox: &mut BBox2D,
+    expansion: &mut Expansion,
+) {
     let ext = ent.common.extrusion;
     let (ocs_tf, ocs_z) = xform.project_ocs(z_vec, ext);
 
@@ -467,9 +488,14 @@ fn accumulate_entity_bbox(
             let c = xform.project_point(z_vec, *center);
             plane.tx = c.x;
             plane.ty = c.y;
+            let major_len = major.x.hypot(major.y).hypot(major.z);
+            if !c.is_finite() || !major_len.is_finite() || !(major_len * ratio.abs()).is_finite() {
+                bbox.overflowed = true;
+                return;
+            }
             let pts = tessellate_ellipse(
                 Point2::new(0.0, 0.0),
-                Point2::new(major.x.hypot(major.y).hypot(major.z), 0.0),
+                Point2::new(major_len, 0.0),
                 *ratio,
                 *start_param,
                 *end_param,
@@ -645,6 +671,16 @@ fn accumulate_entity_bbox(
             // differ only by translation, even for nested, skewed arrays.
             let mut cell = BBox2D::default();
             let child_z = Point2::new(ocs_z.x * zscale, ocs_z.y * zscale);
+            let tf_finite = child_tf.a.is_finite()
+                && child_tf.b.is_finite()
+                && child_tf.c.is_finite()
+                && child_tf.d.is_finite()
+                && child_tf.tx.is_finite()
+                && child_tf.ty.is_finite()
+                && child_z.is_finite();
+            if !tf_finite {
+                expansion.partial(ent, "insert transform overflowed f64 bounds");
+            }
             for (child, tf, z) in children
                 .iter()
                 .map(|e| (e, child_tf, child_z))

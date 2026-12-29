@@ -184,7 +184,7 @@ pub struct Layer {
 
 impl Layer {
     pub fn color_abs(&self) -> i32 {
-        self.raw_color.abs()
+        self.raw_color.saturating_abs()
     }
 
     pub fn is_on(&self) -> bool {

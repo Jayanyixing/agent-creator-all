@@ -398,6 +398,19 @@ class SkpAuditTest(unittest.TestCase):
                 self.assertEqual(p_crc.returncode, 1, (force_py, p_crc.stdout, p_crc.stderr))
                 self.assertFalse(json.loads(p_crc.stdout)["ok"])
 
+                # R18: <regular_file>/../leaked.png must be rejected in BOTH Rust and Python (macOS realpath quirk).
+                reg_blocker = root / f"reg_blocker_{force_py}"
+                reg_blocker.write_bytes(b"REGULAR_FILE")
+                leaked = root / f"leaked_thumb_{force_py}.png"
+                p_nondir = subprocess.run(
+                    [sys.executable, str(SCRIPT), str(skp), "--min-bytes", "64",
+                     "--extract-thumbnail", str(reg_blocker / ".." / leaked.name)],
+                    env=env, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(p_nondir.returncode, 2, (force_py, p_nondir.stdout, p_nondir.stderr))
+                self.assertFalse(leaked.exists(), (force_py, "regular_file/.. leaked thumbnail!"))
+                self.assertEqual(reg_blocker.read_bytes(), b"REGULAR_FILE")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -656,6 +656,22 @@ class NativeDxfQaTest(unittest.TestCase):
             with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
                 self.cli("passed", "check", parity_dxf, "--rules", parity_rules)
 
+        # R18 (C2): R2018 UTF-8 (no BOM) with lowercase 2\nheader/$acadver AND CLASSES before HEADER
+        # must decode as utf-8 in BOTH Rust and Python.
+        utf8_cls_dxf = self.root / "r18_utf8_classes_first.dxf"
+        utf8_cls_dxf.write_bytes(
+            (
+                "  0\nSECTION\n  2\nCLASSES\n  0\nENDSEC\n"
+                "  0\nSECTION\n  2\nheader\n  9\n$acadver\n  1\nac1032\n  9\n$insunits\n 70\n4\n  0\nENDSEC\n"
+                "  0\nSECTION\n  2\nENTITIES\n"
+                "  0\nTEXT\n  5\nAA\n  8\n墙线\n 10\n0.0\n 20\n0.0\n 40\n100.0\n  1\n一层平面\n"
+                "  0\nENDSEC\n  0\nEOF\n"
+            ).encode("utf-8")
+        )
+        for disable in ("0", "1"):
+            with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                self.cli("passed", "check", utf8_cls_dxf, "--rules", gb_rules)
+
         for disable in ("0", "1"):
             with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
                 self.cli("pending", "check", f"{gb_dxf}/", "--rules", gb_rules)

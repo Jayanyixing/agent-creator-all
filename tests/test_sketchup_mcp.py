@@ -2405,6 +2405,37 @@ rl.on('close', () => process.exit(0));
                     r = sess.recv_response(req_id, timeout=20.0)
                     self.assertGreaterEqual(len(r["result"]["tools"]), 65)
 
+    def test_r18_nondir_parent_traversal_and_camera_arg_prevalidation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            reg_file = root / "regular_blocker"
+            reg_file.write_bytes(b"BLOCKER")
+            skp = root / "model.skp"
+            _make_synthetic_skp(skp, "26.0.428")
+            env = dict(os.environ, SKETCHUP_MCP_UPSTREAM=str(root / "missing.mjs"), SKETCHUP_MCP_ENHANCED="1")
+            calls = [
+                ("skp_headless_extract_thumbnail", {"path": str(skp), "output_path": str(reg_file / ".." / "leak.png")}),
+                ("save_model", {"path": str(reg_file / ".." / "leak.skp")}),
+                ("capture_views", {"views": ["iso"], "output_dir": str(reg_file)}),
+                ("capture_views", {"views": ["iso"], "output_dir": str(reg_file / ".." / "leak_dir")}),
+                ("capture_views", {"views": [{"eye": [0, 0, 1000]}]}),
+                ("capture_views", {"views": [{"target": [0, 0, 0]}]}),
+                ("capture_views", {"views": [{"eye": [0, -1000, 500], "target": [0, 0, 0], "up": [0, 0, 0]}]}),
+                ("set_camera", {"eye": [1, 2, 3], "target": [1, 2, 3]}),
+                ("set_camera", {"eye": [0, -1000, 500], "target": [0, 0, 0], "up": [0, 0, 0]}),
+                ("set_camera", {"zoom_to_ids": [1], "direction": [0, 0, 0]}),
+                ("set_camera", {"eye": [0, -1000, 500]}),
+            ]
+            results = self._tool_calls(env, *calls)
+            for idx, res in enumerate(results):
+                self.assertTrue(res.get("isError"), f"case {idx} must error before bridge I/O: {res}")
+                txt = res["content"][0]["text"]
+                self.assertNotIn("missing.mjs", txt, f"case {idx} should fail validation before spawning upstream: {txt}")
+            self.assertFalse((root / "leak.png").exists())
+            self.assertFalse((root / "leak.skp").exists())
+            self.assertFalse((root / "leak_dir").exists())
+            self.assertEqual(reg_file.read_bytes(), b"BLOCKER")
+
 
 if __name__ == "__main__":
     unittest.main()

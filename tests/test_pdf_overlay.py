@@ -581,6 +581,63 @@ class OverlayTest(unittest.TestCase):
         self.assertEqual(r_ov.returncode, 2, f"rc={r_ov.returncode} stderr={r_ov.stderr}")
         self.assertFalse(json.loads(r_ov.stdout)["ok"])
 
+        # R18 (O1): '%' comment smuggling across slot boundary into deep array/stream must return rc=2 JSON.
+        raw_smug = bytearray(b"%PDF-1.6\n")
+        sm_offs = []
+        sm_offs.append(len(raw_smug))
+        raw_smug.extend(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+        sm_offs.append(len(raw_smug))
+        raw_smug.extend(b"2 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 200 200] >>\nendobj\n")
+        sm_offs.append(len(raw_smug))
+        raw_smug.extend(b"3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n")
+        sm_offs.append(len(raw_smug))
+        raw_smug.extend(b"4 0 obj\n<< /Length 16 >>\nstream\n0 0 m 10 0 l S\nendstream\nendobj\n")
+        sm_offs.append(len(raw_smug))
+        raw_smug.extend(b"5 0 obj %")  # no newline before obj 6!
+        sm_offs.append(len(raw_smug))
+        raw_smug.extend(b"6 0 obj\n" + b"[" * 4000 + b"1" + b"]" * 4000 + b"\nendobj\n")
+        sx_sm = len(raw_smug)
+        raw_smug.extend(f"xref\n0 {len(sm_offs)+1}\n0000000000 65535 f \n".encode())
+        for off in sm_offs:
+            raw_smug.extend(f"{off:010d} 00000 n \n".encode())
+        raw_smug.extend(f"trailer\n<< /Size {len(sm_offs)+1} /Root 1 0 R >>\nstartxref\n{sx_sm}\n%%EOF\n".encode())
+        self.gen.write_bytes(raw_smug)
+        r_smug = self.invoke(self.root / "out_smug", pages=(2, 1))
+        self.assertEqual(r_smug.returncode, 2, f"rc={r_smug.returncode} stderr={r_smug.stderr}")
+        self.assertFalse(json.loads(r_smug.stdout)["ok"])
+
+        # R18 (O2): ObjStm duplicate offsets and duplicate object numbers must return rc=2 JSON cleanly.
+        for label, idx_hdr, payload_body in (
+            ("dup_offset", b"10 0 11 0 ", b"(hello)"),
+            ("dup_objnum", b"10 0 10 4 ", b"123 456"),
+            ("empty_slice", b"10 0 11 2 ", b"  (ok)"),
+        ):
+            with self.subTest(label=label):
+                body = idx_hdr + payload_body
+                comp = zlib.compress(body)
+                objstm = (
+                    f"<< /Type /ObjStm /N 2 /First {len(idx_hdr)} /Filter /FlateDecode /Length {len(comp)} >>\n"
+                    f"stream\n"
+                ).encode() + comp + b"\nendstream"
+                plot(self.gen, "1 w 20 30 m 120 30 l S", extras=[objstm])
+                r_dup = self.invoke(self.root / f"out_{label}")
+                self.assertEqual(r_dup.returncode, 2, f"rc={r_dup.returncode} stderr={r_dup.stderr}")
+                self.assertFalse(json.loads(r_dup.stdout)["ok"])
+
+        # R18 (O3): XRef stream with 1-byte rows (/W [1 0 0]) exceeding entry cap must return rc=2 fast.
+        xref_rows = 550_000
+        comp_xref = zlib.compress(b"\x00" * xref_rows)
+        raw_xr = bytearray(b"%PDF-1.6\n")
+        xr_off = len(raw_xr)
+        raw_xr.extend(
+            f"1 0 obj\n<< /Type /XRef /Size {xref_rows} /W [1 0 0] /Filter /FlateDecode /Length {len(comp_xref)} >>\n"
+            f"stream\n".encode() + comp_xref + f"\nendstream\nendobj\nstartxref\n{xr_off}\n%%EOF\n".encode()
+        )
+        self.gen.write_bytes(raw_xr)
+        r_xr = self.invoke(self.root / "out_xref_cap", pages=(2, 1))
+        self.assertEqual(r_xr.returncode, 2, f"rc={r_xr.returncode} stderr={r_xr.stderr}")
+        self.assertFalse(json.loads(r_xr.stdout)["ok"])
+
     def test_wrapper_rejects_empty_and_dir_like_ac_tools_bin(self):
         script = self.root / "skill/scripts/pdf_overlay.py"
         script.parent.mkdir(parents=True, exist_ok=True)

@@ -79,8 +79,15 @@ fn decode_dxf_bytes(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>, DxfLoadEr
         Some(line)
     };
     let mut var: &[u8] = b"";
+    let mut prev_was_section = false;
     while let (Some(code), Some(value)) = (next_line(), next_line()) {
-        if code == b"2" && value.eq_ignore_ascii_case(b"HEADER") {
+        if code == b"0" && value.eq_ignore_ascii_case(b"SECTION") {
+            prev_was_section = true;
+            continue;
+        }
+        let was_section = prev_was_section;
+        prev_was_section = false;
+        if was_section && code == b"2" && value.eq_ignore_ascii_case(b"HEADER") {
             header = true;
         } else if code == b"0"
             && ((header && value.eq_ignore_ascii_case(b"ENDSEC"))
@@ -89,9 +96,9 @@ fn decode_dxf_bytes(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>, DxfLoadEr
             break;
         } else if code == b"9" && header {
             var = value;
-        } else if code == b"1" && var.eq_ignore_ascii_case(b"$ACADVER") {
+        } else if header && code == b"1" && var.eq_ignore_ascii_case(b"$ACADVER") {
             version = value;
-        } else if code == b"3" && var.eq_ignore_ascii_case(b"$DWGCODEPAGE") {
+        } else if header && code == b"3" && var.eq_ignore_ascii_case(b"$DWGCODEPAGE") {
             codepage = value;
         }
     }
@@ -252,19 +259,82 @@ fn try_f64(s: &str) -> Option<f64> {
     s.trim().parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+fn try_i64(s: &str) -> Option<i64> {
+    s.trim().parse::<i64>().ok()
+}
+
 fn try_i32(s: &str) -> Option<i32> {
-    let v = s.trim().parse::<i64>().ok()?;
-    if v >= i32::MIN as i64 && v <= i32::MAX as i64 {
-        Some(v as i32)
-    } else if v >= 0 && v <= u32::MAX as i64 {
-        Some(v as u32 as i32)
-    } else {
-        None
-    }
+    let v = try_i64(s)?;
+    i32::try_from(v).ok()
+}
+
+fn try_flag_bits(s: &str) -> Option<i32> {
+    try_i64(s).map(|v| (v & 0x7FFF_FFFF) as i32)
 }
 
 fn try_u32(s: &str) -> Option<u32> {
     s.trim().parse::<u32>().ok()
+}
+
+/// Strip DXF trailing XDATA (`1001..`), trailing `AcDbXrecord` (`100\nAcDbXrecord..`),
+/// and embedded application-defined `102 { ... 102 }` groups so extension/XDATA tags
+/// never hijack entity geometry, layer, color, visibility, or text fields.
+fn strip_entity_body<'a>(rec: &[Tag<'a>]) -> Vec<Tag<'a>> {
+    let mut out = Vec::with_capacity(rec.len());
+    let mut app_depth = 0usize;
+    for &tag in rec {
+        if tag.code == 1001
+            || (app_depth == 0
+                && tag.code == 100
+                && tag.value.trim().eq_ignore_ascii_case("AcDbXrecord"))
+        {
+            break;
+        }
+        if tag.code == 102 {
+            let vt = tag.value.trim();
+            if vt.starts_with('{') {
+                app_depth += 1;
+            } else if vt.ends_with('}') {
+                app_depth = app_depth.saturating_sub(1);
+            }
+            continue;
+        }
+        if app_depth == 0 {
+            out.push(tag);
+        }
+    }
+    out
+}
+
+/// Find the start of an embedded MTEXT section (`101` or `100\nAcDbMText`) on ATTRIB/ATTDEF,
+/// ignoring tags inside `102 { ... 102 }` appdata and stopping before `1001` XDATA or `AcDbXrecord`.
+fn find_embedded_split(rec: &[Tag<'_>]) -> Option<usize> {
+    let mut app_depth = 0usize;
+    for (idx, &tag) in rec.iter().enumerate() {
+        if tag.code == 1001
+            || (app_depth == 0
+                && tag.code == 100
+                && tag.value.trim().eq_ignore_ascii_case("AcDbXrecord"))
+        {
+            break;
+        }
+        if tag.code == 102 {
+            let vt = tag.value.trim();
+            if vt.starts_with('{') {
+                app_depth += 1;
+            } else if vt.ends_with('}') {
+                app_depth = app_depth.saturating_sub(1);
+            }
+            continue;
+        }
+        if app_depth == 0
+            && (tag.code == 101
+                || (tag.code == 100 && tag.value.trim().eq_ignore_ascii_case("AcDbMText")))
+        {
+            return Some(idx);
+        }
+    }
+    None
 }
 
 struct PairStream<'a> {
@@ -949,8 +1019,6 @@ fn parse_tables(
                     },
                 );
             }
-            let rec = stream.collect_record();
-            validate_record_tags(&rec, "ENDTAB", None, errors);
             in_table = None;
             continue;
         }
@@ -1031,6 +1099,7 @@ fn parse_tables(
 }
 
 fn build_layer(rec: &[Tag<'_>]) -> Option<Layer> {
+    let clean = strip_entity_body(rec);
     let mut handle = String::new();
     let mut name = String::new();
     let mut raw_color = 7;
@@ -1040,7 +1109,7 @@ fn build_layer(rec: &[Tag<'_>]) -> Option<Layer> {
     let mut flags = 0;
     let mut plot = true;
 
-    for &tag in rec {
+    for &tag in &clean {
         let vt = tag.value.trim();
         match tag.code {
             5 => handle = vt.to_string(),
@@ -1057,12 +1126,12 @@ fn build_layer(rec: &[Tag<'_>]) -> Option<Layer> {
             }
             420 => true_color = try_u32(vt),
             70 => {
-                if let Some(v) = try_i32(vt) {
+                if let Some(v) = try_flag_bits(vt) {
                     flags = v;
                 }
             }
             290 => {
-                if let Some(v) = try_i32(vt) {
+                if let Some(v) = try_i64(vt) {
                     plot = v != 0;
                 }
             }
@@ -1090,10 +1159,11 @@ fn build_layer(rec: &[Tag<'_>]) -> Option<Layer> {
 }
 
 fn build_block_record(rec: &[Tag<'_>]) -> Option<BlockRecord> {
+    let clean = strip_entity_body(rec);
     let mut handle = String::new();
     let mut name = String::new();
     let mut layout_handle = String::new();
-    for &tag in rec {
+    for &tag in &clean {
         let vt = tag.value.trim();
         match tag.code {
             5 => handle = vt.to_string(),
@@ -1369,6 +1439,7 @@ fn parse_blocks(
 }
 
 fn build_block_header(rec: &[Tag<'_>]) -> Block {
+    let clean = strip_entity_body(rec);
     let mut name = String::new();
     let mut handle = String::new();
     let mut owner_handle = String::new();
@@ -1376,7 +1447,7 @@ fn build_block_header(rec: &[Tag<'_>]) -> Block {
     let mut xref_path = String::new();
     let mut base = Point3::ZERO;
 
-    for &tag in rec {
+    for &tag in &clean {
         let vt = tag.value.trim();
         match tag.code {
             1 => xref_path = vt.to_string(),
@@ -1385,7 +1456,7 @@ fn build_block_header(rec: &[Tag<'_>]) -> Block {
             5 => handle = vt.to_string(),
             330 => owner_handle = vt.to_string(),
             70 => {
-                if let Some(v) = try_i32(vt) {
+                if let Some(v) = try_flag_bits(vt) {
                     flags = v;
                 }
             }
@@ -1560,11 +1631,12 @@ fn parse_entity_sequence(
                         stream.next();
                         let vrec = stream.collect_record();
                         validate_record_tags(&vrec, "VERTEX", ent_handle.as_deref(), errors);
+                        let vclean = strip_entity_body(&vrec);
                         let mut pt = Point3::ZERO;
                         let mut bulge = 0.0;
                         let mut vflags = 0;
                         let mut face = [0; 4];
-                        for &vtg in &vrec {
+                        for &vtg in &vclean {
                             match vtg.code {
                                 71..=74 => {
                                     face[(vtg.code - 71) as usize] = try_i32(vtg.value).unwrap_or(0)
@@ -1590,7 +1662,7 @@ fn parse_entity_sequence(
                                     }
                                 }
                                 70 => {
-                                    if let Some(v) = try_i32(vtg.value) {
+                                    if let Some(v) = try_flag_bits(vtg.value) {
                                         vflags = v;
                                     }
                                 }
@@ -1648,9 +1720,10 @@ fn parse_entity_sequence(
                 out.push(ent);
             }
             "INSERT" => {
-                let has_attribs = rec
+                let clean_ins = strip_entity_body(&rec);
+                let has_attribs = clean_ins
                     .iter()
-                    .any(|t| t.code == 66 && try_i32(t.value).is_some_and(|v| v != 0));
+                    .any(|t| t.code == 66 && try_i64(t.value).is_some_and(|v| v != 0));
                 let mut ent = build_entity(&etype, &rec, stream.is_r12);
                 if has_attribs {
                     let mut attribs = Vec::new();
@@ -1807,16 +1880,16 @@ fn parse_common(etype: &str, rec: &[Tag<'_>]) -> CommonEntity {
 fn build_entity(etype: &str, rec: &[Tag<'_>], is_r12: bool) -> Entity {
     // R2018 ATTRIB and ATTDEF store a plain first-line fallback and a separate
     // embedded MTEXT record. Group 1, positioning, colour and alignment codes can repeat.
-    let (rec, embedded) = if etype == "ATTRIB" || etype == "ATTDEF" {
-        match rec.iter().position(|t| {
-            t.code == 101 || (t.code == 100 && t.value.trim().eq_ignore_ascii_case("AcDbMText"))
-        }) {
+    let (raw_main, embedded) = if etype == "ATTRIB" || etype == "ATTDEF" {
+        match find_embedded_split(rec) {
             Some(i) => (&rec[..i], Some(&rec[i..])),
             None => (rec, None),
         }
     } else {
         (rec, None)
     };
+    let clean_rec = strip_entity_body(raw_main);
+    let rec = clean_rec.as_slice();
     let mut common = parse_common(etype, rec);
     let kind = match etype {
         "LINE" => {
@@ -1967,7 +2040,7 @@ fn build_entity(etype: &str, rec: &[Tag<'_>], is_r12: bool) -> Entity {
             for &tag in rec {
                 match tag.code {
                     70 => {
-                        if let Some(v) = try_i32(tag.value) {
+                        if let Some(v) = try_flag_bits(tag.value) {
                             closed = (v & 1) != 0;
                         }
                     }
@@ -2012,7 +2085,7 @@ fn build_entity(etype: &str, rec: &[Tag<'_>], is_r12: bool) -> Entity {
             let mut flags = 0;
             for &tag in rec {
                 if tag.code == 70 {
-                    if let Some(v) = try_i32(tag.value) {
+                    if let Some(v) = try_flag_bits(tag.value) {
                         flags = v;
                     }
                 }
@@ -2120,7 +2193,7 @@ fn build_entity(etype: &str, rec: &[Tag<'_>], is_r12: bool) -> Entity {
             for &tag in rec {
                 match tag.code {
                     70 => {
-                        if let Some(v) = try_i32(tag.value) {
+                        if let Some(v) = try_flag_bits(tag.value) {
                             flags = v;
                         }
                     }
@@ -2466,23 +2539,7 @@ fn build_entity(etype: &str, rec: &[Tag<'_>], is_r12: bool) -> Entity {
             let mut text_fields = etype == "TEXT" || is_r12;
             let mut attribute_fields = false;
 
-            let mut appdata_depth = 0usize;
             for &tag in rec {
-                if tag.code == 1001 || (tag.code == 100 && tag.value.trim() == "AcDbXrecord") {
-                    break;
-                }
-                if tag.code == 102 {
-                    let vt = tag.value.trim();
-                    if vt.starts_with('{') {
-                        appdata_depth += 1;
-                    } else if vt == "}" {
-                        appdata_depth = appdata_depth.saturating_sub(1);
-                    }
-                    continue;
-                }
-                if appdata_depth > 0 {
-                    continue;
-                }
                 match tag.code {
                     // ATTRIB/ATTDEF reuse 71/72 after the AcDbText subclass for
                     // attribute type and record count, not text placement.
@@ -2540,14 +2597,14 @@ fn build_entity(etype: &str, rec: &[Tag<'_>], is_r12: bool) -> Entity {
                         }
                     }
                     70 if is_attr => {
-                        if let Some(v) = try_i32(tag.value) {
+                        if let Some(v) = try_flag_bits(tag.value) {
                             common.invisible |= (v & 1) != 0;
                             if etype == "ATTDEF" {
                                 attdef_constant = (v & 2) != 0;
                             }
                         }
                     }
-                    71 if text_fields => generation_flags = try_i32(tag.value).unwrap_or(0),
+                    71 if text_fields => generation_flags = try_flag_bits(tag.value).unwrap_or(0),
                     71 if is_attr => multiline = matches!(try_i32(tag.value), Some(2 | 4)),
                     72 if !attribute_fields => {
                         if let Some(v) = try_i32(tag.value) {
@@ -2573,36 +2630,17 @@ fn build_entity(etype: &str, rec: &[Tag<'_>], is_r12: bool) -> Entity {
                     embedded.and_then(|tags| tags.split_first())
                 {
                     // Only the first embedded object belongs to this text; stop before any
-                    // subsequent embedded object, trailing AcDbXrecord, or XDATA (1001).
-                    let end = body
+                    // subsequent top-level embedded object, trailing AcDbXrecord, or XDATA (1001).
+                    let body_stripped = strip_entity_body(body);
+                    let end = body_stripped
                         .iter()
-                        .position(|t| {
-                            t.code == 101
-                                || t.code == 1001
-                                || (t.code == 100 && t.value.trim() == "AcDbXrecord")
-                        })
-                        .unwrap_or(body.len());
-                    let multiple = body.get(end).is_some_and(|t| t.code == 101);
-                    let body = &body[..end];
-                    let mut body_clean: Vec<Tag<'_>> = Vec::with_capacity(body.len());
-                    let mut bd = 0usize;
-                    for &t in body {
-                        if t.code == 102 {
-                            let vt = t.value.trim();
-                            if vt.starts_with('{') {
-                                bd += 1;
-                            } else if vt == "}" {
-                                bd = bd.saturating_sub(1);
-                            }
-                            continue;
-                        }
-                        if bd == 0 {
-                            body_clean.push(t);
-                        }
-                    }
+                        .position(|t| t.code == 101)
+                        .unwrap_or(body_stripped.len());
+                    let multiple = body_stripped.get(end).is_some_and(|t| t.code == 101);
+                    let body_clean = &body_stripped[..end];
                     let parent_extrusion = common.extrusion;
-                    let mut mtext = build_entity("MTEXT", &body_clean, is_r12);
-                    if body_clean.iter().any(|t| t.code == 210) {
+                    let mut mtext = build_entity("MTEXT", body_clean, is_r12);
+                    if body_clean.iter().any(|t| matches!(t.code, 210 | 220 | 230)) {
                         common.extrusion = mtext.common.extrusion;
                     }
                     if let EntityKind::MText {
@@ -2720,23 +2758,7 @@ fn build_entity(etype: &str, rec: &[Tag<'_>], is_r12: bool) -> Entity {
             let mut ref_width = 0.0;
             let mut rotation_deg = 0.0;
             let mut attachment = 1;
-            let mut appdata_depth = 0usize;
             for &tag in rec {
-                if tag.code == 1001 || (tag.code == 100 && tag.value.trim() == "AcDbXrecord") {
-                    break;
-                }
-                if tag.code == 102 {
-                    let vt = tag.value.trim();
-                    if vt.starts_with('{') {
-                        appdata_depth += 1;
-                    } else if vt == "}" {
-                        appdata_depth = appdata_depth.saturating_sub(1);
-                    }
-                    continue;
-                }
-                if appdata_depth > 0 {
-                    continue;
-                }
                 match tag.code {
                     3 => text_chunks.push_str(tag.value),
                     1 => tail_text.push_str(tag.value),
@@ -2918,7 +2940,7 @@ fn build_entity(etype: &str, rec: &[Tag<'_>], is_r12: bool) -> Entity {
                         }
                     }
                     90 => {
-                        if let Some(v) = try_i32(vt) {
+                        if let Some(v) = try_flag_bits(vt) {
                             flags = v;
                         }
                     }

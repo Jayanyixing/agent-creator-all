@@ -172,7 +172,7 @@ impl Desktop {
                     let parent = raw_path
                         .parent()
                         .ok_or_else(|| format!("Invalid output path: {file}"))?;
-                    let resolved = crate::headless::normalize_path_best_effort(parent).join(leaf);
+                    let resolved = crate::headless::normalize_dir_target(parent)?.join(leaf);
                     if resolved.symlink_metadata().is_ok_and(|m| m.is_dir()) || resolved.is_dir() {
                         return Err(format!(
                             "Output path is an existing directory: {}",

@@ -99,19 +99,29 @@ def _reject_nonfinite_json(token: str):
     raise ValueError(f"Non-finite JSON constant not allowed: {token}")
 
 
-def _load_sun_angles(sun_path: Path) -> tuple[float, float] | None:
+def _load_sun_angles(sun_path: Path, *, explicit: bool = False) -> tuple[float, float] | None:
     """Return (elevation_deg, azimuth_deg) from a SketchUp _sun.json if daytime sun is available."""
     try:
         data = json.loads(sun_path.read_text(encoding="utf-8"), parse_constant=_reject_nonfinite_json)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError) as exc:
+        if explicit:
+            raise ValueError(f"Invalid --sun JSON {sun_path}: {exc}") from exc
+        return None
+    if not isinstance(data, dict):
+        if explicit:
+            raise ValueError(f"Invalid --sun JSON {sun_path}: expected JSON object")
         return None
     elev = data.get("sun_elevation_deg")
     az = data.get("sun_azimuth_deg")
+    if isinstance(elev, bool) or isinstance(az, bool):
+        raise ValueError("Sun JSON angles must be finite numbers, not booleans")
     if isinstance(elev, (int, float)) and isinstance(az, (int, float)):
         if not (math.isfinite(elev) and math.isfinite(az)):
             raise ValueError("Sun JSON angles must be finite numbers")
         if elev > 0.5:
             return (float(elev), float(az))
+    elif explicit and (elev is not None or az is not None):
+        raise ValueError("Sun JSON angles must be finite numbers")
     return None
 
 
@@ -149,6 +159,37 @@ def _check_metadata_files(args):
             raise FileNotFoundError(f"--{key} requires a regular file: {path}")
 
 
+def _check_no_nondir_parent_traversal(path: Path) -> None:
+    """Reject `<regular_file>/..` and `<regular_file>/child` before macOS `Path.resolve()` strips `..`."""
+    cur = Path("/") if path.is_absolute() else Path.cwd()
+    for part in path.parts:
+        if part in ("/", os.sep, "", "."):
+            continue
+        if part == "..":
+            try:
+                st = os.lstat(cur)
+            except OSError:
+                cur = cur.parent
+                continue
+            import stat as _stat
+            if _stat.S_ISLNK(st.st_mode):
+                try:
+                    canon = cur.resolve(strict=True)
+                except OSError as exc:
+                    raise ValueError(f"Cannot resolve symlink parent '{cur}': {exc}") from exc
+                if not canon.is_dir():
+                    raise ValueError(f"Parent path is not a directory: {cur}")
+                cur = canon.parent
+            elif not _stat.S_ISDIR(st.st_mode):
+                raise ValueError(f"Parent path is not a directory: {cur}")
+            else:
+                cur = cur.parent
+            continue
+        if cur.exists() and not cur.is_dir():
+            raise ValueError(f"Parent path is not a directory: {cur}")
+        cur = cur / part
+
+
 def _check_outputs(args, src, live_project):
     if args.info and (args.save_blend or args.output):
         raise ValueError("--info is read-only. Request file outputs separately.")
@@ -178,6 +219,7 @@ def _check_outputs(args, src, live_project):
     for dest, suffix in [(args.output, ".png"), (args.save_blend, ".blend")]:
         if not dest:
             continue
+        _check_no_nondir_parent_traversal(dest)
         resolved = dest.resolve()
         if dest.suffix.lower() != suffix or resolved.suffix.lower() != suffix:
             raise ValueError(f"Expected a {suffix} output path: {dest}")
@@ -497,7 +539,7 @@ def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False
 
     flags = {opt.partition("=")[0] for opt in raw_argv if opt.startswith("--")}
     sky_flags = {"--sky-strength", "--sun-elevation", "--sun-rotation", "--sun"}
-    angles = _load_sun_angles(sun_path) if sun_path and sun_path.is_file() and not args.no_sky else None
+    angles = _load_sun_angles(sun_path, explicit=bool(args.sun)) if sun_path and sun_path.is_file() and not args.no_sky else None
     fallback_elev, fallback_rot = angles or (35.0, 35.0)
     elevation = args.sun_elevation if args.sun_elevation is not None else fallback_elev
     rotation = args.sun_rotation if args.sun_rotation is not None else fallback_rot
@@ -631,7 +673,8 @@ def _look_at(obj, eye, target, up, Matrix, Vector) -> None:
     f = (target - eye).normalized()
     r = f.cross(up)
     if r.length < 1e-6:
-        r = f.cross(Vector((0.0, 1.0, 0.0)))
+        fallback = Vector((1.0, 0.0, 0.0)) if abs(f.y) > 0.9 else Vector((0.0, 1.0, 0.0))
+        r = f.cross(fallback)
     r.normalize()
     u = r.cross(f)
     obj.matrix_world = Matrix((
@@ -649,7 +692,7 @@ def _load_cameras(bpy, sc, cams_path: Path, Matrix, Vector):
         name = c["name"]
         eye_v = c["eye"]
         tgt_v = c["target"]
-        up_v = c.get("up") or (0.0, 0.0, 1.0)
+        up_v = c.get("up") if c.get("up") is not None else (0.0, 0.0, 1.0)
         for label, vec in (("eye", eye_v), ("target", tgt_v), ("up", up_v)):
             if not isinstance(vec, (list, tuple)) or len(vec) != 3 or not all(
                 isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in vec
@@ -657,6 +700,8 @@ def _load_cameras(bpy, sc, cams_path: Path, Matrix, Vector):
                 raise ValueError(f"Camera {name!r} has invalid {label} vector")
         if math.dist(eye_v, tgt_v) <= 1e-6:
             raise ValueError(f"Camera {name!r} eye and target must be distinct points")
+        if math.hypot(up_v[0], up_v[1], up_v[2]) <= 1e-6:
+            raise ValueError(f"Camera {name!r} up vector must be non-zero")
         data = bpy.data.cameras.new(name)
         data.sensor_fit = "VERTICAL"
         if c.get("perspective", True) and c.get("fov") is not None:
@@ -689,22 +734,42 @@ def _load_cameras(bpy, sc, cams_path: Path, Matrix, Vector):
 
 
 def _load_lights(bpy, sc, lights_path: Path) -> None:
-    lights = json.loads(lights_path.read_text(encoding="utf-8"))
+    lights = json.loads(lights_path.read_text(encoding="utf-8"), parse_constant=_reject_nonfinite_json)
     if not lights:
         return
+    if not isinstance(lights, list):
+        raise ValueError("Lights JSON must be a list of light objects")
     # Collection names are file-wide. Reusing one could edit a different scene.
     coll = bpy.data.collections.new("LT lights")
     sc.collection.children.link(coll)
     for i, lt in enumerate(lights):
+        if not isinstance(lt, dict):
+            raise ValueError(f"Light entry {i} must be an object")
+        ps = lt.get("plan_size")
+        ctr = lt.get("center")
+        bottom = lt.get("bottom")
+        yaw = lt.get("yaw", 0.0)
+        if not (isinstance(ps, (list, tuple)) and len(ps) == 2 and all(
+            isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) and x > 0 for x in ps
+        )):
+            raise ValueError(f"Light entry {i} has invalid plan_size")
+        if not (isinstance(ctr, (list, tuple)) and len(ctr) >= 2 and all(
+            isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in ctr[:3]
+        )):
+            raise ValueError(f"Light entry {i} has invalid center")
+        if not (isinstance(bottom, (int, float)) and not isinstance(bottom, bool) and math.isfinite(bottom)):
+            raise ValueError(f"Light entry {i} has invalid bottom")
+        if not (isinstance(yaw, (int, float)) and not isinstance(yaw, bool) and math.isfinite(yaw)):
+            raise ValueError(f"Light entry {i} has invalid yaw")
         d = bpy.data.lights.new(f"{lt['tag']} {i + 1}", "AREA")
         d.shape = "RECTANGLE"
-        d.size = max(lt["plan_size"][0] / 1000.0, 0.05)
-        d.size_y = max(lt["plan_size"][1] / 1000.0, 0.05)
+        d.size = max(ps[0] / 1000.0, 0.05)
+        d.size_y = max(ps[1] / 1000.0, 0.05)
         d.energy = 20.0
         d.color = (1.0, 0.93, 0.84)
         ob = bpy.data.objects.new(d.name, d)
-        ob.location = (lt["center"][0] / 1000.0, lt["center"][1] / 1000.0, lt["bottom"] / 1000.0 - 0.005)
-        ob.rotation_euler = (0.0, 0.0, math.radians(lt.get("yaw", 0.0)))
+        ob.location = (ctr[0] / 1000.0, ctr[1] / 1000.0, bottom / 1000.0 - 0.005)
+        ob.rotation_euler = (0.0, 0.0, math.radians(yaw))
         if hasattr(ob, "visible_camera"):
             ob.visible_camera = False
         coll.objects.link(ob)

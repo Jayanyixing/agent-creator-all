@@ -368,6 +368,7 @@ fn emit_polyline_with_prescale<F>(
                     };
                     let inv_back = 1.0 / inv;
                     let n = spts.len();
+                    let mut unscale_ok = true;
                     for i in 0..(n - 1 + usize::from(closed)) {
                         if let Some([c0, c1]) = s_outer.trim_segment(spts[i], spts[(i + 1) % n]) {
                             let q0 = Point2::new(c0.x * inv_back, c0.y * inv_back);
@@ -379,8 +380,13 @@ fn emit_polyline_with_prescale<F>(
                                     color,
                                     lineweight_mm: lw_mm,
                                 });
+                            } else {
+                                unscale_ok = false;
                             }
                         }
+                    }
+                    if !unscale_ok {
+                        expansion.partial(ent, "coordinates overflowed f64 projection");
                     }
                     return;
                 }
@@ -405,19 +411,19 @@ fn prescale_and_clip_polygon<F>(
     clip: ClipRect,
     mag: f64,
     mut map_scaled: F,
-) -> Option<Vec<Point2>>
+) -> Result<Option<Vec<Point2>>, ()>
 where
     F: FnMut(f64, usize) -> Point2,
 {
     let inv = 1.0 / (mag.max(1.0) * 4.0);
     if !inv.is_finite() || inv <= 0.0 {
-        return None;
+        return Err(());
     }
     let mut spts = Vec::with_capacity(raw_len);
     for idx in 0..raw_len {
         let p = map_scaled(inv, idx);
         if !p.is_finite() {
-            return None;
+            return Err(());
         }
         spts.push(p);
     }
@@ -430,18 +436,21 @@ where
     };
     let clipped = clip_polygon_to_rect(&spts, &s_outer);
     if clipped.len() < 3 {
-        return None;
+        return Ok(None);
     }
     let inv_back = 1.0 / inv;
-    let unscaled: Vec<Point2> = clipped
-        .into_iter()
-        .map(|p| Point2::new(p.x * inv_back, p.y * inv_back))
-        .filter(|p| p.is_finite())
-        .collect();
+    let mut unscaled = Vec::with_capacity(clipped.len());
+    for p in clipped {
+        let q = Point2::new(p.x * inv_back, p.y * inv_back);
+        if !q.is_finite() {
+            return Err(());
+        }
+        unscaled.push(q);
+    }
     if unscaled.len() >= 3 {
-        Some(unscaled)
+        Ok(Some(unscaled))
     } else {
-        None
+        Ok(None)
     }
 }
 
@@ -1046,6 +1055,7 @@ fn emit_entity(
                 });
             } else if start.is_finite() && end.is_finite() {
                 // Pre-scale by inverse magnification when viewport scale s > 1 overflows +/-1e308.
+                let mut handled = false;
                 if let Some(clip) = target.clip_cull {
                     let mag = xform.scale_approx().max(1.0);
                     let inv = 1.0 / (mag * 4.0);
@@ -1061,28 +1071,34 @@ fn emit_entity(
                         let sz = Point2::new(z_vec.x * inv, z_vec.y * inv);
                         let sp0 = apply_pt3(sxf, sz, *start);
                         let sp1 = apply_pt3(sxf, sz, *end);
-                        let outer = safe_outer_clip(clip);
-                        let s_outer = ClipRect {
-                            min_x: outer.min_x * inv,
-                            max_x: outer.max_x * inv,
-                            min_y: outer.min_y * inv,
-                            max_y: outer.max_y * inv,
-                        };
-                        if let Some([c0, c1]) = s_outer.trim_segment(sp0, sp1) {
-                            let inv_back = 1.0 / inv;
-                            let q0 = Point2::new(c0.x * inv_back, c0.y * inv_back);
-                            let q1 = Point2::new(c1.x * inv_back, c1.y * inv_back);
-                            if q0.is_finite() && q1.is_finite() {
-                                target.push_polyline(PolylinePrim {
-                                    points: vec![q0, q1],
-                                    closed: false,
-                                    color,
-                                    lineweight_mm: lw_mm,
-                                });
+                        if sp0.is_finite() && sp1.is_finite() {
+                            let outer = safe_outer_clip(clip);
+                            let s_outer = ClipRect {
+                                min_x: outer.min_x * inv,
+                                max_x: outer.max_x * inv,
+                                min_y: outer.min_y * inv,
+                                max_y: outer.max_y * inv,
+                            };
+                            if let Some([c0, c1]) = s_outer.trim_segment(sp0, sp1) {
+                                let inv_back = 1.0 / inv;
+                                let q0 = Point2::new(c0.x * inv_back, c0.y * inv_back);
+                                let q1 = Point2::new(c1.x * inv_back, c1.y * inv_back);
+                                if q0.is_finite() && q1.is_finite() {
+                                    target.push_polyline(PolylinePrim {
+                                        points: vec![q0, q1],
+                                        closed: false,
+                                        color,
+                                        lineweight_mm: lw_mm,
+                                    });
+                                    handled = true;
+                                }
+                            } else {
+                                handled = true;
                             }
                         }
                     }
-                } else {
+                }
+                if !handled {
                     expansion.partial(ent, "coordinates overflowed f64 projection");
                 }
             }
@@ -1091,6 +1107,8 @@ fn emit_entity(
             let p = apply_pt3(xform, z_vec, *location);
             if p.is_finite() {
                 target.push_point(PointPrim { pos: p, color });
+            } else if location.is_finite() {
+                expansion.partial(ent, "coordinates overflowed f64 projection");
             }
         }
         EntityKind::Circle { center, radius } => {
@@ -1656,7 +1674,7 @@ fn emit_entity(
                     } else {
                         (ocs_tf, ocs_z)
                     };
-                    prescale_and_clip_polygon(
+                    match prescale_and_clip_polygon(
                         raw_ordered.len(),
                         clip,
                         tf.scale_approx(),
@@ -1676,8 +1694,14 @@ fn emit_entity(
                                 s_tf.project_point(s_z, raw_ordered[idx])
                             }
                         },
-                    )
-                    .unwrap_or_default()
+                    ) {
+                        Ok(Some(clipped)) => clipped,
+                        Ok(None) => Vec::new(),
+                        Err(()) => {
+                            expansion.partial(ent, "coordinates overflowed f64 projection");
+                            Vec::new()
+                        }
+                    }
                 } else {
                     expansion.partial(ent, "coordinates overflowed f64 projection");
                     Vec::new()
@@ -1728,7 +1752,7 @@ fn emit_entity(
                 }
                 if raw_loop.iter().all(|p| p.is_finite()) {
                     if let Some(clip) = clip_opt {
-                        return prescale_and_clip_polygon(
+                        return match prescale_and_clip_polygon(
                             raw_loop.len(),
                             clip,
                             ocs_tf.scale_approx(),
@@ -1743,7 +1767,13 @@ fn emit_entity(
                                 };
                                 s_tf.apply(raw_loop[idx])
                             },
-                        );
+                        ) {
+                            Ok(clipped) => clipped,
+                            Err(()) => {
+                                expansion.partial(ent, "coordinates overflowed f64 projection");
+                                None
+                            }
+                        };
                     }
                     expansion.partial(ent, "coordinates overflowed f64 projection");
                     return None;
@@ -2271,6 +2301,9 @@ pub(crate) fn project_mtext(
     }
     let pos = apply_pt3(xform, z_vec, *insert);
     if !pos.is_finite() {
+        if insert.is_finite() {
+            expansion.partial(ent, "coordinates overflowed f64 projection");
+        }
         return None;
     }
     let plane = match x_dir {
@@ -2392,6 +2425,9 @@ pub(crate) fn project_text(
     };
     let pos = ocs_tf.project_point(z_vec, anchor);
     if !pos.is_finite() {
+        if anchor.is_finite() {
+            expansion.partial(ent, "coordinates overflowed f64 projection");
+        }
         return None;
     }
     let plane = ocs_tf

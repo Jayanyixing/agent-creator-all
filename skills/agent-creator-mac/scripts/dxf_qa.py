@@ -222,32 +222,39 @@ def validate_pairs(stream):
     raise ValueError("Missing ENDSEC and EOF" if in_section else "Missing EOF")
 
 
-def _sniff_dxf_codepage(payload: bytes) -> str:
+def _sniff_dxf_header_meta(payload: bytes) -> tuple[str, str]:
     lines = payload.splitlines()
     in_header = False
     cur_var = ""
+    acadver = ""
+    codepage = ""
     i = 0
-    limit = min(len(lines) - 1, 100_000)
+    limit = min(len(lines) - 1, 200_000)
     while i < limit:
         code = lines[i].strip().decode("ascii", errors="ignore")
         val = lines[i + 1].strip().decode("ascii", errors="ignore")
         i += 2
-        if code == "0" and val == "SECTION" and i < limit:
-            c2 = lines[i].strip().decode("ascii", errors="ignore")
-            v2 = lines[i + 1].strip().decode("ascii", errors="ignore")
-            i += 2
-            if c2 == "2" and v2.upper() == "HEADER":
-                in_header = True
+        if code == "0" and val.upper() == "SECTION":
+            if i < limit:
+                c2 = lines[i].strip().decode("ascii", errors="ignore")
+                v2 = lines[i + 1].strip().decode("ascii", errors="ignore")
+                i += 2
+                if c2 == "2" and v2.upper() == "HEADER":
+                    in_header = True
             continue
         if not in_header:
+            if code == "0" and val.upper() == "EOF":
+                break
             continue
-        if code == "0" and val == "ENDSEC":
+        if code == "0" and val.upper() in ("ENDSEC", "EOF"):
             break
         if code == "9":
             cur_var = val.upper()
+        elif cur_var == "$ACADVER" and code == "1":
+            acadver = val.upper()
         elif cur_var == "$DWGCODEPAGE" and code == "3":
-            return val.upper()
-    return ""
+            codepage = val.upper()
+    return acadver, codepage
 
 
 def _normalize_header_casing(text: str) -> str:
@@ -286,11 +293,11 @@ def read_dxf(path):
     if data.startswith(b"AutoCAD Binary DXF"):
         raise ValueError("Only text DXF is supported")
     payload = data.removeprefix(b"\xef\xbb\xbf")
-    info = ezdxf.lldxf.validator.dxf_info(io.TextIOWrapper(io.BytesIO(payload), encoding="ascii", errors="ignore"))
-    if info.version.upper() >= "AC1021" or len(payload) != len(data):
+    acadver, cp = _sniff_dxf_header_meta(payload)
+    if acadver >= "AC1021" or len(payload) != len(data):
         encoding = "utf-8"
     else:
-        cp = _sniff_dxf_codepage(payload)
+        info = ezdxf.lldxf.validator.dxf_info(io.TextIOWrapper(io.BytesIO(payload), encoding="ascii", errors="ignore"))
         cp_map = {
             "UTF-8": "utf-8", "UTF8": "utf-8",
             "ANSI_936": "gb18030", "GBK": "gb18030", "GB2312": "gb18030", "GB18030": "gb18030", "CP936": "gb18030",

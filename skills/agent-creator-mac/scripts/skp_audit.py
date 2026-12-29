@@ -71,11 +71,14 @@ def _is_dir_like_path(raw: str) -> bool:
 
 
 def _normalize_path_best_effort(path: Path) -> Path:
-    """Resolve symlinks before `..` and canonicalize existing ancestors (matches rust/paths.rs)."""
-    try:
-        return path.resolve(strict=True)
-    except OSError:
-        pass
+    """Resolve symlinks before `..`, reject `<regular_file>/..` (macOS realpath bypass), and canonicalize existing ancestors."""
+    expanded = path.expanduser()
+    has_parent_dir = ".." in expanded.parts
+    if not has_parent_dir:
+        try:
+            return expanded.resolve(strict=True)
+        except OSError:
+            pass
 
     def _walk(base: Path, target: Path, links: list[int]) -> Path:
         parts = target.parts
@@ -86,8 +89,29 @@ def _normalize_path_best_effort(path: Path) -> Path:
             if part in ("", "."):
                 continue
             if part == "..":
-                base = base.parent
+                try:
+                    st = os.lstat(base)
+                except OSError:
+                    base = base.parent
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    if links[0] <= 0:
+                        raise ValueError(f"Too many symlink levels in '{path}'")
+                    links[0] -= 1
+                    try:
+                        canon = base.resolve(strict=True)
+                    except OSError as exc:
+                        raise ValueError(f"Cannot resolve symlink '{base}': {exc}") from exc
+                    if not canon.is_dir():
+                        raise ValueError(f"Not a directory: '{base}'")
+                    base = canon.parent
+                elif not stat.S_ISDIR(st.st_mode):
+                    raise ValueError(f"Not a directory: '{base}'")
+                else:
+                    base = base.parent
                 continue
+            if base.exists() and not base.is_dir():
+                raise ValueError(f"Not a directory: '{base}'")
             base = base / part
             if links[0] > 0:
                 try:
@@ -108,7 +132,7 @@ def _normalize_path_best_effort(path: Path) -> Path:
         cwd = Path.cwd().resolve(strict=True)
     except OSError:
         cwd = Path.cwd()
-    resolved = _walk(cwd, path.expanduser(), [40])
+    resolved = _walk(cwd, expanded, [40])
     try:
         return resolved.resolve(strict=True)
     except OSError:

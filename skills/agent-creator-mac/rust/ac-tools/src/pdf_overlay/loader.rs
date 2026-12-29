@@ -33,15 +33,18 @@ fn is_pdf_delim(b: u8) -> bool {
 
 /// Non-recursive pre-scan of PDF object syntax to prevent `lopdf`'s recursive
 /// parser from overflowing the stack on maliciously nested arrays/dictionaries.
-/// Non-recursive pre-scan of PDF object syntax to prevent `lopdf`'s recursive
-/// parser from overflowing the stack on maliciously nested arrays/dictionaries.
-/// When `stop_at_object_end` is true and the scan stops at the `stream` keyword,
-/// returns `Ok(Some(stream_kw_offset))`; otherwise returns `Ok(None)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObjectEnd {
+    EndObj,
+    Stream(usize),
+    Eof,
+}
+
 fn check_object_nesting(
     bytes: &[u8],
     stop_at_object_end: bool,
     require_balanced: bool,
-) -> Result<Option<usize>> {
+) -> Result<ObjectEnd> {
     let mut i = 0usize;
     let mut depth = 0usize;
     let n = bytes.len();
@@ -126,7 +129,11 @@ fn check_object_nesting(
             for kw in [&b"endobj"[..], &b"stream"[..]] {
                 let end = i + kw.len();
                 if bytes.get(i..end) == Some(kw) && (end == n || is_pdf_delim(bytes[end])) {
-                    return Ok((kw == b"stream").then_some(i));
+                    return Ok(if kw == b"stream" {
+                        ObjectEnd::Stream(i)
+                    } else {
+                        ObjectEnd::EndObj
+                    });
                 }
             }
         }
@@ -135,7 +142,7 @@ fn check_object_nesting(
     if require_balanced && depth != 0 {
         return Err("Unbalanced PDF object delimiters".into());
     }
-    Ok(None)
+    Ok(ObjectEnd::Eof)
 }
 
 // Read one indirect object without loading the document's other streams.
@@ -203,7 +210,16 @@ fn trailer(bytes: &[u8]) -> Result<Dictionary> {
     }
 }
 
-fn classic(mut bytes: &[u8]) -> Result<(Xref, Dictionary)> {
+const MAX_XREF_ENTRIES: usize = 500_000;
+
+fn debit_xref_entries(remaining: &mut usize, n: usize) -> Result<()> {
+    *remaining = remaining
+        .checked_sub(n)
+        .ok_or("PDF cross-reference entry limit exceeded")?;
+    Ok(())
+}
+
+fn classic(mut bytes: &[u8], xref_budget: &mut usize) -> Result<(Xref, Dictionary)> {
     let mut refs = Xref::new(0, XrefType::CrossReferenceTable);
     loop {
         skip(&mut bytes);
@@ -214,6 +230,7 @@ fn classic(mut bytes: &[u8]) -> Result<(Xref, Dictionary)> {
         }
         let start = uint(&mut bytes)?;
         let count = uint(&mut bytes)?;
+        debit_xref_entries(xref_budget, count as usize)?;
         let end = start.checked_add(count).ok_or("Invalid PDF xref range")?;
         for num in start..end {
             let offset = uint(&mut bytes)?;
@@ -327,7 +344,12 @@ fn decode(s: &mut Stream, budget: &mut usize, doc: &Document) -> Result<()> {
     Ok(())
 }
 
-fn xref_stream(data: &[u8], offset: u32, budget: &mut usize) -> Result<(Xref, Dictionary)> {
+fn xref_stream(
+    data: &[u8],
+    offset: u32,
+    budget: &mut usize,
+    xref_budget: &mut usize,
+) -> Result<(Xref, Dictionary)> {
     let mut input = data
         .get(offset as usize..)
         .ok_or("Invalid cross-reference offset")?;
@@ -385,11 +407,13 @@ fn xref_stream(data: &[u8], offset: u32, budget: &mut usize) -> Result<(Xref, Di
     if width == 0 || rows > s.content.len() / width {
         return Err("Invalid PDF XRef data length".into());
     }
+    debit_xref_entries(xref_budget, rows)?;
     decode_xref_stream(s).map_err(error)
 }
 
 fn sections(data: &[u8], budget: &mut usize) -> Result<Document> {
     let mut doc = Document::new();
+    let mut xref_budget = MAX_XREF_ENTRIES;
     let start = data
         .windows(9)
         .rposition(|w| w == b"startxref")
@@ -407,9 +431,9 @@ fn sections(data: &[u8], budget: &mut usize) -> Result<Document> {
             .ok_or("Invalid PDF cross-reference offset")?;
         skip(&mut input);
         let (mut refs, d) = if let Some(table) = input.strip_prefix(b"xref") {
-            classic(table)?
+            classic(table, &mut xref_budget)?
         } else {
-            xref_stream(data, offset, budget)?
+            xref_stream(data, offset, budget, &mut xref_budget)?
         };
         if d.has(b"Encrypt") {
             return Err("Encrypted PDF requires manual review".into());
@@ -421,7 +445,7 @@ fn sections(data: &[u8], budget: &mut usize) -> Result<Document> {
             if !seen.insert(hybrid) {
                 return Err("PDF cross-reference cycle".into());
             }
-            let (supplement, _) = xref_stream(data, hybrid, budget)?;
+            let (supplement, _) = xref_stream(data, hybrid, budget, &mut xref_budget)?;
             refs.entries.extend(supplement.entries);
         }
         current = if d.has(b"Prev") {
@@ -478,14 +502,20 @@ pub(super) fn load(data: &[u8], budget: &mut usize) -> Result<(Document, Decimal
         let slot = data
             .get(offset..next_offset)
             .ok_or("Invalid PDF object offset")?;
-        if let Some(stream_rel) = check_object_nesting(slot, true, false)? {
-            // Stream data must close within its own non-overlapping slot before the next object.
-            if !slot[stream_rel..].windows(9).any(|w| w == b"endstream") {
-                return Err("Overlapping or truncated PDF stream".into());
+        match check_object_nesting(slot, true, false)? {
+            ObjectEnd::Stream(stream_rel) => {
+                // Stream data must close within its own non-overlapping slot before the next object.
+                if !slot[stream_rel..].windows(9).any(|w| w == b"endstream") {
+                    return Err("Overlapping or truncated PDF stream".into());
+                }
+                stream_entries.push((num, generation, offset, next_offset, stream_rel));
             }
-            stream_entries.push((num, generation, offset, next_offset, stream_rel));
-        } else {
-            non_stream_entries.push((num, generation, offset));
+            ObjectEnd::EndObj => {
+                non_stream_entries.push((num, generation, offset));
+            }
+            ObjectEnd::Eof => {
+                return Err("Overlapping or truncated PDF object".into());
+            }
         }
     }
 
@@ -493,6 +523,9 @@ pub(super) fn load(data: &[u8], budget: &mut usize) -> Result<(Document, Decimal
     for (num, generation, offset) in non_stream_entries {
         let id = (num, generation);
         let obj = r.get_object(id, &mut HashSet::new()).map_err(error)?;
+        if matches!(obj, Object::Stream(_)) {
+            return Err("Overlapping or truncated PDF stream".into());
+        }
         decimals.capture(id, &obj, &data[offset..], true)?;
         r.document.objects.insert(id, obj);
     }
@@ -583,29 +616,40 @@ pub(super) fn load(data: &[u8], budget: &mut usize) -> Result<(Document, Decimal
         }
         let mut members = Vec::with_capacity(count);
         let mut unique_starts = Vec::with_capacity(count);
+        let mut seen_objs = HashSet::with_capacity(count);
         for pair in tokens.as_chunks::<2>().0 {
             let obj_num: u32 = pair[0]
                 .parse()
                 .map_err(|_| "Invalid PDF object stream index")?;
+            if !seen_objs.insert(obj_num) {
+                return Err("Duplicate object in PDF object stream".into());
+            }
             let offset: usize = pair[1]
                 .parse()
                 .map_err(|_| "Invalid PDF object stream index")?;
             let start = first
                 .checked_add(offset)
                 .ok_or("Invalid compressed object offset")?;
-            if start > s.content.len() {
+            if start >= s.content.len() {
                 return Err("Invalid compressed object offset".into());
             }
             members.push(((obj_num, 0), start));
             unique_starts.push(start);
         }
         unique_starts.sort_unstable();
-        unique_starts.dedup();
+        if unique_starts.windows(2).any(|w| w[0] == w[1]) {
+            return Err("Overlapping offsets in PDF object stream".into());
+        }
         for (idx, &start) in unique_starts.iter().enumerate() {
             let end = unique_starts
                 .get(idx + 1)
                 .copied()
                 .unwrap_or(s.content.len());
+            let mut probe = &s.content[start..end];
+            skip(&mut probe);
+            if probe.is_empty() {
+                return Err("Empty object slice in PDF object stream".into());
+            }
             check_object_nesting(&s.content[start..end], false, true)?;
         }
         // set_plain_content stripped the filter, so this parses already

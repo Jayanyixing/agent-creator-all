@@ -1395,25 +1395,60 @@ fn py_list_repr(items: &[String]) -> String {
     format!("[{}]", inner.join(", "))
 }
 
+struct SampleList {
+    total: usize,
+    samples: Vec<String>,
+    limit: usize,
+}
+
+impl SampleList {
+    fn new(limit: usize) -> Self {
+        Self {
+            total: 0,
+            samples: Vec::new(),
+            limit,
+        }
+    }
+
+    fn push_path(&mut self, stack: &[&str]) {
+        self.total += 1;
+        if self.samples.len() < self.limit {
+            self.samples.push(stack.join("/"));
+        }
+    }
+
+    fn insert_preorder(&mut self, pos: usize, stack: &[&str]) {
+        self.total += 1;
+        if pos < self.limit {
+            self.samples.insert(pos, stack.join("/"));
+            self.samples.truncate(self.limit);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.total == 0
+    }
+}
+
 struct WalkState {
     canvas_width: i64,
     canvas_height: i64,
     counts: Counts,
-    default_named: Vec<String>,
-    generative: Vec<String>,
-    generative_default_named: Vec<String>,
-    empty_groups: Vec<String>,
+    default_named: SampleList,
+    generative: SampleList,
+    generative_default_named: SampleList,
+    empty_groups: SampleList,
     independent_layers: usize,
-    empty: Vec<String>,
-    placeholders: Vec<String>,
-    hidden_text: Vec<String>,
-    zero_fill_text: Vec<String>,
-    clipped_text: Vec<String>,
-    styled_text: Vec<String>,
-    zero_bounds_text: Vec<String>,
-    off_canvas_text: Vec<String>,
-    empty_text: Vec<String>,
-    unreadable_text: Vec<String>,
+    empty: SampleList,
+    placeholders: SampleList,
+    hidden_text: SampleList,
+    zero_fill_text: SampleList,
+    clipped_text: SampleList,
+    styled_text: SampleList,
+    zero_bounds_text: SampleList,
+    off_canvas_text: SampleList,
+    empty_text: SampleList,
+    unreadable_text: SampleList,
     available_text: HashMap<String, usize>,
 }
 
@@ -1468,18 +1503,19 @@ struct AncestorState {
     clipped_hidden: bool,
 }
 
-fn walk_layers(nodes: &[LayerNode], path_prefix: &str, anc: AncestorState, st: &mut WalkState) {
+fn walk_layers<'a>(
+    nodes: &'a [LayerNode],
+    path_stack: &mut Vec<&'a str>,
+    anc: AncestorState,
+    st: &mut WalkState,
+) {
     let def_re = default_name_re();
     let gen_re = generative_re();
     let ph_re = placeholder_re();
     let mut active_base: Option<&LayerNode> = None;
 
     for node in nodes {
-        let p = if path_prefix.is_empty() {
-            node.name.clone()
-        } else {
-            format!("{path_prefix}/{}", node.name)
-        };
+        path_stack.push(node.name.as_str());
         if node.clipping == 0 {
             active_base = Some(node);
         }
@@ -1502,31 +1538,31 @@ fn walk_layers(nodes: &[LayerNode], path_prefix: &str, anc: AncestorState, st: &
             LayerKind::Type => {
                 st.counts.text += 1;
                 match &node.type_text {
-                    None => st.unreadable_text.push(p.clone()),
+                    None => st.unreadable_text.push_path(path_stack),
                     Some(text) => {
                         let lines = text_lines(text);
                         if ph_re.is_match(text) {
-                            st.placeholders.push(p.clone());
+                            st.placeholders.push_path(path_stack);
                         }
                         if lines.is_empty() {
-                            st.empty_text.push(p.clone());
+                            st.empty_text.push_path(path_stack);
                         } else if !child_anc.visible || child_anc.zero_opacity {
-                            st.hidden_text.push(p.clone());
+                            st.hidden_text.push_path(path_stack);
                         } else if child_anc.zero_fill_hidden {
-                            st.zero_fill_text.push(p.clone());
+                            st.zero_fill_text.push_path(path_stack);
                         } else if child_anc.clipped_hidden {
-                            st.clipped_text.push(p.clone());
+                            st.clipped_text.push_path(path_stack);
                         } else if node.right <= node.left || node.bottom <= node.top {
-                            st.zero_bounds_text.push(p.clone());
+                            st.zero_bounds_text.push_path(path_stack);
                         } else if i64::from(node.right) <= 0
                             || i64::from(node.bottom) <= 0
                             || i64::from(node.left) >= st.canvas_width
                             || i64::from(node.top) >= st.canvas_height
                         {
-                            st.off_canvas_text.push(p.clone());
+                            st.off_canvas_text.push_path(path_stack);
                         } else {
                             if child_anc.zero_fill_styled {
-                                st.styled_text.push(p.clone());
+                                st.styled_text.push_path(path_stack);
                             }
                             for line in lines {
                                 *st.available_text.entry(line).or_insert(0) += 1;
@@ -1548,22 +1584,23 @@ fn walk_layers(nodes: &[LayerNode], path_prefix: &str, anc: AncestorState, st: &
             st.counts.masked += 1;
         }
         if def_re.is_match(node.name.trim()) {
-            st.default_named.push(p.clone());
+            st.default_named.push_path(path_stack);
         }
         if generative_default_name_re().is_match(node.name.trim()) {
-            st.generative_default_named.push(p.clone());
+            st.generative_default_named.push_path(path_stack);
         } else if gen_re.is_match(&node.name) {
-            st.generative.push(p.clone());
+            st.generative.push_path(path_stack);
         }
         if node.kind == LayerKind::Pixel && (node.width <= 0 || node.height <= 0) {
-            st.empty.push(p.clone());
+            st.empty.push_path(path_stack);
         }
 
         if node.kind == LayerKind::Group {
             let before = st.independent_layers;
-            walk_layers(&node.children, &p, child_anc, st);
+            let saved_empty_pos = st.empty_groups.samples.len();
+            walk_layers(&node.children, path_stack, child_anc, st);
             if st.independent_layers == before {
-                st.empty_groups.push(p);
+                st.empty_groups.insert_preorder(saved_empty_pos, path_stack);
             }
         } else if match node.kind {
             LayerKind::Pixel => node.width > 0 && node.height > 0,
@@ -1578,6 +1615,7 @@ fn walk_layers(nodes: &[LayerNode], path_prefix: &str, anc: AncestorState, st: &
         } {
             st.independent_layers += 1;
         }
+        path_stack.pop();
     }
 }
 
@@ -1600,27 +1638,28 @@ pub fn audit_psd(
             adjustments: 0,
             masked: 0,
         },
-        default_named: Vec::new(),
-        generative: Vec::new(),
-        generative_default_named: Vec::new(),
-        empty_groups: Vec::new(),
+        default_named: SampleList::new(15),
+        generative: SampleList::new(10),
+        generative_default_named: SampleList::new(10),
+        empty_groups: SampleList::new(10),
         independent_layers: 0,
-        empty: Vec::new(),
-        placeholders: Vec::new(),
-        hidden_text: Vec::new(),
-        zero_fill_text: Vec::new(),
-        clipped_text: Vec::new(),
-        styled_text: Vec::new(),
-        zero_bounds_text: Vec::new(),
-        off_canvas_text: Vec::new(),
-        empty_text: Vec::new(),
-        unreadable_text: Vec::new(),
+        empty: SampleList::new(10),
+        placeholders: SampleList::new(10),
+        hidden_text: SampleList::new(10),
+        zero_fill_text: SampleList::new(10),
+        clipped_text: SampleList::new(10),
+        styled_text: SampleList::new(10),
+        zero_bounds_text: SampleList::new(10),
+        off_canvas_text: SampleList::new(10),
+        empty_text: SampleList::new(10),
+        unreadable_text: SampleList::new(10),
         available_text: HashMap::new(),
     };
 
+    let mut path_stack = Vec::with_capacity(MAX_GROUP_DEPTH + 1);
     walk_layers(
         &psd.layers,
-        "",
+        &mut path_stack,
         AncestorState {
             visible: true,
             zero_opacity: false,
@@ -1642,15 +1681,15 @@ pub fn audit_psd(
     if st.independent_layers < 2 {
         fail.push("独立图层不足：至少需要两个非空的独立图层".to_string());
     }
-    let meaningful_groups = c.groups - st.empty_groups.len();
+    let meaningful_groups = c.groups - st.empty_groups.total;
     if meaningful_groups == 0 {
         fail.push("没有真实图层组：必须按内容组织分组".to_string());
     }
     if !st.empty_groups.is_empty() {
         warn.push(format!(
             "空图层组 {} 个，未计入有效分组：{}",
-            st.empty_groups.len(),
-            py_list_repr(&st.empty_groups[..st.empty_groups.len().min(10)])
+            st.empty_groups.total,
+            py_list_repr(&st.empty_groups.samples)
         ));
     }
     let structure_checks = if strict_structure {
@@ -1706,104 +1745,94 @@ pub fn audit_psd(
     }
 
     if !st.hidden_text.is_empty() {
-        let slice = &st.hidden_text[..st.hidden_text.len().min(10)];
         warn.push(format!(
             "文字图层或上级组已隐藏或透明度为零 {} 处：{}",
-            st.hidden_text.len(),
-            py_list_repr(slice)
+            st.hidden_text.total,
+            py_list_repr(&st.hidden_text.samples)
         ));
     }
     if !st.zero_fill_text.is_empty() {
         warn.push(format!(
             "文字填充为零且无可见效果 {} 处，未计入覆盖核对：{}",
-            st.zero_fill_text.len(),
-            py_list_repr(&st.zero_fill_text[..st.zero_fill_text.len().min(10)])
+            st.zero_fill_text.total,
+            py_list_repr(&st.zero_fill_text.samples)
         ));
     }
     if !st.clipped_text.is_empty() {
         warn.push(format!(
             "文字图层被裁切到隐藏、零透明度或空底图 {} 处，未计入覆盖核对：{}",
-            st.clipped_text.len(),
-            py_list_repr(&st.clipped_text[..st.clipped_text.len().min(10)])
+            st.clipped_text.total,
+            py_list_repr(&st.clipped_text.samples)
         ));
     }
     if !st.styled_text.is_empty() {
         warn.push(format!(
             "文字填充为零但含图层效果，请在 Photoshop 核实可见性 {} 处：{}",
-            st.styled_text.len(),
-            py_list_repr(&st.styled_text[..st.styled_text.len().min(10)])
+            st.styled_text.total,
+            py_list_repr(&st.styled_text.samples)
         ));
     }
     if !st.zero_bounds_text.is_empty() {
-        let slice = &st.zero_bounds_text[..st.zero_bounds_text.len().min(10)];
         warn.push(format!(
             "空边界文字图层 {} 处，未计入覆盖核对，待在 Photoshop 复核：{}",
-            st.zero_bounds_text.len(),
-            py_list_repr(slice)
+            st.zero_bounds_text.total,
+            py_list_repr(&st.zero_bounds_text.samples)
         ));
     }
     if !st.off_canvas_text.is_empty() {
-        let slice = &st.off_canvas_text[..st.off_canvas_text.len().min(10)];
         warn.push(format!(
             "画布外文字图层 {} 处，未计入覆盖核对，待在 Photoshop 复核：{}",
-            st.off_canvas_text.len(),
-            py_list_repr(slice)
+            st.off_canvas_text.total,
+            py_list_repr(&st.off_canvas_text.samples)
         ));
     }
     if !st.empty_text.is_empty() {
-        let slice = &st.empty_text[..st.empty_text.len().min(10)];
         warn.push(format!(
             "空文字图层 {} 处：{}",
-            st.empty_text.len(),
-            py_list_repr(slice)
+            st.empty_text.total,
+            py_list_repr(&st.empty_text.samples)
         ));
     }
     if !st.unreadable_text.is_empty() {
-        let slice = &st.unreadable_text[..st.unreadable_text.len().min(10)];
         warn.push(format!(
             "无法读取的文字图层 {} 处：{}",
-            st.unreadable_text.len(),
-            py_list_repr(slice)
+            st.unreadable_text.total,
+            py_list_repr(&st.unreadable_text.samples)
         ));
     }
     if !st.generative_default_named.is_empty() {
-        let names = &st.generative_default_named;
         fail.push(format!(
             "残留生成式软件默认命名图层 {} 个，请按内容重命名：{}",
-            names.len(),
-            py_list_repr(&names[..names.len().min(10)])
+            st.generative_default_named.total,
+            py_list_repr(&st.generative_default_named.samples)
         ));
     }
     if !st.generative.is_empty() {
-        let slice = &st.generative[..st.generative.len().min(10)];
         warn.push(format!(
             "图层名称含生成式相关关键词 {} 个，请核实名称是否恰当：{}",
-            st.generative.len(),
-            py_list_repr(slice)
+            st.generative.total,
+            py_list_repr(&st.generative.samples)
         ));
     }
     if !st.placeholders.is_empty() {
-        let slice = &st.placeholders[..st.placeholders.len().min(10)];
         fail.push(format!(
             "占位文字 {} 处：{}",
-            st.placeholders.len(),
-            py_list_repr(slice)
+            st.placeholders.total,
+            py_list_repr(&st.placeholders.samples)
         ));
     }
     if !st.default_named.is_empty() {
-        let slice = &st.default_named[..st.default_named.len().min(15)];
         warn.push(format!(
             "默认命名图层 {} 个，请按内容重命名：{}",
-            st.default_named.len(),
-            py_list_repr(slice)
+            st.default_named.total,
+            py_list_repr(&st.default_named.samples)
         ));
     }
     if !st.empty.is_empty() {
-        let slice = &st.empty[..st.empty.len().min(10)];
         warn.push(format!(
             "空图层 {} 个，请删除：{}",
-            st.empty.len(),
-            py_list_repr(slice)
+            st.empty.total,
+            py_list_repr(&st.empty.samples)
         ));
     }
     if c.smart_objects == 0 {

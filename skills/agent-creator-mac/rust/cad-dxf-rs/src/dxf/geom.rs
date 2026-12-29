@@ -420,11 +420,11 @@ pub fn tessellate_spline(
             &owned_knots
         };
 
-        // Normalize extreme knot ranges (e.g. [-1e308, 1e308]) into [-1, 1] so
-        // `t_max - t_min` and de Boor ratios never overflow `f64`.
+        // Normalize extreme knot ranges (e.g. [0, 1e308] or [-1e308, 1e308]) into [-1, 1] so
+        // `t_max - t_min`, interpolation steps, and de Boor ratios never overflow `f64`.
         let norm_knots: Vec<f64>;
-        let kv: &[f64] = if !(kv[n_ctrl] - kv[p]).is_finite() {
-            let max_k = kv.iter().fold(0.0_f64, |acc, &k| acc.max(k.abs()));
+        let max_k = kv.iter().fold(0.0_f64, |acc, &k| acc.max(k.abs()));
+        let kv: &[f64] = if max_k > 1e150 || !(kv[n_ctrl] - kv[p]).is_finite() {
             if !max_k.is_finite() || max_k <= 0.0 {
                 return Vec::new();
             }
@@ -448,7 +448,8 @@ pub fn tessellate_spline(
         let samples = (n_ctrl * 12).clamp(24, 512);
         let mut pts = Vec::with_capacity(samples + 1);
         for i in 0..=samples {
-            let mut t = t_min + (t_max - t_min) * (i as f64) / (samples as f64);
+            let u = (i as f64) / (samples as f64);
+            let mut t = t_min + (t_max - t_min) * u;
             if i == samples {
                 t = t_max;
             }

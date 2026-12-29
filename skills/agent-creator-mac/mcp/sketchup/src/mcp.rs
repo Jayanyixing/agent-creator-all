@@ -1004,68 +1004,8 @@ impl McpServer {
         let views_len = views.len();
         // Validate nested view object camera/framing parameters before dispatching Ruby.
         for (idx, item) in views.iter().enumerate() {
-            let Some(obj) = item.as_object() else {
-                continue;
-            };
-            if let Some(fov_v) = obj.get("fov") {
-                let fov = fov_v
-                    .as_f64()
-                    .filter(|n| n.is_finite() && (1.0..=120.0).contains(n))
-                    .ok_or_else(|| format!("views[{idx}].fov must be between 1 and 120"))?;
-                let _ = fov;
-            }
-            if let Some(margin_v) = obj.get("margin") {
-                margin_v
-                    .as_f64()
-                    .filter(|n| n.is_finite() && (1.0..=5.0).contains(n))
-                    .ok_or_else(|| format!("views[{idx}].margin must be between 1.0 and 5.0"))?;
-            }
-            if let Some(hm_v) = obj.get("height_mm") {
-                hm_v.as_f64()
-                    .filter(|n| n.is_finite() && *n > 0.0)
-                    .ok_or_else(|| format!("views[{idx}].height_mm must be positive"))?;
-            }
-            if let Some(dir_v) = obj.get("direction") {
-                if let Some(arr) = dir_v.as_array() {
-                    if arr.len() != 3 {
-                        return Err(format!("views[{idx}].direction vector must have 3 numbers"));
-                    }
-                    let mut v = [0.0f64; 3];
-                    for (k, x) in arr.iter().enumerate() {
-                        v[k] = x.as_f64().filter(|n| n.is_finite()).ok_or_else(|| {
-                            format!("views[{idx}].direction must be finite numbers")
-                        })?;
-                    }
-                    if v[0].hypot(v[1]).hypot(v[2]) <= 1e-9 {
-                        return Err(format!("views[{idx}].direction vector must be non-zero"));
-                    }
-                } else if !dir_v.is_string() {
-                    return Err(format!(
-                        "views[{idx}].direction must be a string or 3-vector"
-                    ));
-                }
-            }
-            if let (Some(eye_v), Some(tgt_v)) = (obj.get("eye"), obj.get("target")) {
-                let parse_v3 = |v: &Value, label: &str| -> Result<[f64; 3], String> {
-                    let arr = v
-                        .as_array()
-                        .filter(|a| a.len() == 3)
-                        .ok_or_else(|| format!("views[{idx}].{label} must be a 3-number array"))?;
-                    let mut out = [0.0f64; 3];
-                    for (k, x) in arr.iter().enumerate() {
-                        out[k] = x.as_f64().filter(|n| n.is_finite()).ok_or_else(|| {
-                            format!("views[{idx}].{label} must contain finite numbers")
-                        })?;
-                    }
-                    Ok(out)
-                };
-                let e = parse_v3(eye_v, "eye")?;
-                let t = parse_v3(tgt_v, "target")?;
-                if (e[0] - t[0]).hypot(e[1] - t[1]).hypot(e[2] - t[2]) <= 1e-9 {
-                    return Err(format!(
-                        "views[{idx}].eye and target must be distinct points"
-                    ));
-                }
+            if item.is_object() {
+                validate_camera_args(item, &format!("views[{idx}]."))?;
             }
         }
         let keep_dir = args
@@ -1074,6 +1014,16 @@ impl McpServer {
             .filter(|s| !s.trim().is_empty())
             .map(|s| crate::headless::normalize_dir_target(Path::new(s)))
             .transpose()?;
+        if let Some(ref out_dir) = keep_dir {
+            if fs::symlink_metadata(out_dir).is_ok()
+                && !fs::metadata(out_dir).map(|m| m.is_dir()).unwrap_or(false)
+            {
+                return Err(format!(
+                    "capture_views output_dir '{}' exists and is not a directory",
+                    out_dir.display()
+                ));
+            }
+        }
         let overwrite = args
             .get("overwrite")
             .and_then(|v| v.as_bool())
@@ -1337,7 +1287,7 @@ impl McpServer {
         let raw_parent = target
             .parent()
             .ok_or_else(|| format!("Output '{}' is not a regular file", target.display()))?;
-        let target = crate::headless::normalize_path_best_effort(raw_parent).join(leaf);
+        let target = crate::headless::normalize_dir_target(raw_parent)?.join(leaf);
         let before = match fs::symlink_metadata(&target) {
             Ok(_) => {
                 if !target.is_file()
@@ -1616,7 +1566,10 @@ impl McpServer {
                 let ro = args.get("action").and_then(|v| v.as_str()) == Some("activate");
                 Ok(ok_text(self.run_ruby_json(build_manage_scene(&args), !ro)?))
             }
-            "set_camera" => Ok(ok_text(self.run_ruby_json(build_set_camera(&args), false)?)),
+            "set_camera" => {
+                validate_camera_args(&args, "")?;
+                Ok(ok_text(self.run_ruby_json(build_set_camera(&args), false)?))
+            }
             "set_visibility" => Ok(ok_text(
                 self.run_ruby_json(build_set_visibility(&args), true)?,
             )),
@@ -2155,6 +2108,77 @@ impl McpServer {
             }
         })
     }
+}
+
+fn validate_camera_args(args: &Value, prefix: &str) -> Result<(), String> {
+    let Some(obj) = args.as_object() else {
+        return Ok(());
+    };
+    if let Some(fov_v) = obj.get("fov").filter(|v| !v.is_null()) {
+        fov_v
+            .as_f64()
+            .filter(|n| n.is_finite() && (1.0..=120.0).contains(n))
+            .ok_or_else(|| format!("{prefix}fov must be between 1 and 120"))?;
+    }
+    if let Some(margin_v) = obj.get("margin").filter(|v| !v.is_null()) {
+        margin_v
+            .as_f64()
+            .filter(|n| n.is_finite() && (1.0..=5.0).contains(n))
+            .ok_or_else(|| format!("{prefix}margin must be between 1.0 and 5.0"))?;
+    }
+    if let Some(hm_v) = obj.get("height_mm").filter(|v| !v.is_null()) {
+        hm_v.as_f64()
+            .filter(|n| n.is_finite() && *n > 0.0)
+            .ok_or_else(|| format!("{prefix}height_mm must be positive"))?;
+    }
+    let parse_v3 = |v: &Value, label: &str| -> Result<[f64; 3], String> {
+        let arr = v
+            .as_array()
+            .filter(|a| a.len() == 3)
+            .ok_or_else(|| format!("{prefix}{label} must be a 3-number array"))?;
+        let mut out = [0.0f64; 3];
+        for (k, x) in arr.iter().enumerate() {
+            out[k] = x
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| format!("{prefix}{label} must contain finite numbers"))?;
+        }
+        Ok(out)
+    };
+    if let Some(dir_v) = obj.get("direction").filter(|v| !v.is_null()) {
+        if dir_v.is_array() {
+            let v = parse_v3(dir_v, "direction")?;
+            if v[0].hypot(v[1]).hypot(v[2]) <= 1e-9 {
+                return Err(format!("{prefix}direction vector must be non-zero"));
+            }
+        } else if !dir_v.is_string() {
+            return Err(format!("{prefix}direction must be a string or 3-vector"));
+        }
+    }
+    if let Some(up_v) = obj.get("up").filter(|v| !v.is_null()) {
+        let u = parse_v3(up_v, "up")?;
+        if u[0].hypot(u[1]).hypot(u[2]) <= 1e-9 {
+            return Err(format!("{prefix}up vector must be non-zero"));
+        }
+    }
+    let eye_opt = obj.get("eye").filter(|v| !v.is_null());
+    let tgt_opt = obj.get("target").filter(|v| !v.is_null());
+    match (eye_opt, tgt_opt) {
+        (Some(eye_v), Some(tgt_v)) => {
+            let e = parse_v3(eye_v, "eye")?;
+            let t = parse_v3(tgt_v, "target")?;
+            if (e[0] - t[0]).hypot(e[1] - t[1]).hypot(e[2] - t[2]) <= 1e-9 {
+                return Err(format!("{prefix}eye and target must be distinct points"));
+            }
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(format!(
+                "{prefix}eye and target must both be specified together"
+            ));
+        }
+        (None, None) => {}
+    }
+    Ok(())
 }
 
 pub fn run_mcp_stdio(cfg: McpConfig) -> Result<(), String> {
