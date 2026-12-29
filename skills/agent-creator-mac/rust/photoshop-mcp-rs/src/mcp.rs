@@ -144,6 +144,7 @@ impl McpServer {
                     self.cfg.node_override.as_ref(),
                     &self.init_params,
                     self.handshake_timeout(),
+                    &self.cancelled,
                 )?
             };
             self.upstream = Some(client);
@@ -742,8 +743,28 @@ pub fn run_mcp_stdio(cfg: McpConfig) -> Result<(), String> {
     let requests = pending.clone();
     let enhanced = cfg.visual_enabled;
     let reader = thread::spawn(move || -> Result<(), String> {
-        for line_res in io::stdin().lock().lines() {
-            let line = line_res.map_err(|e| format!("stdin read error: {e}"))?;
+        let stdin = io::stdin();
+        let mut stdin_lock = stdin.lock();
+        let mut raw = Vec::new();
+        loop {
+            raw.clear();
+            let n = stdin_lock
+                .read_until(b'\n', &mut raw)
+                .map_err(|e| format!("stdin read error: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            let line = match std::str::from_utf8(&raw) {
+                Ok(s) => s,
+                Err(_) => {
+                    write_response(&json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": {"code": -32700, "message": "Parse error: invalid UTF-8"}
+                    }))?;
+                    continue;
+                }
+            };
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;

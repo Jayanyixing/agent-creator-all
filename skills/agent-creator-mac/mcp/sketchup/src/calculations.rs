@@ -296,7 +296,7 @@ fn path(name: &str, value: &str) -> Result<PathBuf, String> {
     }
     let parent = p.parent().unwrap_or(Path::new("/"));
     let leaf = p.file_name().unwrap();
-    Ok(crate::headless::normalize_dir_target(parent)?.join(leaf))
+    Ok(crate::headless::normalize_file_parent(parent)?.join(leaf))
 }
 fn earlier_csv(file: &Path) -> Result<String, String> {
     let meta = fs::metadata(file).map_err(|e| format!("compare_with: {e}"))?;

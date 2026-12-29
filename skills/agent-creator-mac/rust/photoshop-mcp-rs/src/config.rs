@@ -19,6 +19,14 @@ pub struct McpConfig {
     pub queue_wait_limit: Duration,
 }
 
+fn absolutize_explicit_path(p: PathBuf) -> PathBuf {
+    if p.is_absolute() {
+        p
+    } else {
+        env::current_dir().map(|cwd| cwd.join(&p)).unwrap_or(p)
+    }
+}
+
 impl McpConfig {
     pub fn resolve(upstream_override: Option<PathBuf>) -> Self {
         let env_upstream = env::var("PHOTOSHOP_MCP_UPSTREAM")
@@ -29,7 +37,7 @@ impl McpConfig {
 
         let (upstream_path, upstream_explicit) = if let Some(p) = upstream_override.or(env_upstream)
         {
-            (Some(p), true)
+            (Some(absolutize_explicit_path(p)), true)
         } else {
             (discover_upstream_script(), false)
         };
@@ -38,7 +46,7 @@ impl McpConfig {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
+            .map(|s| absolutize_explicit_path(PathBuf::from(s)));
 
         let visual_enabled = env::var("PSMCP_VISUAL")
             .map(|v| v.trim() != "0")
@@ -129,8 +137,9 @@ pub fn discover_upstream_script() -> Option<PathBuf> {
 /// Locate a Node.js executable, honoring explicit override first.
 pub fn find_node_binary(override_path: Option<&PathBuf>) -> Option<PathBuf> {
     if let Some(p) = override_path {
-        if p.is_file() {
-            return Some(p.clone());
+        let abs = absolutize_explicit_path(p.clone());
+        if abs.is_file() {
+            return Some(abs);
         }
         return None;
     }
@@ -138,8 +147,8 @@ pub fn find_node_binary(override_path: Option<&PathBuf>) -> Option<PathBuf> {
     if let Ok(explicit) = env::var("PHOTOSHOP_MCP_NODE") {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            return if p.is_file() { Some(p) } else { None };
+            let abs = absolutize_explicit_path(PathBuf::from(trimmed));
+            return if abs.is_file() { Some(abs) } else { None };
         }
     }
 

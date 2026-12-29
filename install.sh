@@ -94,10 +94,28 @@ rust_crate_fingerprint() {
 }
 backup_root="${XDG_STATE_HOME:-$HOME/.local/state}/$skill/backups/$(date +%Y%m%d-%H%M%S)-$$"
 
+canonicalize_prefix() {
+  local p="$1" tail="" base=""
+  while [ "$p" != "/" ] && [ "${p%/}" != "$p" ]; do p="${p%/}"; done
+  while [ ! -d "$p" ]; do
+    base="${p##*/}"
+    if [ -z "$tail" ]; then tail="$base"; else tail="$base/$tail"; fi
+    case "$p" in
+      */*) p="${p%/*}"; [ -n "$p" ] || p="/" ;;
+      *) p="."; break ;;
+    esac
+  done
+  p="$(cd "$p" && pwd -P)"
+  if [ -n "$tail" ]; then
+    if [ "$p" = "/" ]; then printf '/%s\n' "$tail"; else printf '%s/%s\n' "$p" "$tail"; fi
+  else
+    printf '%s\n' "$p"
+  fi
+}
+
 synced=0
 for client in ${requested:-$all_clients}; do
-  root="$(skills_root "$client")"
-  if [ -d "$root" ]; then root="$(cd "$root" && pwd -P)"; fi
+  root="$(canonicalize_prefix "$(skills_root "$client")")"
   dst="$root/$skill"
   legacy="$root/$legacy_skill"
   previous="$dst"

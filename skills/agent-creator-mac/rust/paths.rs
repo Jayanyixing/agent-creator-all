@@ -199,6 +199,26 @@ pub fn resolve_output_parent(path: &Path) -> io::Result<PathBuf> {
             io::Error::other(format!("Invalid output parent path: '{}'", path.display()))
         }));
     }
+    match fs::symlink_metadata(&base) {
+        Ok(m) if m.file_type().is_symlink() => {
+            let target_meta = fs::metadata(&base)?;
+            if !target_meta.is_dir() {
+                return Err(io::Error::other(format!(
+                    "Output parent '{}' is not a directory",
+                    base.display()
+                )));
+            }
+        }
+        Ok(m) if !m.is_dir() => {
+            return Err(io::Error::other(format!(
+                "Output parent '{}' is not a directory",
+                base.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     Ok(fs::canonicalize(&base).unwrap_or(base))
 }
 

@@ -1283,3 +1283,83 @@ raise ValueError('drawing failed')
         utf8_reps = [json.loads(l) for l in p_utf8.stdout.decode("utf-8").splitlines() if l.strip()]
         self.assertEqual(utf8_reps[0]["error"]["code"], -32700)
         self.assertEqual(utf8_reps[1]["id"], 99)
+
+        # R20 CAD checks:
+        # 1. C3: `ac-tools dxf-to-dwg` must reject `<regfile>/out.dwg` & `<sym_to_regfile>/out.dwg` BEFORE AcCoreConsole.
+        sym_to_reg = self.root / "sym_to_reg_cad"
+        sym_to_reg.symlink_to(reg_cad)
+        fake_console_hit = self.root / "r20_console_should_not_run"
+        fake_console = self.root / "r20_fake_console.sh"
+        fake_console.write_text(f"#!/bin/sh\necho HIT > {fake_console_hit}\nexit 0\n", encoding="utf-8")
+        fake_console.chmod(0o755)
+        for bad_dst in (reg_cad / "out.dwg", sym_to_reg / "out.dwg"):
+            p_c3 = subprocess.run(
+                [str(ac_tools_bin), "dxf-to-dwg", str(lay_dxf), str(bad_dst), "--console", str(fake_console)],
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(p_c3.returncode, 2, (bad_dst, p_c3.stdout, p_c3.stderr))
+        self.assertFalse(fake_console_hit.exists(), "AcCoreConsole must never launch for non-dir parent")
+
+        # 2. C1/C4/C6/C7: High-degree SPLINE bounded & incomplete, HatchEdge::Ellipse overflow incomplete,
+        # LAYER 62 >i32::MAX + Polyface VERTEX 71..74 >i32::MAX, and ATTRIB with AcDbXrecord + trailing MTEXT.
+        r20_dxf = self.root / "r20_cad_edge.dxf"
+        sp_lines = [
+            "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n",
+            "0\nLAYER\n5\nL0\n2\n0\n70\n0\n62\n7\n6\nContinuous\n",
+            "0\nLAYER\n5\nL1\n2\nBIGPOS\n70\n0\n62\n3000000000\n6\nContinuous\n",
+            "0\nLAYER\n5\nL2\n2\nBIGNEG\n70\n0\n62\n-3000000000\n6\nContinuous\n",
+            "0\nENDTAB\n0\nENDSEC\n",
+            "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n5\nB1\n2\nATBLK\n10\n0\n20\n0\n0\nENDBLK\n5\nB2\n0\nENDSEC\n",
+            "0\nSECTION\n2\nENTITIES\n",
+            # High-degree (p=40) spline with 50 control points
+            "0\nSPLINE\n5\nSP1\n8\n0\n70\n8\n71\n40\n72\n0\n73\n50\n",
+        ]
+        for k in range(50):
+            sp_lines.append(f"10\n{k}\n20\n{k % 5}\n")
+        # HatchEdge::Ellipse with major=(1.5e308, 1.5e308) -> hypot overflows f64
+        sp_lines.append(
+            "0\nHATCH\n5\nH1\n8\n0\n2\nSOLID\n70\n1\n71\n0\n91\n1\n92\n0\n93\n1\n72\n3\n"
+            "10\n0\n20\n0\n11\n1.5e308\n21\n1.5e308\n40\n0.5\n50\n0\n51\n360\n73\n1\n97\n0\n75\n0\n76\n1\n"
+        )
+        # Polyface VERTEX with 71=3000000000
+        sp_lines.append(
+            "0\nPOLYLINE\n5\nPF1\n8\n0\n66\n1\n70\n64\n"
+            "0\nVERTEX\n5\nV1\n8\n0\n70\n192\n10\n0\n20\n0\n"
+            "0\nVERTEX\n5\nV2\n8\n0\n70\n192\n10\n10\n20\n0\n"
+            "0\nVERTEX\n5\nV3\n8\n0\n70\n192\n10\n0\n20\n10\n"
+            "0\nVERTEX\n5\nVF\n8\n0\n70\n128\n71\n3000000000\n72\n2\n73\n3\n"
+            "0\nSEQEND\n5\nSE1\n"
+        )
+        # ATTRIB with AcDbXrecord followed by separate 0\nMTEXT record
+        sp_lines.append(
+            "0\nINSERT\n5\nIN1\n8\n0\n2\nATBLK\n66\n1\n10\n0\n20\n0\n"
+            "0\nATTRIB\n5\nAT1\n8\n0\n10\n10\n20\n10\n40\n5\n1\nOLD\n2\nTAG1\n"
+            "100\nAcDbXrecord\n1\nXREC_IGNORE\n"
+            "0\nMTEXT\n5\nMT1\n8\n0\n10\n10\n20\n10\n40\n5\n1\nATTACHED_MTEXT_OK\n"
+            "0\nSEQEND\n5\nSE2\n"
+            "0\nENDSEC\n0\nEOF\n"
+        )
+        r20_dxf.write_text("".join(sp_lines), encoding="utf-8")
+        r20_sum = json.loads(subprocess.run([str(CAD_DXF_BIN), "summary", str(r20_dxf)], capture_output=True, text=True, check=True, timeout=10).stdout)
+        self.assertTrue(r20_sum.get("incomplete"), r20_sum)
+        ld = {l["name"]: l for l in r20_sum["layers_detail"]}
+        self.assertEqual(ld["BIGPOS"]["color"], 3000000000)
+        self.assertTrue(ld["BIGPOS"]["on"])
+        self.assertEqual(ld["BIGNEG"]["color"], 3000000000)
+        self.assertFalse(ld["BIGNEG"]["on"])
+        r20_svg = self.root / "r20_cad_edge.svg"
+        r20_prev = json.loads(subprocess.run([str(CAD_DXF_BIN), "preview", str(r20_dxf), str(r20_svg)], capture_output=True, text=True, check=True, timeout=10).stdout)
+        self.assertTrue(r20_prev.get("incomplete"), r20_prev)
+        self.assertIn("ATTACHED_MTEXT_OK", r20_svg.read_text(encoding="utf-8"))
+
+        # 3. C2: 600 PaperSpace VPs past work cap must NOT allocate 600 PNG masks; finishes fast & cleanly.
+        vp_png = self.root / "r20_vp_many.png"
+        vp_many_dxf = self.root / "r20_vp_many.dxf"
+        vparts = ["0\nSECTION\n2\nENTITIES\n0\nLINE\n5\nML1\n8\n0\n10\n0\n20\n0\n11\n10\n21\n10\n"]
+        for i in range(600):
+            vparts.append(f"0\nVIEWPORT\n5\nVP{i:X}\n67\n1\n69\n{i + 2}\n68\n2\n10\n50\n20\n50\n40\n100\n41\n100\n12\n5\n22\n5\n45\n20\n")
+        vparts.append("0\nENDSEC\n0\nEOF\n")
+        vp_many_dxf.write_text("".join(vparts), encoding="utf-8")
+        res_vpng = json.loads(subprocess.run([str(CAD_DXF_BIN), "preview", str(vp_many_dxf), str(vp_png), "--layout", "Layout1", "--dpi", "72"], capture_output=True, text=True, check=True, timeout=15).stdout)
+        self.assertTrue(res_vpng["ok"], res_vpng)
+        self.assertTrue(vp_png.is_file() and vp_png.stat().st_size > 100)

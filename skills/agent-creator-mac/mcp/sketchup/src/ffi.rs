@@ -576,7 +576,7 @@ impl FileIdentity {
         if crate::headless::is_dir_like_path(&raw) {
             return Err(format!("Path '{}' is not a regular file", path.display()));
         }
-        let canon = std::fs::canonicalize(path)
+        let canon = crate::headless::canonicalize_strict(path)
             .map_err(|e| format!("Failed to canonicalize '{}': {e}", path.display()))?;
         let meta = std::fs::metadata(&canon)
             .map_err(|e| format!("Failed to stat '{}': {e}", canon.display()))?;

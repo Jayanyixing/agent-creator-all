@@ -125,11 +125,20 @@ pub fn validate_options(args: &Map<String, Value>) -> Result<VisualOptions, Stri
     })
 }
 
+/// Serialize a Rust string as an ExtendScript (ES3)-safe JS string literal,
+/// escaping U+2028 (Line Separator) and U+2029 (Paragraph Separator) which are
+/// valid in JSON strings but illegal unescaped line terminators in ES3.
+fn js_string_literal(s: &str) -> String {
+    serde_json::to_string(s)
+        .unwrap_or_else(|_| "\"\"".into())
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
 /// Wrap user JSX with exact `observeScript` stamp tracker from `camera.mjs`.
 pub fn observe_script(code: &str, dir: &Path, automatic: bool) -> String {
     let stamp_path = dir.join("stamp");
-    let stamp_lit = serde_json::to_string(&stamp_path.to_string_lossy().as_ref())
-        .unwrap_or_else(|_| "\"stamp\"".into());
+    let stamp_lit = js_string_literal(stamp_path.to_string_lossy().as_ref());
     format!(
         "return (function (runUserScript) {{\n    {HISTORY_JS}\n    var first = 0, oldRevision = -1, existing = {{}}, tracked = false;\n    try {{\n      for (var i = 0; i < app.documents.length; i++) existing[app.documents[i].id] = true;\n      if (app.documents.length) {{ first = app.activeDocument.id; oldRevision = revision(); }}\n      tracked = true;\n    }} catch (e) {{}}\n    var answer = runUserScript();\n    try {{\n      var id = app.documents.length ? app.activeDocument.id : 0, rev = id ? revision() : -1;\n      var status = !tracked || !id || (id !== first && existing[id]) ? 'detached' :\n        ({automatic} && id === first && rev >= 0 && rev === oldRevision ? 'unchanged' : 'ready');\n      var rec = new File({stamp_lit});\n      if (rec.open(\"w\")) {{ rec.write(status + \":\" + id + \":\" + rev); rec.close(); }}\n    }} catch (e) {{}}\n    return answer;\n  }})(function () {{\n{code}\n  }});"
     )
@@ -207,15 +216,13 @@ pub fn capture_jsx(
     if target.id <= 0 || !is_safe_int(target.id) || !is_safe_int(target.rev) {
         return Err("Missing document ID".into());
     }
-    let mode_lit = serde_json::to_string(opts.feedback.as_str()).unwrap();
+    let mode_lit = js_string_literal(opts.feedback.as_str());
     let box_lit = match opts.focus_rect {
         Some(r) => serde_json::to_string(&r).unwrap(),
         None => "null".to_string(),
     };
-    let detail_lit = serde_json::to_string(&dir.join("detail.png").to_string_lossy().as_ref())
-        .unwrap_or_else(|_| "\"detail.png\"".into());
-    let view_lit = serde_json::to_string(&dir.join("view.jpg").to_string_lossy().as_ref())
-        .unwrap_or_else(|_| "\"view.jpg\"".into());
+    let detail_lit = js_string_literal(dir.join("detail.png").to_string_lossy().as_ref());
+    let view_lit = js_string_literal(dir.join("view.jpg").to_string_lossy().as_ref());
     let id = target.id;
     let rev = target.rev;
 
@@ -907,5 +914,21 @@ mod tests {
             td.path()
         )
         .is_err());
+    }
+
+    #[test]
+    fn jsx_string_literals_escape_es3_line_and_paragraph_separators() {
+        let dir = Path::new("/tmp/a\u{2028}b\u{2029}c");
+        let obs = observe_script("return 1;", dir, true);
+        assert!(!obs.contains('\u{2028}') && !obs.contains('\u{2029}'));
+        assert!(obs.contains("\\u2028") && obs.contains("\\u2029"));
+        let cap = capture_jsx(
+            CaptureTarget { id: 1, rev: 0 },
+            &VisualOptions::default(),
+            dir,
+        )
+        .unwrap();
+        assert!(!cap.contains('\u{2028}') && !cap.contains('\u{2029}'));
+        assert!(cap.contains("\\u2028") && cap.contains("\\u2029"));
     }
 }

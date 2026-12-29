@@ -155,14 +155,30 @@ def _check_metadata_files(args):
     # Only automatically discovered OBJ sidecars are optional.
     for key in ("cameras", "lights", "sun"):
         path = getattr(args, key)
-        if path is not None and not path.is_file():
-            raise FileNotFoundError(f"--{key} requires a regular file: {path}")
+        if path is not None:
+            _check_no_nondir_parent_traversal(path)
+            try:
+                os.stat(path)
+            except OSError as exc:
+                raise FileNotFoundError(f"--{key} requires a regular file: {path}") from exc
+            if not path.is_file():
+                raise FileNotFoundError(f"--{key} requires a regular file: {path}")
 
 
-def _check_no_nondir_parent_traversal(path: Path) -> None:
-    """Reject `<regular_file>/..`, `<regular_file>/child`, and dangling/looped symlink parents before `Path.resolve()`."""
+def _check_no_nondir_parent_traversal(path: Path) -> Path:
+    """Reject `<regular_file>/..`, `<regular_file>/child`, and dangling/looped symlinks before `Path.resolve()`.
+
+    Returns the normalized path with existing ancestor directories canonicalized
+    while keeping any final live symlink leaf undereferenced so symlink-output
+    checks can distinguish live symlink leaves from regular files.
+    """
     import stat as _stat
     cur = Path("/") if path.is_absolute() else Path.cwd()
+    if cur.exists():
+        try:
+            cur = cur.resolve(strict=True)
+        except OSError:
+            pass
     parts = [p for p in path.parts if p not in ("/", os.sep, "", ".")]
     for idx, part in enumerate(parts):
         if part == "..":
@@ -201,21 +217,39 @@ def _check_no_nondir_parent_traversal(path: Path) -> None:
                     raise ValueError(f"Cannot traverse dangling symlink '{cur}': {exc}") from exc
                 if not _stat.S_ISDIR(mst.st_mode):
                     raise ValueError(f"Parent path is not a directory: {cur}")
+                try:
+                    cur = cur.resolve(strict=True)
+                except OSError as exc:
+                    raise ValueError(f"Cannot resolve symlink parent '{cur}': {exc}") from exc
             elif not _stat.S_ISDIR(st.st_mode):
                 raise ValueError(f"Parent path is not a directory: {cur}")
         cur = cur / part
-        if idx < len(parts) - 1:
+        try:
+            cst = os.lstat(cur)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise ValueError(f"Invalid path '{cur}': {exc}") from exc
+        if _stat.S_ISLNK(cst.st_mode):
             try:
-                cst = os.lstat(cur)
-            except FileNotFoundError:
-                continue
+                os.stat(cur)
             except OSError as exc:
-                raise ValueError(f"Invalid parent path '{cur}': {exc}") from exc
-            if _stat.S_ISLNK(cst.st_mode):
-                try:
-                    os.stat(cur)
-                except OSError as exc:
-                    raise ValueError(f"Cannot traverse dangling symlink '{cur}': {exc}") from exc
+                raise ValueError(f"Cannot traverse dangling or looped symlink '{cur}': {exc}") from exc
+        elif idx < len(parts) - 1 and _stat.S_ISDIR(cst.st_mode):
+            try:
+                cur = cur.resolve(strict=True)
+            except OSError:
+                pass
+    return cur
+
+
+def _reject_symlink_outputs(args) -> None:
+    for dest in (args.output, args.save_blend):
+        if not dest:
+            continue
+        norm = _check_no_nondir_parent_traversal(dest)
+        if norm.is_symlink():
+            raise ValueError(f"Output path must not be a symlink: {dest}")
 
 
 def _check_outputs(args, src, live_project):
@@ -452,8 +486,12 @@ def _check_external_images(bpy, scene, output):
 
 
 def _render_png(bpy, sc, path: Path, *, camera_view=False):
-    path = path.resolve()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path = _check_no_nondir_parent_traversal(path)
+    if path.is_symlink():
+        raise ValueError(f"Output path must not be a symlink: {path}")
+    parent = path.parent.resolve()
+    parent.mkdir(parents=True, exist_ok=True)
+    path = parent / path.name
     render = sc.render
     image = render.image_settings
     expected = (render.resolution_x, render.resolution_y)
@@ -566,6 +604,7 @@ def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False
         return _scene_summary(bpy, sc, src, args, bounds)
     _check_external_images(bpy, sc, args.output)
     _check_save_blend_libraries(bpy, args.save_blend)
+    _reject_symlink_outputs(args)
     if ext == ".obj":
         _tune_obj_materials(set(bpy.data.materials) - existing_materials)
 
@@ -648,8 +687,12 @@ def _require_finished(status, operation):
 
 
 def _save_scene(bpy, path):
-    path = path.resolve()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path = _check_no_nondir_parent_traversal(path)
+    if path.is_symlink():
+        raise ValueError(f"Output path must not be a symlink: {path}")
+    parent = path.parent.resolve()
+    parent.mkdir(parents=True, exist_ok=True)
+    path = parent / path.name
     _require_finished(bpy.ops.wm.save_as_mainfile(filepath=str(path)), f"save {path}")
 
 
@@ -706,16 +749,22 @@ def _tune_obj_materials(materials) -> None:
 
 
 def _look_at(obj, eye, target, up, Matrix, Vector) -> None:
+    if not all(math.isfinite(c) for vec in (eye, target, up) for c in vec):
+        raise ValueError("Camera eye, target, or up overflows float32 precision")
     diff = target - eye
-    if diff.length < 1e-6:
-        raise ValueError("Camera eye and target collapse in float32 precision; use distinct points")
+    if not all(math.isfinite(c) for c in diff) or not math.isfinite(diff.length) or diff.length < 1e-6:
+        raise ValueError("Camera eye and target collapse or overflow in float32 precision; use distinct finite points")
     f = diff.normalized()
     r = f.cross(up)
-    if r.length < 1e-6:
+    if not all(math.isfinite(c) for c in r) or not math.isfinite(r.length) or r.length < 1e-6:
         fallback = Vector((1.0, 0.0, 0.0)) if abs(f.y) > 0.9 else Vector((0.0, 1.0, 0.0))
         r = f.cross(fallback)
+    if not all(math.isfinite(c) for c in r) or not math.isfinite(r.length) or r.length < 1e-6:
+        raise ValueError("Camera orientation overflows or collapses in float32 precision")
     r.normalize()
     u = r.cross(f)
+    if not all(math.isfinite(c) for vec in (f, r, u) for c in vec):
+        raise ValueError("Camera basis overflows float32 precision")
     obj.matrix_world = Matrix((
         (r.x, u.x, -f.x, eye.x),
         (r.y, u.y, -f.y, eye.y),
@@ -726,9 +775,17 @@ def _look_at(obj, eye, target, up, Matrix, Vector) -> None:
 
 def _load_cameras(bpy, sc, cams_path: Path, Matrix, Vector):
     cameras = json.loads(cams_path.read_text(encoding="utf-8"), parse_constant=_reject_nonfinite_json)
+    if not isinstance(cameras, list):
+        raise ValueError(f"Camera JSON must be a list of camera objects: {cams_path}")
     imported = []
-    for c in cameras:
-        name = c["name"]
+    for idx, c in enumerate(cameras):
+        if not isinstance(c, dict):
+            raise ValueError(f"Camera entry #{idx} must be a JSON object")
+        name = c.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"Camera entry #{idx} must have a non-empty string 'name'")
+        if "eye" not in c or "target" not in c:
+            raise ValueError(f"Camera {name!r} requires 'eye' and 'target' vectors")
         eye_v = c["eye"]
         tgt_v = c["target"]
         up_v = c.get("up") if c.get("up") is not None else (0.0, 0.0, 1.0)
@@ -741,9 +798,12 @@ def _load_cameras(bpy, sc, cams_path: Path, Matrix, Vector):
             raise ValueError(f"Camera {name!r} eye and target must be distinct points")
         if math.hypot(up_v[0], up_v[1], up_v[2]) <= 1e-6:
             raise ValueError(f"Camera {name!r} up vector must be non-zero")
+        persp = c.get("perspective", True)
+        if not isinstance(persp, bool):
+            raise ValueError(f"Camera {name!r} 'perspective' must be a boolean")
         data = bpy.data.cameras.new(name)
         data.sensor_fit = "VERTICAL"
-        if c.get("perspective", True):
+        if persp:
             fov = c.get("fov")
             if fov is None:
                 fov = 38.0

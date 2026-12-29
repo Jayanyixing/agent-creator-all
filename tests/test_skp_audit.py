@@ -473,6 +473,84 @@ class SkpAuditTest(unittest.TestCase):
                     self.assertEqual(pr_m4.returncode, 1, (force_py, target_skp.name, pr_m4.stdout, pr_m4.stderr))
                     self.assertFalse(json.loads(pr_m4.stdout)["ok"], (force_py, target_skp.name))
 
+            # R20 (M4/M5/M8):
+            # 1. ZIP thumbnail bomb (>32 MiB zeros) rejected fast with bounded memory in both Rust & Python.
+            zip_bomb_skp = root / "zip_thumb_bomb.skp"
+            zbuf_b = io.BytesIO()
+            with zipfile.ZipFile(zbuf_b, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("model.dat", b"SKP_MODEL_DATA" * 16)
+                zf.writestr("meta/preview_thumbnail.png", b"\x00" * (34 * 1024 * 1024))
+            zip_bomb_skp.write_bytes(_make_header("26.0.428") + zbuf_b.getvalue())
+
+            # 2. Corrupt LZMA & truncated BZIP2 entries return clean rc=1 JSON (never raw traceback or false PASS).
+            lzma_bad_skp = root / "lzma_bad.skp"
+            zbuf_l = io.BytesIO()
+            with zipfile.ZipFile(zbuf_l, "w", compression=zipfile.ZIP_LZMA) as zf:
+                zf.writestr("model.dat", b"B" * 2048)
+            zb_l = bytearray(zbuf_l.getvalue())
+            idx_l = zb_l.find(b"model.dat")
+            zb_l[idx_l + len(b"model.dat") : idx_l + len(b"model.dat") + 8] = b"\xff\xff\xff\xff\xff\xff\xff\xff"
+            lzma_bad_skp.write_bytes(_make_header("26.0.428") + bytes(zb_l))
+
+            bz2_trunc_skp = root / "bz2_trunc.skp"
+            zbuf_bz = io.BytesIO()
+            with zipfile.ZipFile(zbuf_bz, "w", compression=zipfile.ZIP_BZIP2) as zf:
+                zf.writestr("model.dat", b"C" * 4096)
+            zb_bz = bytearray(zbuf_bz.getvalue())
+            # Inflate declared uncompressed size in local & central header so stream is truncated vs declared size.
+            info_bz = zipfile.ZipFile(io.BytesIO(bytes(zb_bz))).getinfo("model.dat")
+            old_sz = struct.pack("<I", info_bz.file_size)
+            new_sz = struct.pack("<I", info_bz.file_size + 512)
+            zb_bz = zb_bz.replace(old_sz, new_sz)
+            bz2_trunc_skp.write_bytes(_make_header("26.0.428") + bytes(zb_bz))
+
+            # 3. Non-consecutive IDAT and trailing garbage inside IDAT after zlib EOF rejected in Rust & Python.
+            nonconsec_png = (
+                b"\x89PNG\r\n\x1a\n"
+                + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+                + _png_chunk(b"IDAT", zlib.compress(b"\x00\x01\x02\x03")[:4])
+                + _png_chunk(b"tEXt", b"k\x00v")
+                + _png_chunk(b"IDAT", zlib.compress(b"\x00\x01\x02\x03")[4:])
+                + _png_chunk(b"IEND", b"")
+            )
+            nonconsec_skp = root / "nonconsec_idat.skp"
+            _make_v2021_skp(nonconsec_skp, "26.0.428", thumb_bytes=nonconsec_png)
+
+            raw_z = zlib.compress(b"\x00\x01\x02\x03")
+            # Insert trailing garbage between raw DEFLATE end-of-block and valid Adler-32 trailer.
+            trail_z = raw_z[:-4] + b"\xde\xad\xbe\xef" + raw_z[-4:]
+            trail_idat_png = (
+                b"\x89PNG\r\n\x1a\n"
+                + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+                + _png_chunk(b"IDAT", trail_z)
+                + _png_chunk(b"IEND", b"")
+            )
+            trail_skp = root / "trail_idat.skp"
+            _make_v2021_skp(trail_skp, "26.0.428", thumb_bytes=trail_idat_png)
+
+            for force_py in ("1", "0"):
+                env = dict(os.environ, SKP_AUDIT_FORCE_PYTHON=force_py)
+                for target_skp in (zip_bomb_skp, lzma_bad_skp, bz2_trunc_skp, nonconsec_skp, trail_skp):
+                    pr_r20 = subprocess.run(
+                        [sys.executable, str(SCRIPT), str(target_skp), "--min-bytes", "64", "--require-thumbnail"],
+                        env=env, capture_output=True, text=True, timeout=15,
+                    )
+                    self.assertEqual(pr_r20.returncode, 1, (force_py, target_skp.name, pr_r20.stdout, pr_r20.stderr))
+                    self.assertFalse(json.loads(pr_r20.stdout)["ok"], (force_py, target_skp.name))
+
+                # 4. Dangling-leaf `--extract-thumbnail --overwrite` atomically replaces symlink in BOTH Rust & Python.
+                dleaf_target = root / f"dleaf_missing_{force_py}.png"
+                dleaf = root / f"dleaf_out_{force_py}.png"
+                dleaf.symlink_to(dleaf_target)
+                pr_ov = subprocess.run(
+                    [sys.executable, str(SCRIPT), str(skp), "--min-bytes", "64",
+                     "--extract-thumbnail", str(dleaf), "--overwrite"],
+                    env=env, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(pr_ov.returncode, 0, (force_py, pr_ov.stdout, pr_ov.stderr))
+                self.assertTrue(dleaf.is_file() and not dleaf.is_symlink())
+                self.assertFalse(dleaf_target.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

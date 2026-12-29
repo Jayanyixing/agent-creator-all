@@ -1287,7 +1287,7 @@ impl McpServer {
         let raw_parent = target
             .parent()
             .ok_or_else(|| format!("Output '{}' is not a regular file", target.display()))?;
-        let target = crate::headless::normalize_dir_target(raw_parent)?.join(leaf);
+        let target = crate::headless::normalize_file_parent(raw_parent)?.join(leaf);
         let before = match fs::symlink_metadata(&target) {
             Ok(_) => {
                 if !target.is_file()

@@ -320,3 +320,24 @@ STUB
         self.install('--client', 'codex')
         self.assertEqual(dst.read_bytes(), original)
         self.assertEqual(self.install('--dry-run'), '')
+
+    def test_r20_overlap_guard_canonicalizes_missing_skills_dir_under_symlinked_parent(self):
+        # Simulate `/tmp` -> `/private/tmp` symlinked parent where `<repo>/skills` doesn't exist under client root yet.
+        with tempfile.TemporaryDirectory() as td:
+            real_td = Path(td).resolve()
+            alias_parent = real_td / 'alias_parent'
+            fake_repo = real_td / 'repo'
+            fake_repo.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / 'install.sh', fake_repo / 'install.sh')
+            src_skill = fake_repo / 'skills' / 'agent-creator-mac'
+            src_skill.mkdir(parents=True, exist_ok=True)
+            (src_skill / 'SKILL.md').write_text('---\nname: agent-creator-mac\n---\n', encoding='utf-8')
+            # Symlink parent pointing to `fake_repo/skills/agent-creator-mac` where child `skills` does NOT exist yet.
+            alias_parent.symlink_to(src_skill)
+            env = dict(os.environ, HOME=str(real_td / 'home'), CODEX_HOME=str(alias_parent))
+            proc = subprocess.run(
+                ['bash', str(fake_repo / 'install.sh'), '--dry-run', '--client', 'codex'],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn('源目录与目标重叠', proc.stderr)

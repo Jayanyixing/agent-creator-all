@@ -22,6 +22,7 @@ import argparse
 import hashlib
 import io
 import json
+import lzma
 import os
 import re
 import stat
@@ -38,6 +39,11 @@ VERSION_RE = re.compile(r"\{(\d+)\.(\d+)(?:\.(\d+))?\}")
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 MAX_PNG_DECODED_BYTES = 128 * 1024 * 1024
+MAX_THUMB_BYTES = 32 * 1024 * 1024
+MAX_ZIP_SCAN_BYTES = 512 * 1024 * 1024
+ZIP_BOMB_RATIO_THRESHOLD_BYTES = 64 * 1024 * 1024
+ZIP_BOMB_MAX_RATIO = 100
+_ZIP_ERRORS = (zipfile.BadZipFile, zlib.error, lzma.LZMAError, EOFError, NotImplementedError, RuntimeError, OSError)
 
 _PNG_COLOR_SAMPLES = {
     0: (1, {1, 2, 4, 8, 16}),   # Grayscale
@@ -180,9 +186,18 @@ def _resolve_output_path(raw_dst: Path | str) -> Path:
     return _normalize_path_best_effort(parent) / leaf
 
 
+def _safe_norm_for_alias(p: Path) -> Path:
+    """Normalize a path for aliasing comparison without failing on an undereferenced dangling leaf."""
+    try:
+        return _normalize_path_best_effort(p)
+    except (ValueError, OSError):
+        parent = p.parent if str(p.parent) else Path(".")
+        return _normalize_path_best_effort(parent) / p.name
+
+
 def paths_refer_to_same_file(a: Path, b: Path) -> bool:
     """Return True if `a` and `b` alias the same file via path, symlink, or hardlink."""
-    if _normalize_path_best_effort(a) == _normalize_path_best_effort(b):
+    if _safe_norm_for_alias(a) == _safe_norm_for_alias(b):
         return True
     try:
         sa = os.stat(a)
@@ -196,9 +211,9 @@ def paths_refer_to_same_file(a: Path, b: Path) -> bool:
             if link.is_symlink():
                 target = Path(os.readlink(link))
                 resolved = target if target.is_absolute() else (link.parent / target)
-                if _normalize_path_best_effort(src) == _normalize_path_best_effort(resolved):
+                if _safe_norm_for_alias(src) == _safe_norm_for_alias(resolved):
                     return True
-        except OSError:
+        except (ValueError, OSError):
             pass
     return False
 
@@ -211,6 +226,8 @@ def validate_png_bytes(data: bytes) -> tuple[int, int]:
     pos = 8
     seen_ihdr = False
     seen_plte = False
+    seen_idat = False
+    idat_ended = False
     seen_iend = False
     width = 0
     height = 0
@@ -234,6 +251,9 @@ def validate_png_bytes(data: bytes) -> tuple[int, int]:
         if stored_crc != calc_crc:
             raise ValueError(f"CRC mismatch in PNG chunk {ctype!r}")
 
+        if ctype != b"IDAT" and seen_idat:
+            idat_ended = True
+
         if not seen_ihdr:
             if ctype != b"IHDR" or length != 13:
                 raise ValueError("First PNG chunk must be 13-byte IHDR")
@@ -255,6 +275,9 @@ def validate_png_bytes(data: bytes) -> tuple[int, int]:
                 raise ValueError("Invalid PNG PLTE chunk length")
             seen_plte = True
         elif ctype == b"IDAT":
+            if idat_ended:
+                raise ValueError("Non-consecutive PNG IDAT chunks")
+            seen_idat = True
             idat_parts.append(cdata)
         elif ctype == b"IEND":
             if length != 0:
@@ -298,6 +321,10 @@ def validate_png_bytes(data: bytes) -> tuple[int, int]:
         chunks: list[bytes] = []
         total_decomp = 0
         for part in idat_parts:
+            if decomp_obj.eof:
+                if part:
+                    raise ValueError("Unexpected trailing data in PNG IDAT after zlib stream")
+                continue
             data_in = part
             while data_in:
                 out = decomp_obj.decompress(data_in, expected_len + 1 - total_decomp)
@@ -305,9 +332,16 @@ def validate_png_bytes(data: bytes) -> tuple[int, int]:
                 if total_decomp > expected_len:
                     raise ValueError(f"PNG IDAT decompressed size exceeds expected {expected_len} bytes")
                 chunks.append(out)
-                data_in = decomp_obj.unconsumed_tail
+                if decomp_obj.eof:
+                    if decomp_obj.unused_data:
+                        raise ValueError("Unexpected trailing data in PNG IDAT after zlib stream")
+                    data_in = b""
+                else:
+                    data_in = decomp_obj.unconsumed_tail
         tail = decomp_obj.flush()
         total_decomp += len(tail)
+        if decomp_obj.unused_data:
+            raise ValueError("Unexpected trailing data in PNG IDAT after zlib stream")
         if not decomp_obj.eof or total_decomp != expected_len:
             raise ValueError(f"Decoded PNG byte length {total_decomp} != expected {expected_len}")
         decomp = b"".join(chunks) + tail
@@ -602,13 +636,46 @@ def audit_skp(
             )
         try:
             with zipfile.ZipFile(io.BytesIO(raw[pk_offset:])) as zf:
-                bad = zf.testzip()
+                infolist = zf.infolist()
+                scan_budget = min(
+                    MAX_ZIP_SCAN_BYTES,
+                    max(ZIP_BOMB_RATIO_THRESHOLD_BYTES, size * ZIP_BOMB_MAX_RATIO),
+                )
+                total_scanned = 0
+                bad: str | None = None
+                for info in infolist:
+                    is_thumb = info.filename in ("meta/preview_thumbnail.png", "meta/model_thumbnail.png")
+                    remaining = max(0, scan_budget - total_scanned)
+                    entry_cap = min(MAX_THUMB_BYTES, remaining) if is_thumb else remaining
+                    try:
+                        with zf.open(info, "r") as ef:
+                            actual_size = 0
+                            actual_crc = 0
+                            while True:
+                                chunk = ef.read(65536)
+                                if not chunk:
+                                    break
+                                actual_size += len(chunk)
+                                actual_crc = zlib.crc32(chunk, actual_crc)
+                                if actual_size > entry_cap:
+                                    bad = f"{info.filename} (decompressed size exceeds safety limit)"
+                                    break
+                            if bad is not None:
+                                break
+                            if actual_size != info.file_size or (actual_crc & 0xFFFFFFFF) != info.CRC:
+                                bad = f"{info.filename} (decompressed size {actual_size} != declared {info.file_size} or CRC mismatch)"
+                                break
+                            total_scanned += actual_size
+                    except _ZIP_ERRORS as exc:
+                        bad = f"{info.filename} ({exc})"
+                        break
+
                 if bad is not None:
                     add("FAIL", "corrupt_zip", f"Corrupt ZIP entry inside SKP container: {bad}")
                 else:
-                    add("PASS", "zip_integrity", f"ZIP container intact ({len(zf.infolist())} entries)")
+                    add("PASS", "zip_integrity", f"ZIP container intact ({len(infolist)} entries)")
 
-                names = zf.namelist()
+                names = [info.filename for info in infolist]
                 has_model_dat = "model.dat" in names
                 model_dat_size = zf.getinfo("model.dat").file_size if has_model_dat else 0
                 container["has_model_dat"] = has_model_dat
@@ -621,7 +688,7 @@ def audit_skp(
                 mat_dirs = set()
                 tex_count = 0
                 style_dirs = set()
-                for info in zf.infolist():
+                for info in infolist:
                     parts = info.filename.split("/")
                     if len(parts) >= 2 and parts[0] == "materials":
                         mat_dirs.add(parts[1])
@@ -641,13 +708,38 @@ def audit_skp(
                 )
                 container["thumbnail_entry"] = thumb_name
                 if thumb_name:
-                    thumb_bytes = zf.read(thumb_name)
-                    container["thumbnail_bytes"] = len(thumb_bytes)
-                    if not thumb_bytes:
+                    thumb_bytes: bytes | None = None
+                    thumb_err: str | None = None
+                    try:
+                        with zf.open(thumb_name, "r") as tf:
+                            buf = bytearray()
+                            while True:
+                                chunk = tf.read(min(65536, MAX_THUMB_BYTES + 1 - len(buf)))
+                                if not chunk:
+                                    break
+                                buf.extend(chunk)
+                                if len(buf) > MAX_THUMB_BYTES:
+                                    thumb_err = (
+                                        f"Embedded thumbnail {thumb_name} exceeds "
+                                        f"{MAX_THUMB_BYTES // (1024 * 1024)} MiB safety limit"
+                                    )
+                                    break
+                            thumb_bytes = bytes(buf)
+                    except _ZIP_ERRORS as exc:
+                        thumb_err = f"Embedded thumbnail {thumb_name} could not be read: {exc}"
+
+                    if thumb_err is not None:
+                        container["thumbnail_bytes"] = len(thumb_bytes) if thumb_bytes is not None else 0
+                        add("FAIL", "corrupt_thumbnail", thumb_err)
+                        if extract_thumbnail is not None:
+                            raise ValueError(thumb_err)
+                    elif not thumb_bytes:
+                        container["thumbnail_bytes"] = 0
                         add("FAIL", "corrupt_thumbnail", f"Embedded thumbnail entry {thumb_name} is empty")
                         if extract_thumbnail is not None:
                             raise ValueError(f"Embedded thumbnail '{thumb_name}' is empty")
                     else:
+                        container["thumbnail_bytes"] = len(thumb_bytes)
                         try:
                             w, h = validate_png_bytes(thumb_bytes)
                         except ValueError as exc:
@@ -677,7 +769,7 @@ def audit_skp(
                         add("FAIL", "missing_thumbnail", "No embedded PNG thumbnail found in SKP container")
                     else:
                         add("WARN", "missing_thumbnail", "No embedded PNG thumbnail found in SKP container")
-        except (zipfile.BadZipFile, zlib.error) as exc:
+        except _ZIP_ERRORS as exc:
             add("FAIL", "bad_zip", f"Invalid ZIP archive inside SKP container: {exc}")
             if extract_thumbnail is not None:
                 raise ValueError(f"Invalid ZIP archive inside '{path}': {exc}") from exc

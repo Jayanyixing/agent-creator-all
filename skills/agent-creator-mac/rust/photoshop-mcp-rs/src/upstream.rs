@@ -61,7 +61,14 @@ impl UpstreamClient {
         upstream_path: &Path,
         node_override: Option<&PathBuf>,
     ) -> Result<Self, String> {
-        if !upstream_path.is_file() {
+        let upstream_abs = if upstream_path.is_absolute() {
+            upstream_path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(upstream_path))
+                .unwrap_or_else(|_| upstream_path.to_path_buf())
+        };
+        if !upstream_abs.is_file() {
             return Err(format!(
                 "Upstream photoshop-mcp entry not found at {}",
                 upstream_path.display()
@@ -69,18 +76,18 @@ impl UpstreamClient {
         }
 
         let mut cmd = if node_override.is_some()
-            || is_js_script(upstream_path)
-            || !is_executable_file(upstream_path)
+            || is_js_script(&upstream_abs)
+            || !is_executable_file(&upstream_abs)
         {
             let node = find_node_binary(node_override).ok_or_else(|| {
                 "Could not locate Node.js binary to launch upstream photoshop-mcp (set PHOTOSHOP_MCP_NODE)."
                     .to_string()
             })?;
             let mut c = Command::new(&node);
-            c.arg(upstream_path);
+            c.arg(&upstream_abs);
             c
         } else {
-            Command::new(upstream_path)
+            Command::new(&upstream_abs)
         };
 
         let mut child = cmd
@@ -107,10 +114,10 @@ impl UpstreamClient {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
+            let mut raw = Vec::new();
             loop {
-                line.clear();
-                match reader.read_line(&mut line) {
+                raw.clear();
+                match reader.read_until(b'\n', &mut raw) {
                     Ok(0) => {
                         let _ = tx.send(Err(
                             "Upstream photoshop-mcp closed stdout unexpectedly".into()
@@ -118,8 +125,10 @@ impl UpstreamClient {
                         break;
                     }
                     Ok(_) => {
-                        if tx.send(Ok(line.clone())).is_err() {
-                            break;
+                        if let Ok(line) = String::from_utf8(raw.clone()) {
+                            if tx.send(Ok(line)).is_err() {
+                                break;
+                            }
                         }
                     }
                     Err(e) => {
@@ -144,6 +153,7 @@ impl UpstreamClient {
         node_override: Option<&PathBuf>,
         init_params: &Value,
         handshake_timeout: Duration,
+        cancelled: &AtomicBool,
     ) -> Result<Self, String> {
         let mut client = Self::spawn_raw(upstream_path, node_override)?;
         client
@@ -151,9 +161,12 @@ impl UpstreamClient {
                 "initialize",
                 Some(init_params.clone()),
                 handshake_timeout,
-                &AtomicBool::new(false),
+                cancelled,
             )
             .map_err(|e| e.message().to_string())?;
+        if cancelled.load(Ordering::Acquire) {
+            return Err("Cancelled during upstream initialize".into());
+        }
         client
             .notify("notifications/initialized", None)
             .map_err(|e| e.message().to_string())?;
@@ -203,13 +216,20 @@ impl UpstreamClient {
         })?;
         let mut notified = false;
         loop {
-            if !notified && cancelled.load(Ordering::Acquire) && method != "initialize" {
-                // This is the active subrequest's wire ID, not the caller's ID.
-                self.notify("notifications/cancelled", Some(json!({"requestId":id})))?;
-                notified = true;
-                // A cancelled server need not send a reply. If it stays silent,
-                // discard the uncertain child without replaying anything.
-                deadline = deadline.min(Instant::now() + Duration::from_millis(500));
+            if cancelled.load(Ordering::Acquire) {
+                if method == "initialize" {
+                    return Err(UpstreamErr::Transport(
+                        "Cancelled during upstream initialize".into(),
+                    ));
+                }
+                if !notified {
+                    // This is the active subrequest's wire ID, not the caller's ID.
+                    self.notify("notifications/cancelled", Some(json!({"requestId":id})))?;
+                    notified = true;
+                    // A cancelled server need not send a reply. If it stays silent,
+                    // discard the uncertain child without replaying anything.
+                    deadline = deadline.min(Instant::now() + Duration::from_millis(500));
+                }
             }
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {

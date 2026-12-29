@@ -474,7 +474,7 @@ fn verify_impl(receipt_str: &str, root: Option<&Path>) -> Result<(Value, u8), St
         .ok_or_else(|| format!("Invalid receipt path: {receipt_str}"))?;
 
     let root = root
-        .map(fs::canonicalize)
+        .map(canonicalize_strict)
         .transpose()
         .map_err(|e| format!("Invalid root: {e}"))?;
     if root.as_ref().is_some_and(|p| !p.is_dir()) {
@@ -830,5 +830,21 @@ mod tests {
         let (v2, c2) = verify_cmd(receipt.to_str().unwrap(), None);
         assert_eq!(c2, 2);
         assert_eq!(v2["status"], "pending");
+
+        // R20 (O3): verify --root must reject macOS `<regular_file>/..` traversal.
+        let reg_blocker = dir.path().join("reg_blocker");
+        fs::write(&reg_blocker, b"FILE").unwrap();
+        let pdf = dir.path().join("ok.pdf");
+        fs::write(&pdf, b"PDF").unwrap();
+        let ok_receipt = dir.path().join("ok.json");
+        let (_, rc_rec) = record_cmd(
+            ok_receipt.to_str().unwrap(),
+            &[(pdf.to_string_lossy().to_string(), "p1".to_string())],
+        );
+        assert_eq!(rc_rec, 0);
+        let bad_root = reg_blocker.join("..");
+        let (vr, cr) = verify_cmd(ok_receipt.to_str().unwrap(), Some(&bad_root));
+        assert_eq!(cr, 2, "verify --root <regfile>/.. must fail: {vr}");
+        assert_eq!(vr["status"], "pending");
     }
 }

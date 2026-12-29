@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use super::geom::{Point2, Transform2D};
-use super::model::{Entity, EntityKind, HatchBoundary, MeshTopology};
+use super::model::{Entity, EntityKind, HatchBoundary, HatchEdge, MeshTopology};
 
 const MAX_BLOCK_DEPTH: usize = 64;
 const MAX_WARNINGS: usize = 128;
@@ -47,6 +47,10 @@ impl Expansion {
 
     pub fn in_block(&self) -> bool {
         !self.path.is_empty()
+    }
+
+    pub fn is_exhausted(&self) -> bool {
+        self.remaining == 0
     }
 
     fn warn(&mut self, next: Option<&str>, reason: &str) {
@@ -129,15 +133,44 @@ impl Expansion {
             }
             EntityKind::Leader { vertices } => vertices.len(),
             EntityKind::Spline {
+                degree,
                 control_points,
                 fit_points,
                 ..
-            } => 64 + control_points.len() + fit_points.len(),
+            } => {
+                let p = (*degree)
+                    .clamp(1, control_points.len().saturating_sub(1).max(1))
+                    .min(64);
+                64usize
+                    .saturating_add(control_points.len())
+                    .saturating_add(fit_points.len())
+                    .saturating_add(p.saturating_mul(p))
+            }
             EntityKind::Hatch { boundaries, .. } => boundaries
                 .iter()
                 .map(|b| match b {
                     HatchBoundary::Polyline { vertices, .. } => vertices.len().max(1),
-                    HatchBoundary::Edges(edges) => 8 * edges.len().max(1),
+                    HatchBoundary::Edges(edges) => edges
+                        .iter()
+                        .map(|e| match e {
+                            HatchEdge::Spline {
+                                degree,
+                                control_points,
+                                fit_points,
+                                ..
+                            } => {
+                                let p = (*degree)
+                                    .clamp(1, control_points.len().saturating_sub(1).max(1))
+                                    .min(64);
+                                64usize
+                                    .saturating_add(control_points.len())
+                                    .saturating_add(fit_points.len())
+                                    .saturating_add(p.saturating_mul(p))
+                            }
+                            _ => 8,
+                        })
+                        .sum::<usize>()
+                        .max(1),
                 })
                 .sum(),
             EntityKind::Text(td) => td.text.len(),

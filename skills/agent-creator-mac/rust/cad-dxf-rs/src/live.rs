@@ -608,11 +608,11 @@ pub fn doc_info(timeout_secs: f64) -> Value {
         for item in lay_list {
             if let Some(arr) = item.as_array() {
                 if arr.len() >= 4 {
-                    let color = arr[1].as_i64().unwrap_or(7) as i32;
-                    let flags = arr[3].as_i64().unwrap_or(0) as i32;
+                    let color = arr[1].as_i64().unwrap_or(7);
+                    let flags = arr[3].as_i64().unwrap_or(0);
                     layers.push(json!({
                         "name": arr[0],
-                        "color": color.saturating_abs(),
+                        "color": color.unsigned_abs(),
                         "on": color >= 0,
                         "linetype": arr[2].as_str().filter(|s| !s.is_empty()).unwrap_or("Continuous"),
                         "frozen": (flags & 1) != 0,

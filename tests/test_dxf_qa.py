@@ -712,6 +712,22 @@ class NativeDxfQaTest(unittest.TestCase):
             with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
                 self.cli("passed", "check", cp1251_dxf, "--rules", r19_1251)
 
+        # R20 (C5 P2): ANSI_874 (Thai cp874) parity across Rust & Python.
+        cp874_dxf = self.root / "r20_thai_874.dxf"
+        cp874_dxf.write_bytes(
+            (
+                "  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1015\n  9\n$DWGCODEPAGE\n  3\nANSI_874\n  9\n$INSUNITS\n 70\n4\n  0\nENDSEC\n"
+                "  0\nSECTION\n  2\nENTITIES\n"
+                "  0\nTEXT\n  5\nA8\n  8\n0\n 10\n0\n 20\n0\n 40\n10\n  1\nสวัสดี\n"
+                "  0\nENDSEC\n  0\nEOF\n"
+            ).encode("cp874")
+        )
+        r20_874 = self.root / "r20_874.json"
+        r20_874.write_text(json.dumps({"units": 4, "checks": [{"kind": "text", "handle": "A8", "expected": "สวัสดี"}]}), encoding="utf-8")
+        for disable in ("0", "1"):
+            with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                self.cli("passed", "check", cp874_dxf, "--rules", r20_874)
+
         for disable in ("0", "1"):
             with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
                 self.cli("pending", "check", f"{gb_dxf}/", "--rules", gb_rules)

@@ -332,6 +332,7 @@ fn encoding_for_codepage(cp: &str) -> &'static Encoding {
         "ANSI_950" | "BIG5" | "CP950" => encoding_rs::BIG5,
         "ANSI_932" | "SHIFT_JIS" | "SJIS" | "CP932" => encoding_rs::SHIFT_JIS,
         "ANSI_949" | "CP949" | "KS_C_5601" => encoding_rs::EUC_KR,
+        "ANSI_874" | "CP874" | "WINDOWS_874" | "TIS_620" => encoding_rs::WINDOWS_874,
         "ANSI_1250" | "CP1250" => encoding_rs::WINDOWS_1250,
         "ANSI_1251" | "CP1251" => encoding_rs::WINDOWS_1251,
         "ANSI_1253" | "CP1253" => encoding_rs::WINDOWS_1253,
@@ -526,9 +527,10 @@ fn find_chunk_handle<'a>(dxftype: &str, chunk: &'a [RawTag]) -> Option<&'a str> 
             break;
         }
         if t.code == 102 {
-            if t.value.starts_with('{') {
+            let vt = t.value.trim();
+            if vt.starts_with('{') {
                 appdata_depth += 1;
-            } else if t.value == "}" {
+            } else if vt == "}" {
                 appdata_depth = appdata_depth.saturating_sub(1);
             }
             continue;
@@ -2493,5 +2495,19 @@ mod tests {
         fs::write(&p_cseq, closed_seq).unwrap();
         let (doc_seq, _) = read_dxf(&p_cseq).unwrap();
         assert_eq!(doc_seq.modelspace_entities().len(), 2);
+
+        // R20 (C5 & C8): ANSI_874 codepage maps to WINDOWS_874, and padded 102 braces
+        // are skipped by find_chunk_handle so error context reports the real entity handle.
+        assert_eq!(encoding_for_codepage("ANSI_874"), encoding_rs::WINDOWS_874);
+        let padded_102_bad = "  0\nSECTION\n  2\nENTITIES\n\
+  0\nLINE\n102\n {APP\n  5\nDECOY\n102\n }\n  5\nREAL55\n  8\n0\n 10\nBAD_FLOAT\n 20\n0\n 11\n10\n 21\n0\n\
+  0\nENDSEC\n  0\nEOF\n";
+        let p_pad = dir.path().join("padded_102.dxf");
+        fs::write(&p_pad, padded_102_bad).unwrap();
+        let err_pad = read_dxf(&p_pad).unwrap_err();
+        assert!(
+            err_pad.contains("REAL55") && !err_pad.contains("DECOY"),
+            "{err_pad}"
+        );
     }
 }

@@ -170,7 +170,7 @@ where
                 path.display()
             )));
         }
-        let canonical = fs::canonicalize(path)
+        let canonical = crate::accore::canonicalize_strict(path)
             .map_err(|e| DxfLoadError::simple(format!("cannot read {}: {e}", path.display())))?;
         let mut file = fs::OpenOptions::new()
             .read(true)
@@ -513,6 +513,10 @@ fn accumulate_entity_bbox_inner(
             weights,
             fit_points,
         } => {
+            if crate::dxf::geom::spline_exceeds_limit(*degree, control_points.len()) {
+                expansion.partial(ent, "high-degree spline exceeds evaluation limit");
+                return;
+            }
             let c2: Vec<Point2> = control_points
                 .iter()
                 .map(|p| xform.project_point(z_vec, *p))
@@ -600,15 +604,30 @@ fn accumulate_entity_bbox_inner(
                                     end_deg,
                                     ccw,
                                 } => {
-                                    for p in tessellate_ellipse(
-                                        *center,
-                                        *major,
-                                        *ratio,
-                                        hatch_parameter(*start_deg, *ratio),
-                                        hatch_parameter(*end_deg, *ratio),
-                                        *ccw,
-                                    ) {
-                                        bbox.expand(ocs_tf.apply(p));
+                                    let a = major.x.hypot(major.y);
+                                    let b = a * ratio.abs();
+                                    if !center.is_finite()
+                                        || !major.is_finite()
+                                        || !a.is_finite()
+                                        || !b.is_finite()
+                                        || !ratio.is_finite()
+                                    {
+                                        bbox.overflowed = true;
+                                    } else {
+                                        let pts = tessellate_ellipse(
+                                            *center,
+                                            *major,
+                                            *ratio,
+                                            hatch_parameter(*start_deg, *ratio),
+                                            hatch_parameter(*end_deg, *ratio),
+                                            *ccw,
+                                        );
+                                        if a >= 1e-12 && pts.is_empty() {
+                                            bbox.overflowed = true;
+                                        }
+                                        for p in pts {
+                                            bbox.expand(ocs_tf.apply(p));
+                                        }
                                     }
                                 }
                                 HatchEdge::Spline {
@@ -618,15 +637,25 @@ fn accumulate_entity_bbox_inner(
                                     weights,
                                     fit_points,
                                 } => {
-                                    for p in tessellate_spline(
+                                    if crate::dxf::geom::spline_exceeds_limit(
                                         *degree,
-                                        knots,
-                                        control_points,
-                                        weights,
-                                        fit_points,
-                                        false,
+                                        control_points.len(),
                                     ) {
-                                        bbox.expand(ocs_tf.apply(p));
+                                        expansion.partial(
+                                            ent,
+                                            "high-degree hatch spline exceeds evaluation limit",
+                                        );
+                                    } else {
+                                        for p in tessellate_spline(
+                                            *degree,
+                                            knots,
+                                            control_points,
+                                            weights,
+                                            fit_points,
+                                            false,
+                                        ) {
+                                            bbox.expand(ocs_tf.apply(p));
+                                        }
                                     }
                                 }
                             }
@@ -1026,7 +1055,7 @@ pub fn summary(
             .map(|l| {
                 json!({
                     "name": l.name,
-                    "color": l.color_abs(),
+                    "color": l.color_u64(),
                     "linetype": l.linetype,
                     "lineweight_mm": l.lineweight_mm(),
                     "on": l.is_on(),

@@ -900,6 +900,14 @@ pub fn build_scene(doc: &DxfDocument, layout_name: &str, mono: bool) -> Result<S
                 ));
             }
 
+            if expansion.is_exhausted() {
+                scene.incomplete = true;
+                scene.warnings.push(
+                    "Remaining active viewports omitted: preview work limit reached".to_string(),
+                );
+                break;
+            }
+
             let frozen_set = build_frozen_layer_set(doc, vp);
             let mut vp_layer_out = ViewportLayer {
                 id_label: format!(
@@ -943,7 +951,13 @@ pub fn build_scene(doc: &DxfDocument, layout_name: &str, mono: bool) -> Result<S
                 }
             }
 
-            scene.viewports.push(vp_layer_out);
+            if !(vp_layer_out.polylines.is_empty()
+                && vp_layer_out.polygons.is_empty()
+                && vp_layer_out.points.is_empty()
+                && vp_layer_out.texts.is_empty())
+            {
+                scene.viewports.push(vp_layer_out);
+            }
         }
     }
 
@@ -1583,6 +1597,10 @@ fn emit_entity(
             weights,
             fit_points,
         } => {
+            if crate::dxf::geom::spline_exceeds_limit(*degree, control_points.len()) {
+                expansion.partial(ent, "high-degree spline exceeds evaluation limit");
+                return;
+            }
             let c2: Vec<Point2> = control_points
                 .iter()
                 .map(|p| apply_pt3(xform, z_vec, *p))
@@ -1851,14 +1869,38 @@ fn emit_entity(
                                     start_deg,
                                     end_deg,
                                     ccw,
-                                } => tessellate_ellipse(
-                                    *center,
-                                    *major,
-                                    *ratio,
-                                    hatch_parameter(*start_deg, *ratio),
-                                    hatch_parameter(*end_deg, *ratio),
-                                    *ccw,
-                                ),
+                                } => {
+                                    let a = major.x.hypot(major.y);
+                                    let b = a * ratio.abs();
+                                    if !center.is_finite()
+                                        || !major.is_finite()
+                                        || !a.is_finite()
+                                        || !b.is_finite()
+                                        || !ratio.is_finite()
+                                    {
+                                        expansion.partial(
+                                            ent,
+                                            "hatch ellipse coordinates overflowed f64 projection",
+                                        );
+                                        Vec::new()
+                                    } else {
+                                        let res = tessellate_ellipse(
+                                            *center,
+                                            *major,
+                                            *ratio,
+                                            hatch_parameter(*start_deg, *ratio),
+                                            hatch_parameter(*end_deg, *ratio),
+                                            *ccw,
+                                        );
+                                        if a >= 1e-12 && res.is_empty() {
+                                            expansion.partial(
+                                                ent,
+                                                "hatch ellipse coordinates overflowed f64 projection",
+                                            );
+                                        }
+                                        res
+                                    }
+                                }
                                 HatchEdge::Spline {
                                     degree,
                                     knots,
@@ -1866,23 +1908,34 @@ fn emit_entity(
                                     weights,
                                     fit_points,
                                 } => {
-                                    let res = tessellate_spline(
+                                    if crate::dxf::geom::spline_exceeds_limit(
                                         *degree,
-                                        knots,
-                                        control_points,
-                                        weights,
-                                        fit_points,
-                                        false,
-                                    );
-                                    if (control_points.len() >= 2 || fit_points.len() >= 2)
-                                        && (res.len() < 2 || res.iter().any(|p| !p.is_finite()))
-                                    {
+                                        control_points.len(),
+                                    ) {
                                         expansion.partial(
                                             ent,
-                                            "hatch spline coordinates overflowed f64 projection",
+                                            "high-degree hatch spline exceeds evaluation limit",
                                         );
+                                        Vec::new()
+                                    } else {
+                                        let res = tessellate_spline(
+                                            *degree,
+                                            knots,
+                                            control_points,
+                                            weights,
+                                            fit_points,
+                                            false,
+                                        );
+                                        if (control_points.len() >= 2 || fit_points.len() >= 2)
+                                            && (res.len() < 2 || res.iter().any(|p| !p.is_finite()))
+                                        {
+                                            expansion.partial(
+                                                ent,
+                                                "hatch spline coordinates overflowed f64 projection",
+                                            );
+                                        }
+                                        res
                                     }
-                                    res
                                 }
                             };
                             if seg.iter().any(|p| !p.is_finite()) {

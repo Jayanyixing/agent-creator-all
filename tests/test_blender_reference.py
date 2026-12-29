@@ -410,6 +410,11 @@ def _in_blender(root):
             probe["run"](dict(out=bad_out, render=False))
     check.assertFalse(dang_t.exists())
 
+    # 10. R20 (M9 P2): scene_probe.py must reject width/height outside Blender's [4, 65536] range.
+    for bad_dims in ({"width": 2, "height": 32}, {"width": 32, "height": 3}, {"width": 70000, "height": 32}):
+        with check.assertRaisesRegex(ValueError, "4 and 65536"):
+            probe["run"](dict(out=root / "bad_dims_out", render=False, **bad_dims))
+
     print("PROBE_OK")
 
 

@@ -1332,3 +1332,167 @@ fn corrupt_png_iend_crc_is_rejected_on_detail_inspect() {
         all_text(&res)
     );
 }
+
+#[test]
+fn r20_non_utf8_stdin_and_upstream_stdout_relative_paths_and_cancelled_init() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    let td = TempDir::new().unwrap();
+    let log = td.path().join("r20.jsonl");
+    let mock = write_mock_upstream(td.path(), &log);
+
+    // 1. O1: non-UTF-8 stdin emits -32700 and keeps serving subsequent valid JSON-RPC.
+    let mut child = Command::new(bin_path())
+        .env("PHOTOSHOP_MCP_UPSTREAM", mock.to_str().unwrap())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"\xff\xfe\n").unwrap();
+        stdin
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"ping\"}\n")
+            .unwrap();
+        stdin.flush().unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "server must exit cleanly after EOF");
+    let lines: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2, "got: {lines:?}");
+    assert_eq!(lines[0]["error"]["code"], json!(-32700));
+    assert_eq!(lines[1]["id"], json!(42));
+
+    // 2. O1: non-UTF-8 noise line on upstream stdout must be skipped instead of killing transport.
+    let noisy_up = td.path().join("noisy_up.mjs");
+    fs::write(
+        &noisy_up,
+        r#"
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id === undefined) return;
+  process.stdout.write(Buffer.from([0xff, 0xfe, 0x0a]));
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:msg.id,result:{protocolVersion:'2025-03-26',capabilities:{tools:{}},serverInfo:{name:'noisy',version:'1'}}}) + '\n');
+  } else if (msg.method === 'tools/list') {
+    process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:msg.id,result:{tools:[{name:'photoshop_ping',description:'p',inputSchema:{type:'object'}}]}}) + '\n');
+  } else if (msg.method === 'tools/call') {
+    process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:msg.id,result:{content:[{type:'text',text:'noisy_ok'}]}}) + '\n');
+  }
+});
+"#,
+    )
+    .unwrap();
+    let mut hn = McpHarness::spawn(&[("PHOTOSHOP_MCP_UPSTREAM", noisy_up.to_str().unwrap())]);
+    hn.init();
+    let rn = hn.call_tool("photoshop_ping", json!({}));
+    assert!(rn.get("isError").is_none(), "got: {rn}");
+    assert!(all_text(&rn).contains("noisy_ok"));
+    drop(hn);
+
+    // 3. O2: bare relative PHOTOSHOP_MCP_UPSTREAM executes ./<file>, NEVER $PATH hijack.
+    let cwd_dir = td.path().join("cwd_rel");
+    let hijack_bin = td.path().join("hijack_path");
+    fs::create_dir_all(&cwd_dir).unwrap();
+    fs::create_dir_all(&hijack_bin).unwrap();
+    let real_marker = td.path().join("real_ran");
+    let hijack_marker = td.path().join("hijack_ran");
+    let local_up = cwd_dir.join("bare_up");
+    fs::write(
+        &local_up,
+        format!(
+            "#!/bin/sh\necho ok > {}\nexec node {}\n",
+            real_marker.display(),
+            noisy_up.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&local_up, fs::Permissions::from_mode(0o755)).unwrap();
+    let evil_up = hijack_bin.join("bare_up");
+    fs::write(
+        &evil_up,
+        format!(
+            "#!/bin/sh\necho evil > {}\nexit 99\n",
+            hijack_marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&evil_up, fs::Permissions::from_mode(0o755)).unwrap();
+    let path_env = format!(
+        "{}:{}",
+        hijack_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut rel_child = Command::new(bin_path())
+        .current_dir(&cwd_dir)
+        .env("PATH", &path_env)
+        .env("PHOTOSHOP_MCP_UPSTREAM", "bare_up")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = rel_child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}})
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"photoshop_ping","arguments":{}}})
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+    }
+    let rel_out = rel_child.wait_with_output().unwrap();
+    assert!(rel_out.status.success());
+    assert!(real_marker.exists(), "local ./bare_up must execute");
+    assert!(!hijack_marker.exists(), "$PATH bare_up must NEVER hijack");
+
+    // 4. O4: notifications/cancelled aborts a hung lazy upstream initialize promptly (<2s vs 15s timeout).
+    let hang_init = td.path().join("hang_init.mjs");
+    fs::write(&hang_init, "setInterval(() => {}, 60000);\n").unwrap();
+    let mut hc = McpHarness::spawn(&[
+        ("PHOTOSHOP_MCP_UPSTREAM", hang_init.to_str().unwrap()),
+        ("PHOTOSHOP_MCP_TIMEOUT_MS", "15000"),
+    ]);
+    hc.init();
+    let t0 = std::time::Instant::now();
+    hc.send_raw(&json!({
+        "jsonrpc": "2.0",
+        "id": 77,
+        "method": "tools/call",
+        "params": { "name": "photoshop_ping", "arguments": {} }
+    }));
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    hc.send_raw(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": 77 }
+    }));
+    hc.send_raw(&json!({
+        "jsonrpc": "2.0",
+        "id": 78,
+        "method": "ping"
+    }));
+    let r_ping = hc.read_response();
+    assert_eq!(r_ping["id"], json!(78), "got: {r_ping}");
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(3),
+        "cancelled lazy initialize should abort promptly, took {:?}",
+        t0.elapsed()
+    );
+}

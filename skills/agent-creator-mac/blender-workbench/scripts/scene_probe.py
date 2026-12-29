@@ -280,9 +280,11 @@ def validate_spec(spec, scene):
     for key in ("render", "overwrite"):
         if key in spec and not isinstance(spec[key], bool):
             raise ValueError(f"{key} must be true or false.")
-    for key in ("width", "height", "samples"):
-        if key in spec and (type(spec[key]) is not int or spec[key] < 1):
-            raise ValueError(f"{key} must be a positive integer.")
+    for key in ("width", "height"):
+        if key in spec and (type(spec[key]) is not int or not (4 <= spec[key] <= 65536)):
+            raise ValueError(f"{key} must be an integer between 4 and 65536.")
+    if "samples" in spec and (type(spec["samples"]) is not int or spec["samples"] < 1):
+        raise ValueError("samples must be a positive integer.")
     for key in ("objects", "cameras"):
         if key in spec and (not isinstance(spec[key], list) or not spec[key] or
                             any(not isinstance(name, str) for name in spec[key])):
@@ -474,6 +476,11 @@ def run(spec):
                                    ("use_compositing", False), ("use_sequencer", False),
                                    ("use_multiview", False), ("use_file_extension", True)):
                     change(render, key, value)
+                if render.resolution_x != width or render.resolution_y != height:
+                    raise ValueError(
+                        f"Requested resolution {width}x{height} was clamped by Blender to "
+                        f"{render.resolution_x}x{render.resolution_y}; use values between 4 and 65536."
+                    )
                 # Blender 5 separates video and multilayer EXR from still images.
                 # Restore the media type first, then the settings it can coerce.
                 image = render.image_settings

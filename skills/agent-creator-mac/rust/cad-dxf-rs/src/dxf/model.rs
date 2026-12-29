@@ -171,7 +171,7 @@ pub struct Layer {
     pub handle: String,
     pub name: String,
     /// Raw group 62 color (negative means layer is OFF).
-    pub raw_color: i32,
+    pub raw_color: i64,
     pub true_color: Option<u32>,
     pub linetype: String,
     /// Group 370 lineweight in 1/100 mm (-3 = default, -2 = ByBlock, -1 = ByLayer).
@@ -184,7 +184,11 @@ pub struct Layer {
 
 impl Layer {
     pub fn color_abs(&self) -> i32 {
-        self.raw_color.saturating_abs()
+        self.raw_color.unsigned_abs().min(i32::MAX as u64) as i32
+    }
+
+    pub fn color_u64(&self) -> u64 {
+        self.raw_color.unsigned_abs()
     }
 
     pub fn is_on(&self) -> bool {

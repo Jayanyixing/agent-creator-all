@@ -798,6 +798,54 @@ def _in_blender(root):
     with check.assertRaises(ValueError):
         render(seq_blend, "-o", root / "ntl.png", "--lights", notag_lights, "--samples", 1, "--width", 32)
 
+    # R20 (M1/M6/M7): dangling leaf symlink, symlink loop, live symlink outputs rejected;
+    # float32 1e39 overflow in _look_at rejected; _load_cameras strict schema validation.
+    esc_dir = root / "r20_escaped_dir"
+    dang_leaf = root / "r20_dang_leaf.png"
+    dang_leaf.symlink_to(esc_dir / "pwned.png")
+    with check.assertRaises(ValueError):
+        render(seq_blend, "-o", dang_leaf, "--engine", "BLENDER_EEVEE", "--samples", 1, "--width", 32)
+    check.assertFalse(esc_dir.exists())
+
+    loop_a = root / "r20_loop_a.png"
+    loop_b = root / "r20_loop_b.png"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+    with check.assertRaises(ValueError):
+        render(seq_blend, "-o", loop_a, "--engine", "BLENDER_EEVEE", "--samples", 1, "--width", 32)
+
+    ext_png = root / "r20_ext_keep.png"
+    ext_png.write_bytes(b"KEEP_EXT_PNG")
+    live_leaf = root / "r20_live_leaf.png"
+    live_leaf.symlink_to(ext_png)
+    with check.assertRaisesRegex(ValueError, "symlink"):
+        render(seq_blend, "-o", live_leaf, "--engine", "BLENDER_EEVEE", "--samples", 1, "--width", 32)
+    check.assertEqual(ext_png.read_bytes(), b"KEEP_EXT_PNG")
+
+    ext_blend = root / "r20_ext_keep.blend"
+    ext_blend.write_bytes(b"KEEP_EXT_BLEND")
+    live_blend = root / "r20_live_leaf.blend"
+    live_blend.symlink_to(ext_blend)
+    with check.assertRaisesRegex(ValueError, "symlink"):
+        render(seq_blend, "--save-blend", live_blend)
+    check.assertEqual(ext_blend.read_bytes(), b"KEEP_EXT_BLEND")
+
+    ov_cams = root / "r20_ov_cams.json"
+    ov_cams.write_text('[{"name":"OvCam","eye":[1e39,0,0],"target":[0,0,0],"fov":35,"perspective":true}]', encoding="utf-8")
+    with check.assertRaises(ValueError):
+        render(seq_blend, "-o", root / "ov.png", "--cameras", ov_cams, "--samples", 1, "--width", 32)
+
+    for bad_idx, payload in enumerate([
+        "{}",
+        "[123]",
+        '[{"name":"","eye":[0,-5,0],"target":[0,0,0]}]',
+        '[{"name":"C","eye":[0,-5,0],"target":[0,0,0],"perspective":"false"}]',
+    ]):
+        bad_c = root / f"r20_bad_cam_{bad_idx}.json"
+        bad_c.write_text(payload, encoding="utf-8")
+        with check.assertRaises(ValueError):
+            render(seq_blend, "-o", root / f"bc_{bad_idx}.png", "--cameras", bad_c, "--samples", 1, "--width", 32)
+
     print("HANDOFF_OK")
 
 

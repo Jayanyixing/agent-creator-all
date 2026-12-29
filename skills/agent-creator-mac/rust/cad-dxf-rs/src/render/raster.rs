@@ -198,12 +198,27 @@ pub fn render_scene_png_bytes(
     let base_px = ((dpi as f32) / 150.0).clamp(0.75, 2.5);
     let mark_r = (2.5 * base_px).max(2.0);
 
-    // 1. Projected PaperSpace active VIEWPORT contents (strictly clipped via tiny_skia::Mask)
+    // 1. Projected PaperSpace active VIEWPORT contents (strictly clipped via a single reused tiny_skia::Mask)
+    let mut reusable_mask: Option<Mask> = None;
     for vp in &scene.viewports {
-        let Some(mut clip_mask) = Mask::new(w_px, h_px) else {
-            return Err(format!(
-                "Failed to allocate {w_px}x{h_px} viewport clip mask"
-            ));
+        if vp.polygons.is_empty()
+            && vp.polylines.is_empty()
+            && vp.points.is_empty()
+            && vp.texts.is_empty()
+        {
+            continue;
+        }
+        let clip_mask = match reusable_mask.as_mut() {
+            Some(m) => {
+                m.data_mut().fill(0);
+                m
+            }
+            None => {
+                let m = Mask::new(w_px, h_px).ok_or_else(|| {
+                    format!("Failed to allocate {w_px}x{h_px} viewport clip mask")
+                })?;
+                reusable_mask.insert(m)
+            }
         };
         let (x0, y0) = map_pt(Point2::new(vp.clip_rect.min_x, vp.clip_rect.max_y));
         let (x1, y1) = map_pt(Point2::new(vp.clip_rect.max_x, vp.clip_rect.min_y));
@@ -225,7 +240,7 @@ pub fn render_scene_png_bytes(
                 scale,
                 base_px,
                 mark_r,
-                Some(&clip_mask),
+                Some(clip_mask),
             );
         }
     }

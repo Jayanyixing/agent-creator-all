@@ -2451,6 +2451,30 @@ rl.on('close', () => process.exit(0));
                 self.assertNotIn("missing.mjs", res["content"][0]["text"])
             self.assertFalse(dang_target.exists())
 
+            # R20 (M2 P1): `<regular_file>/../model.skp` input rejected across headless CLI & MCP.
+            bad_in = str(reg_file / ".." / skp.name)
+            p_m2 = subprocess.run([str(self.bin_path), "audit", bad_in, "--min-bytes", "64"], capture_output=True, text=True)
+            self.assertEqual(p_m2.returncode, 2, p_m2.stdout + p_m2.stderr)
+            r_m2 = self._tool_calls(env, ("skp_headless_info", {"path": bad_in}))[0]
+            self.assertTrue(r_m2.get("isError"), r_m2)
+
+            # R20 (M3 P1): direct native bridge rejects direct dangling-symlink parent `<dang_link>/out.*`
+            # on export_png, export_file, and non-enhanced save_model BEFORE connecting to bridge.
+            env_direct = dict(os.environ, SKETCHUP_MCP_ENHANCED="0", SKETCHUP_MCP_NATIVE_BRIDGE="1", SKETCHUP_MCP_PORT="1")
+            env_direct.pop("SKETCHUP_MCP_UPSTREAM", None)
+            m3_calls = [
+                ("export_png", {"path": str(dang_link / "out.png")}),
+                ("export_file", {"path": str(dang_link / "out.obj")}),
+                ("save_model", {"path": str(dang_link / "out.skp")}),
+            ]
+            m3_res = self._tool_calls(env_direct, *m3_calls)
+            for idx, res in enumerate(m3_res):
+                self.assertTrue(res.get("isError"), f"r20 m3 case {idx} must error: {res}")
+                txt = res["content"][0]["text"].lower()
+                self.assertTrue("dangling" in txt or "symlink" in txt or "invalid" in txt, txt)
+                self.assertNotIn("connection refused", txt)
+            self.assertFalse(dang_target.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

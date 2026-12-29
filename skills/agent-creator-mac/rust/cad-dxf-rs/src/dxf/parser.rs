@@ -113,6 +113,7 @@ fn decode_dxf_bytes(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>, DxfLoadEr
             "ANSI_950" | "BIG5" | "CP950" => encoding_rs::BIG5,
             "ANSI_932" | "SHIFT_JIS" | "CP932" => encoding_rs::SHIFT_JIS,
             "ANSI_949" | "CP949" | "EUC_KR" => encoding_rs::EUC_KR,
+            "ANSI_874" | "CP874" | "WINDOWS_874" | "TIS_620" => encoding_rs::WINDOWS_874,
             "" if std::str::from_utf8(raw).is_ok() => encoding_rs::UTF_8,
             _ => encoding_rs::Encoding::for_label(cp.replace("ANSI_", "windows-").as_bytes())
                 .unwrap_or(encoding_rs::WINDOWS_1252),
@@ -1120,7 +1121,7 @@ fn build_layer(rec: &[Tag<'_>]) -> Option<Layer> {
                 }
             }
             62 => {
-                if let Some(v) = try_i32(vt) {
+                if let Some(v) = try_i64(vt) {
                     raw_color = v;
                 }
             }
@@ -1639,7 +1640,16 @@ fn parse_entity_sequence(
                         for &vtg in &vclean {
                             match vtg.code {
                                 71..=74 => {
-                                    face[(vtg.code - 71) as usize] = try_i32(vtg.value).unwrap_or(0)
+                                    if let Some(v) = try_i64(vtg.value) {
+                                        face[(vtg.code - 71) as usize] = if v > i64::from(i32::MAX)
+                                        {
+                                            i32::MAX
+                                        } else if v < i64::from(i32::MIN + 1) {
+                                            i32::MIN + 1
+                                        } else {
+                                            v as i32
+                                        };
+                                    }
                                 }
                                 10 => {
                                     if let Some(v) = try_f64(vtg.value) {
@@ -1743,12 +1753,32 @@ fn parse_entity_sequence(
                             }) {
                                 stream.next();
                                 let mrec = stream.collect_record();
-                                // Insert before any trailing 1001 XDATA on the ATTRIB so
-                                // find_embedded_split sees the attached MTEXT record.
-                                let ins_pos = arec
-                                    .iter()
-                                    .position(|x| x.code == 1001)
-                                    .unwrap_or(arec.len());
+                                // Insert before any trailing 1001 XDATA or top-level AcDbXrecord on
+                                // the ATTRIB so find_embedded_split sees the attached MTEXT record.
+                                let mut app_depth = 0usize;
+                                let mut ins_pos = arec.len();
+                                for (idx, x) in arec.iter().enumerate() {
+                                    if x.code == 1001 {
+                                        ins_pos = idx;
+                                        break;
+                                    }
+                                    if x.code == 102 {
+                                        let vt = x.value.trim();
+                                        if vt.starts_with('{') {
+                                            app_depth += 1;
+                                        } else if vt == "}" {
+                                            app_depth = app_depth.saturating_sub(1);
+                                        }
+                                        continue;
+                                    }
+                                    if app_depth == 0
+                                        && x.code == 100
+                                        && x.value.trim().eq_ignore_ascii_case("AcDbXrecord")
+                                    {
+                                        ins_pos = idx;
+                                        break;
+                                    }
+                                }
                                 let mut tail = arec.split_off(ins_pos);
                                 arec.push(Tag {
                                     code: 101,

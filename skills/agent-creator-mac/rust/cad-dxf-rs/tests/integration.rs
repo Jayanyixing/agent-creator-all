@@ -1657,3 +1657,52 @@ fn discovery_distinguishes_empty_lists_from_missing_methods() {
         json!({"code": -32601, "message":"Method not found"})
     );
 }
+
+#[test]
+fn r20_high_degree_spline_hatch_ellipse_overflow_layer_i64_and_attrib_xrecord_mtext() {
+    let td = TempDir::new().unwrap();
+    let dxf = td.path().join("r20.dxf");
+    let svg = td.path().join("r20.svg");
+    let mut s = String::from(
+        "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n\
+         0\nLAYER\n5\nL0\n2\n0\n70\n0\n62\n7\n6\nContinuous\n\
+         0\nLAYER\n5\nL1\n2\nHI\n70\n0\n62\n3000000000\n6\nContinuous\n\
+         0\nLAYER\n5\nL2\n2\nLO\n70\n0\n62\n-3000000000\n6\nContinuous\n\
+         0\nENDTAB\n0\nENDSEC\n\
+         0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n5\nB1\n2\nBK\n10\n0\n20\n0\n0\nENDBLK\n5\nB2\n0\nENDSEC\n\
+         0\nSECTION\n2\nENTITIES\n\
+         0\nSPLINE\n5\nS1\n8\n0\n70\n8\n71\n45\n72\n0\n73\n60\n",
+    );
+    for i in 0..60 {
+        s.push_str(&format!("10\n{i}\n20\n{}\n", i % 3));
+    }
+    s.push_str(
+        "0\nHATCH\n5\nH1\n8\n0\n2\nSOLID\n70\n1\n71\n0\n91\n1\n92\n0\n93\n1\n72\n3\n\
+         10\n0\n20\n0\n11\n1.5e308\n21\n1.5e308\n40\n0.5\n50\n0\n51\n360\n73\n1\n97\n0\n75\n0\n76\n1\n\
+         0\nINSERT\n5\nI1\n8\n0\n2\nBK\n66\n1\n10\n0\n20\n0\n\
+         0\nATTRIB\n5\nA1\n8\n0\n10\n5\n20\n5\n40\n4\n1\nOLD\n2\nT\n\
+         100\nAcDbXrecord\n1\nSKIP\n\
+         0\nMTEXT\n5\nM1\n8\n0\n10\n5\n20\n5\n40\n4\n1\nR20_MTEXT_VISIBLE\n\
+         0\nSEQEND\n5\nQ1\n\
+         0\nENDSEC\n0\nEOF\n",
+    );
+    fs::write(&dxf, s).unwrap();
+    let sum = summary(dxf.to_str().unwrap(), false, true, false, true);
+    assert_eq!(sum["incomplete"], json!(true), "{sum}");
+    let layers = sum["layers_detail"].as_array().unwrap();
+    let hi = layers.iter().find(|l| l["name"] == "HI").unwrap();
+    let lo = layers.iter().find(|l| l["name"] == "LO").unwrap();
+    assert_eq!(hi["color"], json!(3_000_000_000u64));
+    assert_eq!(hi["on"], json!(true));
+    assert_eq!(lo["color"], json!(3_000_000_000u64));
+    assert_eq!(lo["on"], json!(false));
+
+    let prev = preview(
+        dxf.to_str().unwrap(),
+        svg.to_str().unwrap(),
+        &PreviewOptions::default(),
+    );
+    assert_eq!(prev["incomplete"], json!(true), "{prev}");
+    let svg_text = fs::read_to_string(&svg).unwrap();
+    assert!(svg_text.contains("R20_MTEXT_VISIBLE"), "{svg_text}");
+}

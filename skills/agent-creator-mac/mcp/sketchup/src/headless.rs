@@ -35,6 +35,10 @@ use crate::version::check_expected_version;
 const INCH_TO_MM: f64 = 25.4;
 const INCH_TO_M: f64 = 0.0254;
 const SKP_MAGIC_TEXT: &str = "SketchUp Model";
+const MAX_THUMB_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_ZIP_SCAN_BYTES: u64 = 512 * 1024 * 1024;
+const ZIP_BOMB_RATIO_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
+const ZIP_BOMB_MAX_RATIO: u64 = 100;
 
 fn nfc(s: &str) -> String {
     s.nfc().collect()
@@ -63,6 +67,7 @@ fn vec_round(v: SUVector3D, decimals: i32) -> Value {
 
 #[path = "../../../rust/paths.rs"]
 mod paths;
+pub use paths::canonicalize_strict;
 pub use paths::resolve_best_effort as normalize_path_best_effort;
 
 /// Compare the files after resolving existing ancestors, including cases
@@ -123,7 +128,7 @@ fn resolve_output_path(dst: &Path) -> Result<PathBuf, String> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    Ok(normalize_dir_target(parent)?.join(leaf))
+    Ok(normalize_file_parent(parent)?.join(leaf))
 }
 
 /// Atomically publish bytes to `dst` while refusing to alias `src_guard` and honoring `overwrite`.
@@ -244,6 +249,8 @@ pub fn validate_png_bytes(bytes: &[u8]) -> Result<(u32, u32), String> {
     }
     let mut pos = PNG_SIG.len();
     let mut seen_iend = false;
+    let mut seen_idat = false;
+    let mut idat_ended = false;
     let mut idat_bytes: Vec<u8> = Vec::new();
     while pos + 12 <= bytes.len() {
         let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
@@ -273,7 +280,13 @@ pub fn validate_png_bytes(bytes: &[u8]) -> Result<(u32, u32), String> {
             ));
         }
         if ctype == b"IDAT" {
+            if idat_ended {
+                return Err("Non-consecutive PNG IDAT chunks".to_string());
+            }
+            seen_idat = true;
             idat_bytes.extend_from_slice(&bytes[pos + 8..crc_start]);
+        } else if seen_idat {
+            idat_ended = true;
         }
         pos = next;
         if ctype == b"IEND" {
@@ -351,80 +364,91 @@ pub fn validate_png_bytes(bytes: &[u8]) -> Result<(u32, u32), String> {
     ]);
     // Wrap the raw DEFLATE payload in a minimal single-entry in-memory ZIP so `zip`'s
     // safe DEFLATE decoder reads AT MOST `expected_raw + 1` bytes (stops bombs immediately).
-    let comp_len = u32::try_from(deflate_slice.len()).map_err(|_| "PNG IDAT too large")?;
-    let mut mem_zip = Vec::with_capacity(deflate_slice.len() + 128);
-    // Local file header (30 + 1 bytes)
-    mem_zip.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-    mem_zip.extend_from_slice(&20u16.to_le_bytes()); // version needed
-    mem_zip.extend_from_slice(&0u16.to_le_bytes()); // flags
-    mem_zip.extend_from_slice(&8u16.to_le_bytes()); // DEFLATE
-    mem_zip.extend_from_slice(&0u32.to_le_bytes()); // mod time/date
-    mem_zip.extend_from_slice(&0u32.to_le_bytes()); // crc32 placeholder
-    mem_zip.extend_from_slice(&comp_len.to_le_bytes());
-    mem_zip.extend_from_slice(&(expected_raw as u32).to_le_bytes());
-    mem_zip.extend_from_slice(&1u16.to_le_bytes()); // fname len
-    mem_zip.extend_from_slice(&0u16.to_le_bytes()); // extra len
-    mem_zip.push(b'a');
-    mem_zip.extend_from_slice(deflate_slice);
-    let cd_offset = mem_zip.len() as u32;
-    // Central directory header (46 + 1 bytes)
-    mem_zip.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-    mem_zip.extend_from_slice(&20u16.to_le_bytes());
-    mem_zip.extend_from_slice(&20u16.to_le_bytes());
-    mem_zip.extend_from_slice(&0u16.to_le_bytes());
-    mem_zip.extend_from_slice(&8u16.to_le_bytes());
-    mem_zip.extend_from_slice(&0u32.to_le_bytes());
-    mem_zip.extend_from_slice(&0u32.to_le_bytes());
-    mem_zip.extend_from_slice(&comp_len.to_le_bytes());
-    mem_zip.extend_from_slice(&(expected_raw as u32).to_le_bytes());
-    mem_zip.extend_from_slice(&1u16.to_le_bytes());
-    mem_zip.extend_from_slice(&0u16.to_le_bytes());
-    mem_zip.extend_from_slice(&0u16.to_le_bytes());
-    mem_zip.extend_from_slice(&0u16.to_le_bytes());
-    mem_zip.extend_from_slice(&0u16.to_le_bytes());
-    mem_zip.extend_from_slice(&0u32.to_le_bytes());
-    mem_zip.extend_from_slice(&0u32.to_le_bytes());
-    mem_zip.push(b'a');
-    let cd_size = (mem_zip.len() as u32) - cd_offset;
-    // End of central directory (22 bytes)
-    mem_zip.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-    mem_zip.extend_from_slice(&0u16.to_le_bytes());
-    mem_zip.extend_from_slice(&0u16.to_le_bytes());
-    mem_zip.extend_from_slice(&1u16.to_le_bytes());
-    mem_zip.extend_from_slice(&1u16.to_le_bytes());
-    mem_zip.extend_from_slice(&cd_size.to_le_bytes());
-    mem_zip.extend_from_slice(&cd_offset.to_le_bytes());
-    mem_zip.extend_from_slice(&0u16.to_le_bytes());
+    fn inflate_raw_deflate_bounded(
+        deflate_slice: &[u8],
+        expected_raw: usize,
+        expected_crc: Option<u32>,
+    ) -> Result<Vec<u8>, String> {
+        let comp_len = u32::try_from(deflate_slice.len()).map_err(|_| "PNG IDAT too large")?;
+        let crc_val = expected_crc.unwrap_or(0);
+        let mut mem_zip = Vec::with_capacity(deflate_slice.len() + 128);
+        // Local file header (30 + 1 bytes)
+        mem_zip.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        mem_zip.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        mem_zip.extend_from_slice(&0u16.to_le_bytes()); // flags
+        mem_zip.extend_from_slice(&8u16.to_le_bytes()); // DEFLATE
+        mem_zip.extend_from_slice(&0u32.to_le_bytes()); // mod time/date
+        mem_zip.extend_from_slice(&crc_val.to_le_bytes());
+        mem_zip.extend_from_slice(&comp_len.to_le_bytes());
+        mem_zip.extend_from_slice(&(expected_raw as u32).to_le_bytes());
+        mem_zip.extend_from_slice(&1u16.to_le_bytes()); // fname len
+        mem_zip.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        mem_zip.push(b'a');
+        mem_zip.extend_from_slice(deflate_slice);
+        let cd_offset = mem_zip.len() as u32;
+        // Central directory header (46 + 1 bytes)
+        mem_zip.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        mem_zip.extend_from_slice(&20u16.to_le_bytes());
+        mem_zip.extend_from_slice(&20u16.to_le_bytes());
+        mem_zip.extend_from_slice(&0u16.to_le_bytes());
+        mem_zip.extend_from_slice(&8u16.to_le_bytes());
+        mem_zip.extend_from_slice(&0u32.to_le_bytes());
+        mem_zip.extend_from_slice(&crc_val.to_le_bytes());
+        mem_zip.extend_from_slice(&comp_len.to_le_bytes());
+        mem_zip.extend_from_slice(&(expected_raw as u32).to_le_bytes());
+        mem_zip.extend_from_slice(&1u16.to_le_bytes());
+        mem_zip.extend_from_slice(&0u16.to_le_bytes());
+        mem_zip.extend_from_slice(&0u16.to_le_bytes());
+        mem_zip.extend_from_slice(&0u16.to_le_bytes());
+        mem_zip.extend_from_slice(&0u16.to_le_bytes());
+        mem_zip.extend_from_slice(&0u32.to_le_bytes());
+        mem_zip.extend_from_slice(&0u32.to_le_bytes());
+        mem_zip.push(b'a');
+        let cd_size = (mem_zip.len() as u32) - cd_offset;
+        // End of central directory (22 bytes)
+        mem_zip.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        mem_zip.extend_from_slice(&0u16.to_le_bytes());
+        mem_zip.extend_from_slice(&0u16.to_le_bytes());
+        mem_zip.extend_from_slice(&1u16.to_le_bytes());
+        mem_zip.extend_from_slice(&1u16.to_le_bytes());
+        mem_zip.extend_from_slice(&cd_size.to_le_bytes());
+        mem_zip.extend_from_slice(&cd_offset.to_le_bytes());
+        mem_zip.extend_from_slice(&0u16.to_le_bytes());
 
-    let mut za =
-        zip::ZipArchive::new(Cursor::new(mem_zip)).map_err(|e| format!("PNG IDAT verify: {e}"))?;
-    let mut zf = za
-        .by_index(0)
-        .map_err(|e| format!("PNG IDAT verify: {e}"))?;
-    let mut inflated = Vec::with_capacity(expected_raw.min(1024 * 1024));
-    let mut chunk = [0u8; 8192];
-    loop {
-        let want = (expected_raw + 1 - inflated.len()).min(chunk.len());
-        match zf.read(&mut chunk[..want]) {
-            Ok(0) => break,
-            Ok(n) => {
-                inflated.extend_from_slice(&chunk[..n]);
-                if inflated.len() > expected_raw {
-                    return Err(format!(
-                        "PNG IDAT decompressed size exceeds expected {expected_raw} bytes"
-                    ));
+        let mut za = zip::ZipArchive::new(Cursor::new(mem_zip))
+            .map_err(|e| format!("PNG IDAT verify: {e}"))?;
+        let mut zf = za
+            .by_index(0)
+            .map_err(|e| format!("PNG IDAT verify: {e}"))?;
+        let mut inflated = Vec::with_capacity(expected_raw.min(1024 * 1024));
+        let mut chunk = [0u8; 8192];
+        loop {
+            let want = (expected_raw + 1 - inflated.len()).min(chunk.len());
+            match zf.read(&mut chunk[..want]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    inflated.extend_from_slice(&chunk[..n]);
+                    if inflated.len() > expected_raw {
+                        return Err(format!(
+                            "PNG IDAT decompressed size exceeds expected {expected_raw} bytes"
+                        ));
+                    }
                 }
+                Err(e)
+                    if expected_crc.is_none()
+                        && e.kind() == std::io::ErrorKind::InvalidData
+                        && inflated.len() == expected_raw =>
+                {
+                    // Crc32Reader checked our 0-placeholder CRC only after DEFLATE reached exact EOF.
+                    break;
+                }
+                Err(e) => return Err(format!("Corrupt PNG IDAT deflate stream: {e}")),
             }
-            Err(e)
-                if e.kind() == std::io::ErrorKind::InvalidData
-                    && inflated.len() == expected_raw =>
-            {
-                // Crc32Reader checked our 0-placeholder CRC only after DEFLATE reached exact EOF.
-                break;
-            }
-            Err(e) => return Err(format!("Corrupt PNG IDAT deflate stream: {e}")),
         }
+        Ok(inflated)
     }
+
+    let inflated = inflate_raw_deflate_bounded(deflate_slice, expected_raw, None)?;
     if inflated.len() != expected_raw {
         return Err(format!(
             "Decoded PNG IDAT byte length {} != expected {expected_raw}",
@@ -439,6 +463,21 @@ pub fn validate_png_bytes(bytes: &[u8]) -> Result<(u32, u32), String> {
     }
     if ((s2 << 16) | s1) != stored_adler {
         return Err("PNG IDAT Adler-32 checksum mismatch".to_string());
+    }
+    // RFC 1951: the final byte of a valid DEFLATE stream always contains at least 1 bit
+    // of the final block / EOB marker. If removing the final byte still cleanly reaches
+    // DEFLATE EOF with identical payload & CRC32, trailing garbage bytes were appended.
+    if deflate_slice.len() > 1 {
+        let crc = png_crc32(&inflated);
+        if let Ok(short_inflated) = inflate_raw_deflate_bounded(
+            &deflate_slice[..deflate_slice.len() - 1],
+            expected_raw,
+            Some(crc),
+        ) {
+            if short_inflated.len() == expected_raw {
+                return Err("Unexpected trailing data in PNG IDAT after zlib stream".to_string());
+            }
+        }
     }
     Ok((frame.width, frame.height))
 }
@@ -554,6 +593,43 @@ pub(crate) fn normalize_dir_target(dir: &Path) -> Result<PathBuf, String> {
         }
         _ => Ok(normalize_path_best_effort(&cur)),
     }
+}
+
+/// Normalize a parent directory path for an output FILE (`<parent>/<leaf>`),
+/// rejecting direct dangling symlinks, symlink loops, and non-directory targets.
+pub(crate) fn normalize_file_parent(parent: &Path) -> Result<PathBuf, String> {
+    let resolved = normalize_dir_target(parent)?;
+    match fs::symlink_metadata(&resolved) {
+        Ok(m) if m.file_type().is_symlink() => {
+            let target_meta = fs::metadata(&resolved).map_err(|e| {
+                format!(
+                    "Output parent '{}' is a dangling or invalid symlink: {e}",
+                    resolved.display()
+                )
+            })?;
+            if !target_meta.is_dir() {
+                return Err(format!(
+                    "Output parent '{}' is not a directory",
+                    resolved.display()
+                ));
+            }
+        }
+        Ok(m) if !m.is_dir() => {
+            return Err(format!(
+                "Output parent '{}' is not a directory",
+                resolved.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "Invalid output parent '{}': {e}",
+                resolved.display()
+            ));
+        }
+    }
+    Ok(resolved)
 }
 
 fn ensure_dir_tracking(dir: &Path, created: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -1186,8 +1262,8 @@ fn open_regular_nonblock(path: &Path) -> Result<(PathBuf, File, fs::Metadata), S
     if is_dir_like_path(&raw) {
         return Err(format!("Path '{}' is not a regular file", path.display()));
     }
-    let canon =
-        fs::canonicalize(path).map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
+    let canon = paths::canonicalize_strict(path)
+        .map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
     let pre_stat =
         fs::metadata(&canon).map_err(|e| format!("Failed to stat '{}': {e}", path.display()))?;
     if !pre_stat.is_file() {
@@ -1387,14 +1463,46 @@ fn audit_skp_internal(
                 let mut tex_count: usize = 0;
                 let image_exts = [".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"];
 
+                let max_ratio_bytes = (size as u64)
+                    .saturating_mul(ZIP_BOMB_MAX_RATIO)
+                    .max(ZIP_BOMB_RATIO_THRESHOLD_BYTES);
+                let scan_budget = MAX_ZIP_SCAN_BYTES.min(max_ratio_bytes);
+                let mut total_scanned: u64 = 0;
+
                 for i in 0..entry_count {
                     match zf.by_index(i) {
-                        Ok(mut file) => {
+                        Ok(file) => {
                             let name = file.name().to_string();
                             let uncomp = file.size();
-                            let mut sink = std::io::sink();
-                            if std::io::copy(&mut file, &mut sink).is_err() && bad_entry.is_none() {
-                                bad_entry = Some(name.clone());
+                            let is_thumb = name == "meta/preview_thumbnail.png"
+                                || name == "meta/model_thumbnail.png";
+                            let remaining = scan_budget.saturating_sub(total_scanned);
+                            let entry_cap = if is_thumb {
+                                MAX_THUMB_BYTES.min(remaining)
+                            } else {
+                                remaining
+                            };
+                            if bad_entry.is_none() {
+                                let mut sink = std::io::sink();
+                                let mut limited = file.take(entry_cap.saturating_add(1));
+                                match std::io::copy(&mut limited, &mut sink) {
+                                    Err(_) => {
+                                        bad_entry = Some(name.clone());
+                                    }
+                                    Ok(n) if n > entry_cap => {
+                                        bad_entry = Some(format!(
+                                            "{name} (decompressed size exceeds safety limit)"
+                                        ));
+                                    }
+                                    Ok(n) if n != uncomp => {
+                                        bad_entry = Some(format!(
+                                            "{name} (decompressed size {n} != declared {uncomp})"
+                                        ));
+                                    }
+                                    Ok(n) => {
+                                        total_scanned = total_scanned.saturating_add(n);
+                                    }
+                                }
                             }
                             if name == "model.dat" {
                                 has_model_dat = true;
@@ -1463,38 +1571,59 @@ fn audit_skp_internal(
                 container.insert("thumbnail_entry".into(), json!(thumb_name));
                 if let Some(tn) = thumb_name {
                     let mut thumb_bytes = Vec::new();
-                    if let Ok(mut tf) = zf.by_name(tn) {
-                        let _ = tf.read_to_end(&mut thumb_bytes);
-                    }
-                    container.insert("thumbnail_bytes".into(), json!(thumb_bytes.len()));
-                    if thumb_bytes.is_empty() {
+                    let thumb_read = zf.by_name(tn).map_err(|e| e.to_string()).and_then(|tf| {
+                        tf.take(MAX_THUMB_BYTES + 1)
+                            .read_to_end(&mut thumb_bytes)
+                            .map_err(|e| e.to_string())
+                    });
+                    if let Err(e) = thumb_read {
+                        container.insert("thumbnail_bytes".into(), json!(thumb_bytes.len()));
                         add(
                             "FAIL",
                             "corrupt_thumbnail",
-                            format!("Embedded thumbnail entry {tn} is empty"),
+                            format!("Embedded thumbnail {tn} could not be read: {e}"),
+                        );
+                    } else if thumb_bytes.len() as u64 > MAX_THUMB_BYTES {
+                        container.insert("thumbnail_bytes".into(), json!(thumb_bytes.len()));
+                        add(
+                            "FAIL",
+                            "corrupt_thumbnail",
+                            format!(
+                                "Embedded thumbnail {tn} exceeds {} MiB safety limit",
+                                MAX_THUMB_BYTES / (1024 * 1024)
+                            ),
                         );
                     } else {
-                        match validate_png_bytes(&thumb_bytes) {
-                            Ok((w, h)) => {
-                                container.insert("thumbnail_dimensions".into(), json!([w, h]));
-                                add(
-                                    "PASS",
-                                    "thumbnail",
-                                    format!(
-                                        "Embedded thumbnail valid PNG ({tn}, {w}x{h}, {} bytes)",
-                                        thumb_bytes.len()
-                                    ),
-                                );
-                            }
-                            Err(e) => {
-                                add(
-                                    "FAIL",
-                                    "corrupt_thumbnail",
-                                    format!(
-                                        "Embedded thumbnail {tn} ({} bytes) failed PNG decode: {e}",
-                                        thumb_bytes.len()
-                                    ),
-                                );
+                        container.insert("thumbnail_bytes".into(), json!(thumb_bytes.len()));
+                        if thumb_bytes.is_empty() {
+                            add(
+                                "FAIL",
+                                "corrupt_thumbnail",
+                                format!("Embedded thumbnail entry {tn} is empty"),
+                            );
+                        } else {
+                            match validate_png_bytes(&thumb_bytes) {
+                                Ok((w, h)) => {
+                                    container.insert("thumbnail_dimensions".into(), json!([w, h]));
+                                    add(
+                                        "PASS",
+                                        "thumbnail",
+                                        format!(
+                                            "Embedded thumbnail valid PNG ({tn}, {w}x{h}, {} bytes)",
+                                            thumb_bytes.len()
+                                        ),
+                                    );
+                                }
+                                Err(e) => {
+                                    add(
+                                        "FAIL",
+                                        "corrupt_thumbnail",
+                                        format!(
+                                            "Embedded thumbnail {tn} ({} bytes) failed PNG decode: {e}",
+                                            thumb_bytes.len()
+                                        ),
+                                    );
+                                }
                             }
                         }
                     }
@@ -1714,8 +1843,15 @@ pub fn headless_extract_thumbnail(
     let mut thumb_bytes = Vec::new();
     zf.by_name(thumb_entry)
         .map_err(|e| format!("Failed to open '{thumb_entry}': {e}"))?
+        .take(MAX_THUMB_BYTES + 1)
         .read_to_end(&mut thumb_bytes)
         .map_err(|e| format!("Failed to read '{thumb_entry}': {e}"))?;
+    if thumb_bytes.len() as u64 > MAX_THUMB_BYTES {
+        return Err(format!(
+            "Embedded thumbnail '{thumb_entry}' exceeds {} MiB safety limit",
+            MAX_THUMB_BYTES / (1024 * 1024)
+        ));
+    }
     if thumb_bytes.is_empty() {
         return Err(format!("Embedded thumbnail '{thumb_entry}' is empty"));
     }

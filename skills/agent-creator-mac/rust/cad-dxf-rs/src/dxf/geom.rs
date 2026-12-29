@@ -389,6 +389,19 @@ pub fn tessellate_ellipse(
     pts
 }
 
+/// Maximum B-spline degree supported by Cox-de Boor evaluation (standard CAD NURBS are degree 1..11).
+pub const MAX_SPLINE_DEGREE: usize = 32;
+const MAX_SPLINE_CTRL_DEGREE_PRODUCT: usize = 65_536;
+
+/// Returns true when a B-spline exceeds safe degree/control-point evaluation bounds.
+pub fn spline_exceeds_limit(degree: usize, n_ctrl: usize) -> bool {
+    if n_ctrl < 2 {
+        return false;
+    }
+    let p = degree.clamp(1, n_ctrl.saturating_sub(1));
+    p > MAX_SPLINE_DEGREE || n_ctrl.saturating_mul(p) > MAX_SPLINE_CTRL_DEGREE_PRODUCT
+}
+
 /// Evaluate a DXF B-Spline / NURBS curve using Cox-de Boor.
 /// Falls back to fit points if control points are missing.
 pub fn tessellate_spline(
@@ -401,6 +414,9 @@ pub fn tessellate_spline(
 ) -> Vec<Point2> {
     if control_points.len() >= 2 {
         let n_ctrl = control_points.len();
+        if spline_exceeds_limit(degree, n_ctrl) {
+            return Vec::new();
+        }
         let p = degree.clamp(1, n_ctrl.saturating_sub(1));
         let expected_knots = n_ctrl + p + 1;
 
