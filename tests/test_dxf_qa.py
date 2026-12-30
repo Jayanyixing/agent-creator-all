@@ -55,6 +55,31 @@ class DxfQaTest(unittest.TestCase):
         self.assertEqual(result["status"], status)
         return result
 
+    def test_named_appdata_closer_restores_layer_geometry_and_handle_validation(self):
+        from ezdxf.entities.appdata import AppData
+        from ezdxf.lldxf.tags import Tags
+
+        # Applications may use either 102 "}" or 102 "APPID}". Neither the
+        # extension data nor its closing tag replaces the actual LINE fields.
+        line = self.doc.entitydb[self.wall]
+        for closer in ("}", "PROJECT}"):
+            line.appdata = AppData()
+            line.appdata.set(Tags.from_tuples([(102, "{PROJECT"), (1, "Title"), (102, closer)]))
+            self.doc.saveas(self.before)
+            raw = self.before.read_text(encoding="utf-8")
+            marker = f"102\n{{PROJECT\n  1\nTitle\n102\n{closer}\n"
+            self.assertIn(marker, raw)
+            self.after.write_text(raw.replace(marker, marker + "  5\nZZ\n", 1), encoding="utf-8")
+            for disable in (("0", "1") if AC_NATIVE else ("1",)):
+                with self.subTest(closer=closer, disable=disable), patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                    self.rules["checks"][0]["expected"] = 1
+                    rules = self.rules_file()
+                    self.cli("passed", "check", self.before, "--rules", rules)
+                    self.cli("pending", "check", self.after, "--rules", rules)
+                    self.rules["checks"][0]["expected"] = 0
+                    result = self.cli("failed", "check", self.before, "--rules", self.rules_file())
+                    self.assertEqual(result["findings"][0]["actual"], 1)
+
     def test_check_only_looks_up_handles_declared_in_the_drawing(self):
         # With no HANDSEED, ezdxf assigns 1 to the first handleless LINE on read.
         head = ("0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1027\n9\n$INSUNITS\n70\n4\n"

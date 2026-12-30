@@ -1342,6 +1342,20 @@ impl McpServer {
         Ok(res)
     }
 
+    fn active_save_path(&mut self) -> Result<String, String> {
+        let info = self.call_upstream_tool("model_info", json!({}))?;
+        if info["isError"] == true {
+            return Err(extract_tool_text(&info));
+        }
+        let data: Value = serde_json::from_str(&extract_tool_text(&info))
+            .map_err(|e| format!("Cannot verify active model before saving: {e}"))?;
+        data["path"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| "Unsaved model requires an explicit path".into())
+    }
+
     fn handle_save_model(&mut self, args: &Value) -> Result<Value, String> {
         let version = args["version"]
             .as_str()
@@ -1363,30 +1377,19 @@ impl McpServer {
         }
         // Empty path means save the active model in place. Capture its path
         // before dispatch so an unrelated or unchanged file cannot pass.
-        let target = if let Some(path) = explicit {
-            PathBuf::from(path)
+        let target_raw = if let Some(path) = explicit {
+            path.to_owned()
         } else {
-            let info = self.call_upstream_tool("model_info", json!({}))?;
-            if info["isError"] == true {
-                return Err(extract_tool_text(&info));
-            }
-            let data: Value = serde_json::from_str(&extract_tool_text(&info))
-                .map_err(|e| format!("Cannot verify active model before saving: {e}"))?;
-            PathBuf::from(
-                data["path"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or("Unsaved model requires an explicit path")?,
-            )
+            self.active_save_path()?
         };
+        let target = Path::new(&target_raw);
         if !target.is_absolute() {
             return Err("save_model requires an absolute path".into());
         }
-        let target_raw = target.to_string_lossy();
         if target_raw.ends_with('/')
             || target_raw.ends_with("/.")
             || target_raw.ends_with("/..")
-            || matches!(target_raw.as_ref(), "." | "..")
+            || matches!(target_raw.as_str(), "." | "..")
         {
             return Err(format!(
                 "Output '{}' is not a regular file",
@@ -1435,13 +1438,26 @@ impl McpServer {
                 "Saving to a legacy SKP format requires run_ruby, which is disabled".into(),
             );
         }
+        let parent_before = save_parent_identity(&parent)?;
+        let check_target = |phase: &str| -> Result<(), String> {
+            if crate::headless::normalize_file_parent(raw_parent)? != parent
+                || save_parent_identity(&parent)? != parent_before
+                || !inspect_target().is_ok_and(|current| current == before)
+                || crate::native::linked_output(&target)? != active_link
+            {
+                return Err(format!(
+                    "Save target or parent changed during {phase}: '{}'",
+                    target.display()
+                ));
+            }
+            Ok(())
+        };
         // SketchUp 2021+ is versionless and Desktop save_model only writes the
         // running SketchUp application's own build year. Always probe the live
         // running SketchUp version via ping before creating directories or
         // overwriting files, so switching SketchUp versions mid-session (in
         // either direction) never bypasses the pre-write version check.
         if let Some(SkpVersionSpec::VersionlessYear { year: want_year }) = spec {
-            let parent_before = save_parent_identity(&parent)?;
             self.upstream_sketchup_year = None;
             let ping_res = self.handle_ping(json!({}))?;
             if ping_res.get("isError").and_then(|v| v.as_bool()) == Some(true) {
@@ -1462,15 +1478,7 @@ impl McpServer {
             }
             // A file that appeared during ping is not ours to overwrite or
             // remove on failure. Recheck before entering the rollback scope.
-            if crate::headless::normalize_file_parent(raw_parent)? != parent
-                || save_parent_identity(&parent)? != parent_before
-                || !inspect_target().is_ok_and(|current| current == before)
-            {
-                return Err(format!(
-                    "Save target or parent changed during version check: '{}'",
-                    target.display()
-                ));
-            }
+            check_target("version check")?;
         }
         let backup_guard = if before.is_some() {
             let dir = tempfile::TempDir::new()
@@ -1486,6 +1494,15 @@ impl McpServer {
         } else {
             None
         };
+        // Stock Save acts on the active window. Recheck the full path after
+        // the ping and potentially slow backup. Legacy Ruby saves already
+        // check the active path inside the command that performs the write.
+        if explicit.is_none() && ruby_ver.is_none() {
+            if self.active_save_path()? != target_raw {
+                return Err("Active model changed before save".into());
+            }
+            check_target("active model check")?;
+        }
         let mut created_dirs = Vec::new();
         let mut dispatch = Dispatch::NotRun;
         let mut sent_parent = None;
@@ -1515,7 +1532,21 @@ impl McpServer {
             } else {
                 self.ensure_upstream("tools/call")?;
             }
-            let response = self.call_upstream_tool(name, request);
+            let response = match (&mut self.native, name, explicit) {
+                // This is a private precondition, never a user-supplied
+                // destination. Older bridges simply ignore the extra field.
+                (Some(native), "save_model", None) => {
+                    let result = native
+                        .bridge
+                        .call("save_model", json!({"expected_path": target_raw}))
+                        .map(crate::native::text);
+                    if result.is_err() {
+                        self.upstream_sketchup_year = None;
+                    }
+                    result
+                }
+                _ => self.call_upstream_tool(name, request),
+            };
             // The compatibility proxy can also wrap a lost bridge response in
             // an MCP isError. Without a structured receipt execution is unknown.
             dispatch = self

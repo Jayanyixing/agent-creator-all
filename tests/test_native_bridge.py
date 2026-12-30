@@ -262,7 +262,7 @@ class NativeBridgeTest(unittest.TestCase):
 
         results, calls = self.call([("save_model", {}), ("save_model", {"path": str(missing)}),
                                     ("save_model", {"path": str(bad)})], save)
-        self.assertEqual([q["cmd"] for q in calls], ["model_info"] + ["save_model"] * 3)
+        self.assertEqual([q["cmd"] for q in calls], ["model_info"] * 2 + ["save_model"] * 3)
         self.error(results[0], "No new write")
         self.error(results[1], "does not match")
         self.error(results[2], "(?i)SKP|SketchUp|header|readback")
@@ -630,6 +630,120 @@ class NativeBridgeTest(unittest.TestCase):
                 self.error(replies[0], "save reached")
                 self.assertFalse(target.parent.exists())
 
+    def test_save_in_place_rechecks_the_active_path_and_disk_after_backup(self):
+        from test_sketchup_mcp import _make_synthetic_skp
+
+        # The user can switch between two documents with the same title
+        # while we are checking the year or backing up a large model.
+        first, other = [self.home / folder / "住宅.skp" for folder in ("甲", "乙")]
+        for path in (first, other):
+            path.parent.mkdir()
+        for version in (None, "2026"):
+            for case in ("switch", "synced", "lost_info", "unchanged"):
+                with self.subTest(version=version, case=case):
+                    first.write_bytes(b"original")
+                    other.write_bytes(b"other")
+                    args = {} if version is None else {"version": version}
+                    active = first
+
+                    def respond(req):
+                        nonlocal active
+                        if req["cmd"] == "ping":
+                            return success({"model": first.stem, "sketchup": "26.0.428"})
+                        if req["cmd"] == "model_info":
+                            if req["id"] == 1:
+                                if case == "switch":
+                                    active = other
+                                return success({"title": first.stem, "path": str(first)})
+                            if case == "synced":
+                                first.write_bytes(b"new revision")
+                            elif case == "lost_info":
+                                return DROP
+                            return success({"title": active.stem, "path": str(active)})
+                        self.assertEqual(req["cmd"], "save_model")
+                        self.assertNotIn("path", req["params"])
+                        _make_synthetic_skp(active, "26.0.428")
+                        return success({"ok": True, "path": str(active)})
+
+                    replies, calls = self.call([("save_model", args)], respond, SKETCHUP_MCP_RUN_RUBY="0")
+                    expected = ["model_info"] + (["ping"] if version else []) + ["model_info"]
+                    if case == "unchanged":
+                        expected.append("save_model")
+                        self.assertEqual(self.ok(replies[0])["path"], str(first))
+                    else:
+                        self.error(replies[0], "closed" if case == "lost_info" else "changed")
+                        self.assertEqual(first.read_bytes(), b"new revision" if case == "synced" else b"original")
+                    self.assertEqual(other.read_bytes(), b"other")
+                    self.assertEqual([q["cmd"] for q in calls], expected)
+                    self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_bundled_bridge_pins_in_place_save_when_the_window_switches_after_preflight(self):
+        # Run just the shipped method with two fake Model objects. Never load
+        # the server, open its listener, or require the SketchUp application.
+        source = (Path(__file__).resolve().parents[1] /
+                  "skills/agent-creator-mac/mcp/sketchup/assets/bridge/su_mcp/main.rb").read_text()
+        start = source.index("    def self.cmd_save_model(")
+        method = source[start:source.index("    def self.cmd_open_model(", start)]
+        proof = r"""
+require 'json'
+module TestBridge
+  class M
+    attr_reader :path, :writes
+    def initialize(path)
+      @path = path
+      @writes = 0
+    end
+    def save(*args)
+      @writes += 1
+      @path = args[0] if args[0]
+      true
+    end
+  end
+  def self.utf8(s); s; end
+  def self.model; @window; end
+  def self.at(path, request)
+    @window = M.new(path)
+    begin
+      reply = cmd_save_model(request)
+    rescue StandardError => e
+      reply = { 'error' => "#{e.class}: #{e.message}" }
+    end
+    [reply, @window.writes]
+  end
+"""
+        proof += method + """
+end
+req, first, second = JSON.parse(STDIN.read)
+puts JSON.generate([TestBridge.at(second, req), TestBridge.at(first, req),
+                    TestBridge.at(first, {}), TestBridge.at(first, {'path' => second})])
+"""
+        a, b = [self.home / name / "建筑.skp" for name in ("甲", "乙")]
+        for p in (a, b):
+            p.parent.mkdir()
+            p.write_bytes(b"before")
+
+        def respond(q):
+            if q["cmd"] == "model_info":
+                return success({"path": str(a)})
+            self.assertEqual(q["cmd"], "save_model")
+            self.assertNotIn("path", q["params"])
+            trial = subprocess.run(
+                ["/usr/bin/ruby", "-e", proof], input=json.dumps([q["params"], str(a), str(b)]),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                timeout=8, check=True)
+            refused, unchanged, stock, explicit = json.loads(trial.stdout)
+            self.assertEqual(refused[1], 0)
+            self.assertEqual(unchanged, [{"ok": True, "path": str(a)}, 1])
+            self.assertEqual(stock, unchanged)
+            self.assertEqual(explicit, [{"ok": True, "path": str(b)}, 1])
+            return {"ok": False, "error": refused[0]["error"]}
+
+        results, calls = self.call([("save_model", {"path": " \t "})], respond, SKETCHUP_MCP_RUN_RUBY="0")
+        self.error(results[0], "Active model changed before save")
+        self.assertEqual([r["cmd"] for r in calls], ["model_info", "model_info", "save_model"])
+        self.assertEqual([p.read_bytes() for p in (a, b)], [b"before", b"before"])
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
     def test_save_ambiguous_receipts_keep_written_model_and_recoverable_original(self):
         from test_sketchup_mcp import _make_synthetic_skp
 
@@ -670,8 +784,9 @@ class NativeBridgeTest(unittest.TestCase):
                     return reply
 
                 results, calls = self.call([("save_model", args)], respond, SKETCHUP_MCP_TIMEOUT="1")
-                commands = (["model_info"] if mode == "active" else [])
-                commands += ["run_ruby"] if legacy else ["ping", "save_model"]
+                commands = ["run_ruby"] if legacy else ["ping", "save_model"]
+                if mode == "active":
+                    commands = ["model_info", "ping", "model_info", "save_model"]
                 self.assertEqual([q["cmd"] for q in calls], commands)
                 self.error(results[0], "Save outcome unknown")
                 message = text(results[0])

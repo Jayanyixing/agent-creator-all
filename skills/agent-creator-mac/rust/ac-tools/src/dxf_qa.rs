@@ -39,6 +39,19 @@ struct DxfEntity {
     sub_entities: Vec<DxfEntity>,
 }
 
+// Group 102 can close an application record with either "}" or
+// "APPID}". Keep this separate from group 1002, which belongs to XDATA.
+fn appdata_depth_after(depth: usize, control: &str) -> usize {
+    let control = control.trim();
+    if control.starts_with('{') {
+        depth + 1
+    } else if control.ends_with('}') {
+        depth.saturating_sub(1)
+    } else {
+        depth
+    }
+}
+
 impl DxfEntity {
     /// Iterate regular DXF tags excluding `102 { ... 102 }` appdata groups and `1001+` XDATA.
     fn body_tags(&self) -> Vec<&RawTag> {
@@ -49,12 +62,7 @@ impl DxfEntity {
                 break;
             }
             if t.code == 102 {
-                let vt = t.value.trim();
-                if vt.starts_with('{') {
-                    appdata_depth += 1;
-                } else if vt == "}" {
-                    appdata_depth = appdata_depth.saturating_sub(1);
-                }
+                appdata_depth = appdata_depth_after(appdata_depth, &t.value);
                 continue;
             }
             if appdata_depth == 0 {
@@ -205,12 +213,7 @@ fn entity_top_level_handle(entity: &DxfEntity, code: i32) -> Option<String> {
             break;
         }
         if t.code == 102 {
-            let vt = t.value.trim();
-            if vt.starts_with('{') {
-                appdata_depth += 1;
-            } else if vt == "}" {
-                appdata_depth = appdata_depth.saturating_sub(1);
-            }
+            appdata_depth = appdata_depth_after(appdata_depth, &t.value);
             continue;
         }
         if appdata_depth == 0 && t.code == code {
@@ -243,12 +246,7 @@ fn push_normalized_entity_tags(entity: &DxfEntity, out: &mut Vec<NormTag>) {
             if t.code == 1001 {
                 in_xdata = true;
             } else if !in_xdata && t.code == 102 {
-                let vt = t.value.trim();
-                if vt.starts_with('{') {
-                    appdata_depth += 1;
-                } else if vt == "}" {
-                    appdata_depth = appdata_depth.saturating_sub(1);
-                }
+                appdata_depth = appdata_depth_after(appdata_depth, &t.value);
             }
             if !in_xdata && appdata_depth == 0 && t.code == 330 {
                 if let (Some(ph), Some(po)) = (&parent_handle, &parent_owner) {
@@ -753,12 +751,7 @@ fn find_chunk_handle<'a>(dxftype: &str, chunk: &'a [RawTag]) -> Option<&'a str> 
             break;
         }
         if t.code == 102 {
-            let vt = t.value.trim();
-            if vt.starts_with('{') {
-                appdata_depth += 1;
-            } else if vt == "}" {
-                appdata_depth = appdata_depth.saturating_sub(1);
-            }
+            appdata_depth = appdata_depth_after(appdata_depth, &t.value);
             continue;
         }
         if appdata_depth == 0 {
@@ -2545,6 +2538,26 @@ mod tests {
   0\nDIMENSION\n  5\n35\n330\n1F\n  8\n0\n  3\nSTANDARD\n 70\n32\n  1\n{dim_text}\n 13\n0.0\n 23\n0.0\n 33\n0.0\n 14\n3000.0\n 24\n0.0\n 34\n0.0\n 50\n0.0\n{extra_xdata}\
   0\nENDSEC\n  0\nEOF\n"
         )
+    }
+
+    #[test]
+    fn named_appdata_ends_before_real_handles_and_geometry() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("appdata.dxf");
+        let drawing = concat!(
+            "0\nSECTION\n2\nENTITIES\n0\nLINE\n102\n{PROJECT\n",
+            "5\nignored\n330\nDEAD\n8\nmetadata\n102\n PROJECT} \n",
+            "5\nC1\n330\n17\n8\nAXIS\n10\n0\n20\n0\n11\n6000\n21\n0\n0\nENDSEC\n0\nEOF\n",
+        );
+        fs::write(&path, drawing).unwrap();
+        let doc = read_dxf(&path).unwrap().0;
+        let model = doc.modelspace_entities();
+        let line = model[0];
+        assert_eq!(line.layer(), "AXIS");
+        assert_eq!(line.handle_raw(), Some("C1"));
+        assert_eq!(find_chunk_handle("LINE", &line.tags), Some("C1"));
+        assert_eq!(entity_top_level_handle(line, 330).as_deref(), Some("17"));
+        assert_eq!(line.f64_group(11).unwrap(), Some(6000.0));
     }
 
     #[test]

@@ -3754,8 +3754,14 @@ module KhuongDoan
 
     def self.cmd_save_model(p)
       path = p['path'].to_s
-      ok = path.empty? ? model.save : model.save(path)
-      { 'ok' => ok ? true : false, 'path' => utf8(model.path) }
+      # Pin the actual receiver while the Rust client is saving in place.
+      # Clients without this optional precondition retain ordinary Save.
+      m = model
+      if path.empty? && p.key?('expected_path') && utf8(m.path) != p['expected_path']
+        raise 'Active model changed before save'
+      end
+      ok = path.empty? ? m.save : m.save(path)
+      { 'ok' => ok ? true : false, 'path' => utf8(m.path) }
     end
 
     def self.cmd_open_model(p)

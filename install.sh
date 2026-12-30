@@ -598,11 +598,13 @@ while [ "$i" -lt "$plan_count" ]; do
     if [ -d "$previous" ]; then
       # Compare the same contents as the sync, ignoring timestamp-only changes.
       # macOS openrsync can still itemize a time-only change as .f..T....
-      changes="$(rsync -rlpgoDn --checksum --itemize-changes --delete "${excludes[@]}" "$src/" "$previous/" |
-        sed -E '/^[.][fdLDS][.][.][tT][.]+[[:space:]]/d')"
+      # openrsync can escape only some bytes of a UTF-8 name. Keep all high
+      # bytes together, still escape newlines, and filter only ASCII prefixes.
+      changes="$(LC_ALL=C rsync -rlpgoDn --8-bit-output --checksum --itemize-changes --delete "${excludes[@]}" "$src/" "$previous/" |
+        LC_ALL=C sed -E '/^[.][fdLDS][.][.][tT][.]+[[:space:]]/d')"
       if [ -n "$changes" ]; then
         echo "[$client] $previous 与仓库的差异（*deleting 标记将移除的项目）："
-        printf '%s\n' "$changes" | sed 's/^/  /'
+        printf '%s\n' "$changes" | LC_ALL=C sed 's/^/  /'
       fi
     else
       echo "[$client] 将新装到 $dst"

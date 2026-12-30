@@ -320,7 +320,7 @@ def validate_pairs(stream, *, handle_updates=None, raw_owners=None, child_owners
             if code == 102:
                 if value.startswith("{"):
                     appdata_depth += 1
-                elif value == "}":
+                elif value.endswith("}"):  # Both } and APPID} terminate group 102.
                     appdata_depth = max(0, appdata_depth - 1)
                 continue
             # XDATA and AcDbXrecord payloads can contain references or arbitrary data.

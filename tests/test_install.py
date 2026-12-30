@@ -328,6 +328,24 @@ class InstallTest(unittest.TestCase):
         self.assertFalse((self.antigravity / NEW).exists())
         self.assertFalse((self.home / 'state').exists())
 
+    def test_dry_run_preserves_utf8_names_and_escapes_newlines(self):
+        self.install('--client', 'codex')
+        dst = self.codex / NEW
+        names = ('自定义说明.md', 'notes and examples.txt', '文稿\n尾注.md')
+        for name in names:
+            (dst / name).write_text('local')
+        for locale in ('en_US.UTF-8', 'C'):
+            with self.subTest(locale=locale):
+                self.env['LC_ALL'] = locale
+                out = self.install('--dry-run', '--client', 'codex')
+                removed = [line for line in out.splitlines() if line.lstrip().startswith('*deleting')]
+                self.assertEqual(len(removed), len(names))
+                for name in (*names[:2], r'文稿\#012尾注.md'):
+                    self.assertTrue(any(line.endswith(name) for line in removed), removed)
+        for name in names:
+            self.assertEqual((dst / name).read_text(), 'local')
+        self.assertFalse((self.home / 'state').exists())
+
     def test_dry_run_shows_unrelated_dist_and_target(self):
         self.install('--client', 'codex')
         folder = self.codex / NEW / 'example'
