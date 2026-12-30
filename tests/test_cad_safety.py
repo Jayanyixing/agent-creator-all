@@ -454,6 +454,14 @@ raise ValueError('drawing failed')
         self.assertTrue(result['ok'], result)
 
     @unittest.skipUnless(HAS_EZDXF, 'requires ezdxf')
+    def test_legacy_dxf_names_with_adjacent_unicode_escapes(self):
+        import drawings
+
+        for name in (r"\U+8f74\U+7ebf", r"\U+8F74\U+7EBF", "轴线"):
+            with self.subTest(name=name):
+                self.assertEqual(drawings.decode_dxf_unicode("A-" + name + "-01"), "A-轴线-01")
+
+    @unittest.skipUnless(HAS_EZDXF, 'requires ezdxf')
     def test_pattern_inventory_deduplicates_cycles_and_arrays(self):
         import drawings
         import ezdxf
@@ -1026,9 +1034,10 @@ raise ValueError('drawing failed')
 
         # 6. Python server.py / live.py reject missing/../<source>, render.py preserves <text> & guards nan/inf,
         #    and cad-dxf-rs serve returns -32700 on malformed JSON and -32600 on array frames.
-        import render as py_render, server as py_server
         miss_in = str(self.root / "no_dir_r16" / ".." / att_dxf.name)
-        self.assertFalse(py_server.autocad_convert(miss_in, str(self.root / "out.dwg"))["ok"])
+        if HAS_MCP:  # Only the Python server wrapper needs the optional MCP package.
+            import server as py_server
+            self.assertFalse(py_server.autocad_convert(miss_in, str(self.root / "out.dwg"))["ok"])
         self.assertFalse(py_live.documents(action="open", path=miss_in)["ok"])
         svg_sample = '<svg viewBox="0 0 100 100"><path style="stroke-width: 0.5;" /><text>stroke-width: 0.0001 px</text></svg>'
         self.assertIn("<text>stroke-width: 0.0001 px</text>", py_render._display_stroke(svg_sample, 1.4, 800))

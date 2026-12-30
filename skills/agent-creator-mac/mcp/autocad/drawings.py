@@ -26,6 +26,7 @@ import json
 import logging
 import math
 import os
+import re
 import select
 import signal
 import subprocess
@@ -37,7 +38,6 @@ import traceback
 from pathlib import Path
 
 import ezdxf
-from ezdxf.lldxf.encoding import decode_dxf_unicode
 
 # ezdxf attaches a stdout handler and narrates dictionaries while setting up a
 # new document. The MCP server speaks JSON-RPC over stdout, so silence chatter.
@@ -655,6 +655,19 @@ def summary_isolated(
         },
         timeout=timeout,
     )
+
+
+# R12/R2000 can encode adjacent Chinese characters with lowercase hex.
+# ezdxf 1.4.2 on Python 3.9 only recognizes uppercase hex when splitting.
+_DXF_UNICODE = re.compile(r"\\U\+([0-9A-Fa-f]{4})")
+
+
+def decode_dxf_unicode(value: str) -> str:
+    def decode(match):
+        cp = int(match[1], 16)
+        return match[0] if 0xD800 <= cp <= 0xDFFF else chr(cp)
+
+    return _DXF_UNICODE.sub(decode, value)
 
 
 def _patterned_strokes(doc):
