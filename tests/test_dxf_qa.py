@@ -219,6 +219,44 @@ class DxfQaTest(unittest.TestCase):
                 self.after.write_text(raw.replace(line, alias), encoding="utf-8")
                 self.cli("passed", "check", self.after, "--rules", rules)
 
+    def test_numbered_paper_space_mirror_stays_on_the_original_sheet(self):
+        sheet = self.doc.layouts.new("节点详图")
+        axis = sheet.add_line((10, 10), (110, 10), dxfattribs={"layer": "轴线"})
+        self.doc.saveas(self.before)
+        raw = self.before.read_text(encoding="utf-8")
+        marker = "  0\nSECTION\n  2\nENTITIES\n"
+        start = raw.index(f"  0\nLINE\n  5\n{axis.dxf.handle}\n")
+        record = raw[start:raw.index("\n  0\n", start + 1) + 1]
+        owner = f"330\n{sheet.block_record_handle}\n"
+        self.assertIn(owner, record)
+        self.assertIn(" 67\n1\n", record)
+        self.assertLess(start, raw.index(marker))
+        self.rules["checks"] = [
+            {"kind": "count", "type": "LINE", "layer": "轴线", "expected": 1},
+            {"kind": "length", "handle": axis.dxf.handle, "expected": 100, "tolerance": 0.01},
+        ]
+        rules = self.rules_file()
+        policy = self.root / "empty.json"
+        policy.write_text('{"allow":[]}', encoding="utf-8")
+        moved = self.root / "移入模型.dxf"
+        entry = record.replace(" 67\n1\n", "").replace(owner, "")
+        moved.write_text(raw.replace(record, "").replace(marker, marker + entry), encoding="utf-8")
+        for flagged in (False, True):
+            content = record if flagged else record.replace(" 67\n1\n", "")
+            original = raw.replace(record, content)
+            self.before.write_text(original, encoding="utf-8")
+            self.after.write_text(original.replace(marker, marker + content), encoding="utf-8")
+            for disable in (("0", "1") if AC_NATIVE else ("1",)):
+                with self.subTest(flagged=flagged, disable=disable), patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                    result = self.cli("failed", "check", self.after, "--rules", rules)
+                    self.assertEqual(result["findings"][0]["actual"], 0)
+                    self.assertEqual(result["findings"][1]["reason"], "Handle not found in model space")
+                    self.cli("passed", "diff", self.before, self.after, "--policy", policy)
+                    self.cli("passed", "check", moved, "--rules", rules)
+                    report = self.cli("failed", "diff", self.after, moved, "--policy", policy)
+                    self.assertEqual([(f["handle"], f["operation"]) for f in report["findings"]],
+                                     [(axis.dxf.handle, "modified")])
+
     def test_mirrored_layout_sequences_only_collapse_same_complete_record(self):
         model, paper = self.doc.modelspace(), self.doc.layout()
         poly = model.add_polyline2d([(0, 0), (10, 20), (200, 200)])

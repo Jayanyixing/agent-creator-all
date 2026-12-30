@@ -149,7 +149,7 @@ def validate_pairs(stream, *, handle_updates=None, raw_owners=None, child_owners
                 space = spaces.get(record_owner, "*PAPER_SPACE" if is_paper else "*MODEL_SPACE")
                 if (mirrors is None or child or section != "ENTITIES" or not prior or prior[0] != space):
                     raise ValueError(f"Duplicate DXF handle {record_handle} at line {record_start_line}")
-                mirror = (record_handle, prior[1], prior[2], record_start_line - 1)
+                mirror = (record_handle, *prior, record_start_line - 1)
             else:
                 seen.add(record_handle)
                 if (section == "BLOCKS" and not child and record not in ("BLOCK", "ENDBLK")
@@ -414,10 +414,14 @@ def _normalize_for_ezdxf(text: str, handle_updates: dict[int, str], mirrors=()) 
     lines = io.StringIO(text, newline=None).readlines()
     for index, canonical in handle_updates.items():
         lines[index] = canonical + "\n"
-    for key, start, end, other, stop in mirrors:
+    for key, space, start, end, other, stop in mirrors:
         if not _same_layout_record(lines, start, end, other, stop):
             raise ValueError(f"Duplicate DXF handle {key} at line {other + 1}")
-        # Retain ENTITIES so ezdxf resolves POLYLINE/INSERT child owners normally.
+        # ezdxf routes loose entities to Model or the active paper space.
+        # On numbered sheets keep the BLOCKS sequence with its real owner.
+        # For Model and the active sheet retain the normal ENTITIES copy.
+        if space not in ("*MODEL_SPACE", "*PAPER_SPACE"):
+            start, end = other, stop
         lines[start:end] = [""] * (end - start)
     out = list(lines)
     in_header = False
