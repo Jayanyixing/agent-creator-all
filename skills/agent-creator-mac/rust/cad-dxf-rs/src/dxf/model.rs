@@ -581,18 +581,31 @@ impl DxfDocument {
                 "*Model_Space".to_string(),
                 None,
             )];
-            let has_paperspace = self.entities.iter().any(|e| {
-                if !model_handle.is_empty()
-                    && !e.common.owner_handle.is_empty()
-                    && e.common.owner_handle.eq_ignore_ascii_case(&model_handle)
-                {
-                    return false;
-                }
-                e.common.paperspace
-                    || (!paper_handle.is_empty()
+            let has_ps_block = self
+                .find_block("*Paper_Space")
+                .or_else(|| {
+                    (!paper_handle.is_empty())
+                        .then(|| {
+                            self.blocks
+                                .values()
+                                .find(|b| b.owner_handle.eq_ignore_ascii_case(&paper_handle))
+                        })
+                        .flatten()
+                })
+                .is_some_and(|b| !b.entities.is_empty());
+            let has_paperspace = has_ps_block
+                || self.entities.iter().any(|e| {
+                    if !model_handle.is_empty()
                         && !e.common.owner_handle.is_empty()
-                        && e.common.owner_handle.eq_ignore_ascii_case(&paper_handle))
-            });
+                        && e.common.owner_handle.eq_ignore_ascii_case(&model_handle)
+                    {
+                        return false;
+                    }
+                    e.common.paperspace
+                        || (!paper_handle.is_empty()
+                            && !e.common.owner_handle.is_empty()
+                            && e.common.owner_handle.eq_ignore_ascii_case(&paper_handle))
+                });
             if has_paperspace {
                 out.push((
                     "Layout1".to_string(),
@@ -645,62 +658,68 @@ impl DxfDocument {
         }
 
         // Second pass: pair remaining unresolved PaperSpace layouts with unclaimed `*Paper_Space*`
-        // BLOCK_RECORDs in canonical order (`*Paper_Space`, then `*Paper_Space0`, `*Paper_Space1`, ...),
-        // falling back to unclaimed `*Paper_Space*` block names when BLOCK_RECORD omits them.
+        // BLOCK_RECORDs or BLOCKS in canonical order (`*Paper_Space`, then `*Paper_Space0`, ...).
         fn paperspace_block_rank(name: &str) -> Option<(u8, u64)> {
-            let prefix = "*Paper_Space";
-            if name.len() < prefix.len() || !name[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            const PREFIX: &[u8] = b"*Paper_Space";
+            let bytes = name.as_bytes();
+            if bytes.len() < PREFIX.len() || !bytes[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
                 return None;
             }
-            let suffix = &name[prefix.len()..];
+            let suffix = &bytes[PREFIX.len()..];
             if suffix.is_empty() {
                 Some((0, 0))
-            } else if suffix.bytes().all(|b| b.is_ascii_digit()) {
-                suffix.parse::<u64>().ok().map(|n| (1, n))
+            } else if suffix.iter().all(u8::is_ascii_digit) {
+                std::str::from_utf8(suffix)
+                    .ok()?
+                    .parse::<u64>()
+                    .ok()
+                    .map(|n| (1, n))
             } else {
                 None
             }
         }
 
-        let mut unclaimed_ps_brs: Vec<&BlockRecord> = self
-            .block_records
+        let mut seen_ps_names: std::collections::HashSet<String> = claimed
             .iter()
-            .filter(|br| {
-                paperspace_block_rank(&br.name).is_some()
-                    && !claimed.contains(&br.handle.to_ascii_uppercase())
-            })
+            .filter_map(|h| br_by_handle.get(h))
+            .filter(|br| paperspace_block_rank(&br.name).is_some())
+            .map(|br| br.name.to_ascii_uppercase())
             .collect();
-        unclaimed_ps_brs.sort_by_key(|br| paperspace_block_rank(&br.name).unwrap_or((2, u64::MAX)));
-        let mut unclaimed_ps_br_iter = unclaimed_ps_brs.into_iter();
 
-        let has_any_ps_br = self
-            .block_records
-            .iter()
-            .any(|br| paperspace_block_rank(&br.name).is_some());
-        let mut unclaimed_ps_block_names: Vec<String> = if has_any_ps_br {
-            Vec::new()
-        } else {
-            let mut names: Vec<String> = self
-                .blocks
-                .values()
-                .filter(|b| paperspace_block_rank(&b.name).is_some())
-                .map(|b| b.name.clone())
-                .collect();
-            names.sort_by_key(|n| paperspace_block_rank(n).unwrap_or((2, u64::MAX)));
-            if names.is_empty() {
-                names.push("*Paper_Space".to_string());
+        let mut unclaimed_ps: Vec<(String, String)> = Vec::new();
+        for br in &self.block_records {
+            if paperspace_block_rank(&br.name).is_none() {
+                continue;
             }
-            names
-        };
-        let mut unclaimed_ps_name_iter = unclaimed_ps_block_names.drain(..);
+            if !br.handle.is_empty() && claimed.contains(&br.handle.to_ascii_uppercase()) {
+                continue;
+            }
+            let upper = br.name.to_ascii_uppercase();
+            if seen_ps_names.insert(upper) {
+                unclaimed_ps.push((br.handle.clone(), br.name.clone()));
+            }
+        }
+        for blk in self.blocks.values() {
+            if paperspace_block_rank(&blk.name).is_none() {
+                continue;
+            }
+            let upper = blk.name.to_ascii_uppercase();
+            if seen_ps_names.insert(upper) {
+                unclaimed_ps.push((String::new(), blk.name.clone()));
+            }
+        }
+        if unclaimed_ps.is_empty() && seen_ps_names.is_empty() {
+            unclaimed_ps.push((String::new(), "*Paper_Space".to_string()));
+        }
+        unclaimed_ps.sort_by_key(|(_, name)| paperspace_block_rank(name).unwrap_or((2, u64::MAX)));
+        let mut unclaimed_ps_iter = unclaimed_ps.into_iter();
 
         let mut out = Vec::with_capacity(sorted.len());
         for (ly, mut resolved_br_handle) in sorted.into_iter().zip(resolved_handles) {
             let mut fallback_block_name: Option<String> = None;
             if resolved_br_handle.is_empty() && !ly.name.eq_ignore_ascii_case("Model") {
-                if let Some(br) = unclaimed_ps_br_iter.next() {
-                    resolved_br_handle = br.handle.clone();
-                } else if let Some(bname) = unclaimed_ps_name_iter.next() {
+                if let Some((br_h, bname)) = unclaimed_ps_iter.next() {
+                    resolved_br_handle = br_h;
                     fallback_block_name = Some(bname);
                 }
             }

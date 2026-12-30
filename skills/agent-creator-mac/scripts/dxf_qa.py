@@ -482,7 +482,7 @@ def run_rules(doc, contract, findings):
     if not isinstance(rules, list) or not rules:
         raise ValueError("checks must be a non-empty list")
     model = list(doc.modelspace())
-    by_handle = {str(entity.dxf.handle).upper(): entity for entity in model if entity.dxf.get("handle")}
+    by_handle = {str(entity.dxf.handle).strip().upper(): entity for entity in model if entity.dxf.get("handle")}
     for i, rule in enumerate(rules, 1):
         checked_fields(rule, ("kind", "expected"), ("handle", "type", "layer", "tolerance"))
         kind, expected = rule["kind"], rule["expected"]
@@ -557,7 +557,7 @@ def snapshot(doc):
     # Layouts are represented by block records, alongside reusable block definitions.
     for block in doc.blocks:
         for entity in (block.block, *block, block.endblk):
-            key = handle(entity.dxf.handle)
+            key = handle(str(entity.dxf.handle).strip())
             if key in entities:
                 raise ValueError("Duplicate DXF handle")
             # export_dxf (used by dxftags) also emits attached ATTRIB/VERTEX data.

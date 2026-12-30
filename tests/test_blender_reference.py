@@ -578,6 +578,60 @@ def _in_blender(root):
     rep_eevee = probe["run"](dict(out=root / "r26_d_eevee", render=False, objects=["R26MatDisp"]))
     check.assertFalse(rep_eevee["objects"][0]["render_geometry_may_differ"], rep_eevee)
 
+    # 16. R27 (MOD-2/3/4):
+    # (a) Non-MESH CURVE with GN FillCurve + SetMaterial(DISPLACEMENT) -> render_geometry_may_differ=True.
+    sc_r23.render.engine = "CYCLES"
+    bpy.ops.curve.primitive_bezier_circle_add(radius=1.0, location=(0, 0, 0))
+    cv_disp = bpy.context.active_object; cv_disp.name = "R27CurveDisp"
+    mod_cd = cv_disp.modifiers.new("GN", "NODES")
+    ng_cd = bpy.data.node_groups.new("R27CurveNG", "GeometryNodeTree")
+    ng_cd.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    ng_cd.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    ni_c, no_c = ng_cd.nodes.new("NodeGroupInput"), ng_cd.nodes.new("NodeGroupOutput")
+    fc_c = ng_cd.nodes.new("GeometryNodeFillCurve")
+    sm_c = ng_cd.nodes.new("GeometryNodeSetMaterial"); sm_c.inputs["Material"].default_value = disp_mat
+    ng_cd.links.new(ni_c.outputs[0], fc_c.inputs["Curve"])
+    ng_cd.links.new(fc_c.outputs["Mesh"], sm_c.inputs["Geometry"])
+    ng_cd.links.new(sm_c.outputs[0], no_c.inputs[0])
+    mod_cd.node_group = ng_cd
+    rep_cd = probe["run"](dict(out=root / "r27_cd", render=False, objects=["R27CurveDisp"]))
+    check.assertTrue(rep_cd["objects"][0]["render_geometry_may_differ"], rep_cd)
+    check.assertIn("R26DispMat", rep_cd["objects"][0].get("displacement_materials", []))
+
+    # (b) OBJECT-linked non-displaced material overriding DATA-linked displaced material -> False & pass=True.
+    bpy.ops.mesh.primitive_grid_add(size=2.0, x_subdivisions=4, y_subdivisions=4, location=(0, 0, 0))
+    ov_obj = bpy.context.active_object; ov_obj.name = "R27ObjOverride"
+    plain_m = bpy.data.materials.new("R27Plain")
+    ov_obj.data.materials.append(disp_mat)
+    ov_obj.material_slots[0].link = "OBJECT"
+    ov_obj.material_slots[0].material = plain_m
+    rep_ov = probe["run"](dict(out=root / "r27_ov", render=False, objects=["R27ObjOverride"]))
+    check.assertFalse(rep_ov["objects"][0]["render_geometry_may_differ"], rep_ov)
+    sec_ov = sec_mod["measure"](sec_mod["parse"](["--object", "R27ObjOverride", "--center", "0", "0", "--radii", "0.1", "0.4", "0.8", "--samples", "8", "--max-rise", "0.05"]))
+    check.assertFalse(sec_ov["render_geometry_may_differ"], sec_ov)
+    check.assertTrue(sec_ov["pass"], sec_ov)
+
+    # (c) Muted outgoing link from GeometryNodeIsViewport -> False & pass=True.
+    bpy.ops.mesh.primitive_grid_add(size=2.0, x_subdivisions=4, y_subdivisions=4, location=(0, 0, 0))
+    ml_obj = bpy.context.active_object; ml_obj.name = "R27MutedLink"
+    ml_mod = ml_obj.modifiers.new("GN", "NODES")
+    ml_ng = bpy.data.node_groups.new("R27MutedNG", "GeometryNodeTree")
+    ml_ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    ml_ng.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    ni_m, no_m = ml_ng.nodes.new("NodeGroupInput"), ml_ng.nodes.new("NodeGroupOutput")
+    iv_m = ml_ng.nodes.new("GeometryNodeIsViewport")
+    sw_m = ml_ng.nodes.new("GeometryNodeSwitch"); sw_m.input_type = "GEOMETRY"
+    lk_m = ml_ng.links.new(iv_m.outputs[0], sw_m.inputs["Switch"]); lk_m.is_muted = True
+    ml_ng.links.new(ni_m.outputs[0], sw_m.inputs["True"])
+    ml_ng.links.new(ni_m.outputs[0], sw_m.inputs["False"])
+    ml_ng.links.new(sw_m.outputs[0], no_m.inputs[0])
+    ml_mod.node_group = ml_ng
+    rep_ml = probe["run"](dict(out=root / "r27_ml", render=False, objects=["R27MutedLink"]))
+    check.assertFalse(rep_ml["objects"][0]["render_geometry_may_differ"], rep_ml)
+    sec_ml = sec_mod["measure"](sec_mod["parse"](["--object", "R27MutedLink", "--center", "0", "0", "--radii", "0.1", "0.4", "0.8", "--samples", "8", "--max-rise", "0.05"]))
+    check.assertFalse(sec_ml["render_geometry_may_differ"], sec_ml)
+    check.assertTrue(sec_ml["pass"], sec_ml)
+
     print("PROBE_OK")
 
 

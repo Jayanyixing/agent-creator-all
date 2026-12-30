@@ -6,8 +6,12 @@ unset CDPATH
 
 skill=agent-creator-mac
 legacy_skill=cad-creator-mac
-script_dir="$(dirname -- "$0")"
-repo="$(cd -- "$script_dir" >/dev/null && pwd -P)"
+nl='
+'
+script_dir="$(dirname -- "$0"; printf x)"
+script_dir="${script_dir%${nl}x}"
+repo="$(cd -- "$script_dir" >/dev/null && pwd -P && printf x)"
+repo="${repo%${nl}x}"
 src="$repo/skills/$skill"
 all_clients="codex claude antigravity gemini hermes"
 
@@ -106,7 +110,7 @@ canonicalize_prefix() {
   [ -n "$raw" ] || return 1
   case "$raw" in
     /*) cur="/"; rest="${raw#/}" ;;
-    *) cur="$(pwd -P)" || return 1; rest="$raw" ;;
+    *) cur="$(pwd -P && printf x)" || return 1; cur="${cur%${nl}x}"; rest="$raw" ;;
   esac
   while [ -n "$rest" ]; do
     case "$rest" in
@@ -118,10 +122,12 @@ canonicalize_prefix() {
       "..")
         if [ -L "$cur" ]; then
           [ -d "$cur" ] || return 1
-          cur="$(cd -- "$cur" >/dev/null && pwd -P)" || return 1
+          cur="$(cd -- "$cur" >/dev/null && pwd -P && printf x)" || return 1
+          cur="${cur%${nl}x}"
         elif [ -e "$cur" ]; then
           [ -d "$cur" ] || return 1
-          cur="$(cd -- "$cur" >/dev/null && pwd -P)" || return 1
+          cur="$(cd -- "$cur" >/dev/null && pwd -P && printf x)" || return 1
+          cur="${cur%${nl}x}"
         fi
         if [ "$cur" != "/" ]; then
           cur="${cur%/*}"
@@ -131,11 +137,13 @@ canonicalize_prefix() {
       *)
         if [ -e "$cur" ] || [ -L "$cur" ]; then
           [ -d "$cur" ] || return 1
-          cur="$(cd -- "$cur" >/dev/null && pwd -P)" || return 1
+          cur="$(cd -- "$cur" >/dev/null && pwd -P && printf x)" || return 1
+          cur="${cur%${nl}x}"
         fi
         if [ "$cur" = "/" ]; then cur="/$part"; else cur="$cur/$part"; fi
         if [ -d "$cur" ]; then
-          cur="$(cd -- "$cur" >/dev/null && pwd -P)" || return 1
+          cur="$(cd -- "$cur" >/dev/null && pwd -P && printf x)" || return 1
+          cur="${cur%${nl}x}"
         elif [ -L "$cur" ]; then
           # Dangling symlink in skills root directory cannot be traversed safely.
           return 1
@@ -146,14 +154,14 @@ canonicalize_prefix() {
   if [ -L "$cur" ] || { [ -e "$cur" ] && [ ! -d "$cur" ]; }; then
     return 1
   fi
-  printf '%s\n' "$cur"
+  printf '%sx' "$cur"
 }
 
 deepest_existing_dir() {
   local cur="$1" next=""
   while :; do
     if [ -d "$cur" ]; then
-      printf '%s\n' "$cur"
+      printf '%sx' "$cur"
       return 0
     fi
     [ "$cur" != "/" ] || break
@@ -177,23 +185,25 @@ inode_key() {
 normalize_tail() {
   local s="$1" conv=""
   if command -v iconv >/dev/null 2>&1; then
-    if conv="$(printf '%s' "$s" | iconv -f UTF-8-MAC -t UTF-8 2>/dev/null)"; then
-      s="$conv"
+    if conv="$(printf '%sx' "$s" | iconv -f UTF-8-MAC -t UTF-8 2>/dev/null)"; then
+      s="${conv%x}"
     fi
   fi
-  if conv="$(printf '%s' "$s" | LC_ALL=en_US.UTF-8 tr '[:upper:]' '[:lower:]' 2>/dev/null)"; then
+  if conv="$(printf '%sx' "$s" | LC_ALL=en_US.UTF-8 tr '[:upper:]' '[:lower:]' 2>/dev/null)"; then
     printf '%s' "$conv"
   else
-    printf '%s' "$s" | LC_ALL=C tr 'A-Z' 'a-z'
+    conv="$(printf '%sx' "$s" | LC_ALL=C tr 'A-Z' 'a-z')"
+    printf '%s' "$conv"
   fi
 }
 
 target_identity_key() {
-  local cur="$1" tail="" key="" next=""
+  local cur="$1" tail="" key="" next="" nt=""
   while :; do
     key="$(inode_key "$cur" || true)"
     if [ -n "$key" ]; then
-      printf '%s|%s\n' "$key" "$(normalize_tail "$tail")"
+      nt="$(normalize_tail "$tail")"
+      printf '%s|%s' "$key" "$nt"
       return 0
     fi
     [ "$cur" != "/" ] || break
@@ -208,7 +218,32 @@ target_identity_key() {
       *) break ;;
     esac
   done
-  printf 'path|%s\n' "$(normalize_tail "$1")"
+  nt="$(normalize_tail "$1")"
+  printf 'path|%s' "$nt"
+}
+
+check_pending_dir() {
+  local pdir="$1" cl="$2" extra=""
+  if [ -L "$pdir" ] || { [ -e "$pdir" ] && [ ! -d "$pdir" ]; }; then
+    echo "[$cl] 迁移标记异常，未覆盖：$pdir" >&2
+    return 1
+  fi
+  if [ -d "$pdir" ]; then
+    if [ "$dry_run" = 0 ] && { [ ! -w "$pdir" ] || [ ! -x "$pdir" ]; }; then
+      echo "[$cl] 迁移标记目录不可写：$pdir" >&2
+      return 1
+    fi
+    if [ -L "$pdir/.DS_Store" ] || [ -d "$pdir/.DS_Store" ]; then
+      echo "[$cl] 迁移标记目录含异常项目，未覆盖：$pdir" >&2
+      return 1
+    fi
+    extra="$(find "$pdir" -mindepth 1 -maxdepth 1 ! -name '.DS_Store' -exec printf x {} + 2>/dev/null)"
+    if [ -n "$extra" ]; then
+      echo "[$cl] 迁移标记目录非空，未覆盖：$pdir" >&2
+      return 1
+    fi
+  fi
+  return 0
 }
 
 paths_overlap() {
@@ -217,8 +252,8 @@ paths_overlap() {
   case "$b/" in "$a/"*) return 0 ;; esac
   # Compare deepest existing physical ancestor + normalized tail to catch APFS
   # case and Unicode NFC/NFD overlap even when neither target path exists yet.
-  id_a="$(target_identity_key "$a")"
-  id_b="$(target_identity_key "$b")"
+  id_a="$(target_identity_key "$a")"; id_a="${id_a%x}"
+  id_b="$(target_identity_key "$b")"; id_b="${id_b%x}"
   key_a="${id_a%%|*}"; tail_a="${id_a#*|}"
   key_b="${id_b%%|*}"; tail_b="${id_b#*|}"
   if [ -n "$key_a" ] && [ "$key_a" != "path" ] && [ "$key_a" = "$key_b" ]; then
@@ -275,7 +310,9 @@ for client in ${requested:-$all_clients}; do
     echo "[$client] 无法解析安装目录（权限不足或路径无效）：$raw_root" >&2
     exit 1
   fi
+  root="${root%x}"
   root_key="$(target_identity_key "$root")"
+  root_key="${root_key%x}"
   dup=0
   j=0
   while [ "$j" -lt "$seen_root_count" ]; do
@@ -328,8 +365,11 @@ for client in ${requested:-$all_clients}; do
     continue
   fi
 
-  # Verify interrupted-migration compatibility links in Phase 1 before mutating any client.
-  if [ "$previous" = "$dst" ] && [ -d "$dst/$pending" ] && [ ! -L "$dst/$pending" ]; then
+  # Verify migration markers & compatibility links in Phase 1 before mutating any client.
+  if [ "$previous" = "$legacy" ]; then
+    check_pending_dir "$legacy/$pending" "$client" || exit 1
+  elif [ "$previous" = "$dst" ] && [ -d "$dst/$pending" ] && [ ! -L "$dst/$pending" ]; then
+    check_pending_dir "$dst/$pending" "$client" || exit 1
     link="$legacy/mcp/photoshop"
     target="../../$skill/mcp/photoshop"
     if [ -L "$legacy" ] || [ -L "$legacy/mcp" ] || { [ -e "$legacy" ] && [ ! -d "$legacy" ]; } || { [ -e "$legacy/mcp" ] && [ ! -d "$legacy/mcp" ]; }; then
@@ -360,11 +400,21 @@ for client in ${requested:-$all_clients}; do
       echo "[$client] 无法访问安装目录：$dst" >&2
       exit 1
     }
+    dst_parent="${dst_parent%x}"
     if [ ! -w "$dst_parent" ] || [ ! -x "$dst_parent" ]; then
       echo "[$client] 安装目录不可写：$dst_parent" >&2
       exit 1
     fi
-    if [ "$previous" = "$legacy" ] || { [ "$previous" = "$dst" ] && [ -d "$dst/$pending" ] && [ ! -L "$dst/$pending" ]; }; then
+    if [ "$previous" = "$legacy" ]; then
+      if [ ! -w "$root" ] || [ ! -x "$root" ]; then
+        echo "[$client] 迁移所需目录不可写：$root" >&2
+        exit 1
+      fi
+      if [ ! -w "$legacy" ] || [ ! -x "$legacy" ]; then
+        echo "[$client] 旧技能目录不可写，无法迁移：$legacy" >&2
+        exit 1
+      fi
+    elif [ "$previous" = "$dst" ] && [ -d "$dst/$pending" ] && [ ! -L "$dst/$pending" ]; then
       if [ ! -w "$root" ] || [ ! -x "$root" ]; then
         echo "[$client] 迁移所需目录不可写：$root" >&2
         exit 1
@@ -373,6 +423,7 @@ for client in ${requested:-$all_clients}; do
         echo "[$client] 无法访问兼容目录：$legacy/mcp" >&2
         exit 1
       }
+      compat_parent="${compat_parent%x}"
       if [ ! -w "$compat_parent" ] || [ ! -x "$compat_parent" ]; then
         echo "[$client] 兼容目录不可写：$compat_parent" >&2
         exit 1
@@ -395,10 +446,12 @@ if [ "$dry_run" = 0 ] && [ "$need_backup" = 1 ]; then
     echo "无法解析备份目录（权限不足或路径无效）：$raw_backup_base" >&2
     exit 1
   fi
+  backup_root="${backup_root%x}"
   backup_parent="$(deepest_existing_dir "$backup_root")" || {
     echo "无法访问备份目录：$backup_root" >&2
     exit 1
   }
+  backup_parent="${backup_parent%x}"
   if [ ! -w "$backup_parent" ] || [ ! -x "$backup_parent" ]; then
     echo "备份目录不可写：$backup_parent" >&2
     exit 1
@@ -492,7 +545,12 @@ while [ "$i" -lt "$plan_count" ]; do
   fi
   mkdir -p -- "$dst"
   rsync -a --checksum --delete "${excludes[@]}" "$src/" "$dst/"
-  if [ -d "$dst/$pending" ] && [ ! -L "$dst/$pending" ]; then rmdir -- "$dst/$pending"; fi
+  if [ -d "$dst/$pending" ] && [ ! -L "$dst/$pending" ]; then
+    if [ -f "$dst/$pending/.DS_Store" ] && [ ! -L "$dst/$pending/.DS_Store" ]; then
+      unlink "$dst/$pending/.DS_Store"
+    fi
+    rmdir -- "$dst/$pending"
+  fi
   echo "[$client] 已同步到 $dst"
   if [ -d "$dst/mcp/photoshop/node_modules" ] && [ "$old_lock" != "$(cksum < "$dst/$lock")" ]; then
     echo "  Photoshop MCP 依赖清单有变化，请在 $dst/mcp/photoshop 运行:"

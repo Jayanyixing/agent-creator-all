@@ -167,6 +167,16 @@ def object_world_matrix(obj, depsgraph):
     )
 
 
+def _output_has_active_link(out) -> bool:
+    if not getattr(out, "is_linked", False):
+        return False
+    links = getattr(out, "links", ())
+    return (not links) or any(
+        not getattr(lk, "is_muted", False) and getattr(lk, "is_valid", True)
+        for lk in links
+    )
+
+
 def _nodes_tree_uses_is_viewport(node_tree, visited=None) -> bool:
     if node_tree is None:
         return False
@@ -179,7 +189,7 @@ def _nodes_tree_uses_is_viewport(node_tree, visited=None) -> bool:
         if getattr(node, "mute", False):
             continue
         if getattr(node, "bl_idname", "") == "GeometryNodeIsViewport" or getattr(node, "type", "") == "IS_VIEWPORT":
-            if any(getattr(out, "is_linked", False) for out in getattr(node, "outputs", ())):
+            if any(_output_has_active_link(out) for out in getattr(node, "outputs", ())):
                 return True
         if getattr(node, "bl_idname", "") == "GeometryNodeGroup" or getattr(node, "type", "") == "GROUP":
             if _nodes_tree_uses_is_viewport(getattr(node, "node_tree", None), visited):
@@ -217,13 +227,18 @@ def _material_has_true_displacement(mat) -> bool:
     return False
 
 
-def _cycles_displacement_materials(obj, evaluated) -> list[str]:
+def _cycles_displacement_materials(evaluated, converted_mesh=None) -> list[str]:
     seen = set()
     names = []
-    candidates = [slot.material for slot in getattr(obj, "material_slots", ()) if slot.material is not None]
-    eval_data = getattr(evaluated, "data", None)
-    if eval_data is not None:
-        candidates.extend(m for m in getattr(eval_data, "materials", ()) if m is not None)
+    slots = list(getattr(evaluated, "material_slots", ()))
+    candidates = [slot.material for slot in slots if slot.material is not None]
+    if converted_mesh is not None:
+        for idx, mat in enumerate(getattr(converted_mesh, "materials", ())):
+            if mat is None:
+                continue
+            if idx < len(slots) and getattr(slots[idx], "link", "DATA") == "OBJECT":
+                continue
+            candidates.append(mat)
     for mat in candidates:
         key = getattr(mat, "name_full", mat.name)
         if key in seen:
@@ -292,7 +307,7 @@ def audit_object(obj, depsgraph):
             or gn_is_viewport
         )
         modifiers.append(item)
-    displacement_materials = _cycles_displacement_materials(obj, evaluated) if is_cycles else []
+    displacement_materials = _cycles_displacement_materials(evaluated) if is_cycles else []
     data = getattr(obj, "data", None)
     data_divergence = {}
     if data is not None:
@@ -350,6 +365,11 @@ def audit_object(obj, depsgraph):
         if mesh is None:
             result["geometry"] = {"status": "not_audited", "reason": "Evaluated object produced no mesh."}
             return result
+        if is_cycles:
+            displacement_materials = _cycles_displacement_materials(evaluated, converted_mesh=mesh)
+            if displacement_materials:
+                result["displacement_materials"] = displacement_materials
+                result["render_geometry_may_differ"] = True
         mesh.calc_loop_triangles()
         vertices = [matrix @ vertex.co for vertex in mesh.vertices]
         bounds = ([min(v[i] for v in vertices) for i in range(3)],

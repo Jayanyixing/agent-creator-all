@@ -846,6 +846,37 @@ class NativeDxfQaTest(unittest.TestCase):
                 self.cli("pending", "check", lc_dxf, "--rules", deep_rules)
                 self.cli("passed", "check", lc_dxf, "--rules", lc_rules)
 
+        # R27 (CAD-5 P2): Handle parity: DXF null handle `5\n0\n` is pending (rc=2) in BOTH Rust & Python;
+        # whitespace-padded handle `5\n 3c \n` passes check & diff in BOTH Rust & Python.
+        null_h_dxf = self.root / "r27_null_handle.dxf"
+        null_h_dxf.write_text(
+            "  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1027\n  9\n$INSUNITS\n 70\n4\n  0\nENDSEC\n"
+            "  0\nSECTION\n  2\nENTITIES\n"
+            "  0\nLINE\n  5\n0\n100\nAcDbEntity\n  8\n0\n100\nAcDbLine\n 10\n0\n 20\n0\n 11\n3000\n 21\n0\n"
+            "  0\nENDSEC\n  0\nEOF\n",
+            encoding="utf-8",
+        )
+        null_h_rules = self.root / "r27_null_rules.json"
+        null_h_rules.write_text(json.dumps({"units": 4, "checks": [{"kind": "length", "handle": "0", "expected": 3000, "tolerance": 0.1}]}), encoding="utf-8")
+        pad_h_dxf = self.root / "r27_pad_handle.dxf"
+        pad_h_dxf.write_text(
+            "  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1027\n  9\n$INSUNITS\n 70\n4\n"
+            "  9\n$FINGERPRINTGUID\n  2\n{11111111-1111-1111-1111-111111111111}\n  0\nENDSEC\n"
+            "  0\nSECTION\n  2\nENTITIES\n"
+            "  0\nLINE\n  5\n 3c \n100\nAcDbEntity\n  8\n0\n100\nAcDbLine\n 10\n0\n 20\n0\n 11\n5000\n 21\n0\n"
+            "  0\nENDSEC\n  0\nEOF\n",
+            encoding="utf-8",
+        )
+        pad_h_rules = self.root / "r27_pad_rules.json"
+        pad_h_rules.write_text(json.dumps({"units": 4, "checks": [{"kind": "length", "handle": "3C", "expected": 5000, "tolerance": 0.1}]}), encoding="utf-8")
+        empty_pol = self.root / "r27_empty_pol.json"
+        empty_pol.write_text(json.dumps({"allow": []}), encoding="utf-8")
+        for disable in ("0", "1"):
+            with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                self.cli("pending", "check", null_h_dxf, "--rules", null_h_rules)
+                self.cli("passed", "check", pad_h_dxf, "--rules", pad_h_rules)
+                self.cli("passed", "diff", pad_h_dxf, pad_h_dxf, "--policy", empty_pol)
+
         for disable in ("0", "1"):
             with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
                 self.cli("pending", "check", f"{gb_dxf}/", "--rules", gb_rules)

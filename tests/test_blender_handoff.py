@@ -1071,6 +1071,37 @@ def _in_blender(root):
         br.run(r26_glb, replace_scene=False, camera="NoSuchCam", output=root / "r26_e.png", engine="BLENDER_EEVEE", samples=1, width=32)
     check.assertEqual([o.name for o in bpy.context.scene.objects], ["R26ArtistOnly"])
 
+    # R27 (MOD-1 P1): Post-framing failure (e.g. unwritable output dir in _render_png) in live-append mode
+    # must roll back imported objects, Auto_Birdseye, SkyWorld, world.use_fake_user, camera clips, & render settings.
+    bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
+    bpy.ops.mesh.primitive_cube_add(size=1)
+    bpy.context.active_object.name = "R27ArtistCube"
+    cd27 = bpy.data.cameras.new("R27ArtistCam"); cd27.clip_start, cd27.clip_end = 0.5, 50.0
+    co27 = bpy.data.objects.new("R27ArtistCam", cd27); bpy.context.scene.collection.objects.link(co27)
+    bpy.context.scene.camera = co27
+    w27 = bpy.data.worlds.new("R27ArtistWorld"); w27.use_fake_user = False
+    bpy.context.scene.world = w27
+    sc27 = bpy.context.scene
+    sc27.render.engine = "BLENDER_EEVEE"; sc27.render.resolution_x, sc27.render.resolution_y = 800, 600
+    sc27.view_settings.exposure = 0.5
+    ro27 = root / "r27_ro"; ro27.mkdir(); os.chmod(ro27, 0o500)
+    try:
+        if os.geteuid() != 0:
+            with check.assertRaises(Exception):
+                br.run(tile, replace_scene=False, output=ro27 / "out.png", camera="birdseye", sun_elevation=45.0,
+                       engine="CYCLES", samples=4, width=320, exposure=-1.0)
+            check.assertEqual(sorted(o.name for o in sc27.objects), ["R27ArtistCam", "R27ArtistCube"])
+            check.assertEqual(sc27.camera.name, "R27ArtistCam")
+            check.assertEqual(sc27.world.name, "R27ArtistWorld")
+            check.assertFalse(w27.use_fake_user)
+            check.assertAlmostEqual(cd27.clip_start, 0.5, places=5)
+            check.assertAlmostEqual(cd27.clip_end, 50.0, places=5)
+            check.assertEqual(sc27.render.engine, "BLENDER_EEVEE")
+            check.assertEqual((sc27.render.resolution_x, sc27.render.resolution_y), (800, 600))
+            check.assertAlmostEqual(sc27.view_settings.exposure, 0.5, places=5)
+    finally:
+        os.chmod(ro27, 0o700)
+
     print("HANDOFF_OK")
 
 

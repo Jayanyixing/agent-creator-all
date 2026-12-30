@@ -826,12 +826,42 @@ def _snapshot_live_append_state(bpy):
                 selected.append(obj)
         except Exception:
             pass
+    cam_clips = [
+        (cam, cam.clip_start, cam.clip_end)
+        for cam in getattr(bpy.data, "cameras", ())
+    ]
+    render_attrs = {
+        k: getattr(sc.render, k)
+        for k in ("engine", "resolution_x", "resolution_y", "resolution_percentage", "use_border")
+        if hasattr(sc.render, k)
+    }
+    view_attrs = {
+        k: getattr(sc.view_settings, k)
+        for k in ("view_transform", "exposure")
+        if hasattr(sc.view_settings, k)
+    }
+    cycles_attrs = {
+        k: getattr(sc.cycles, k)
+        for k in ("samples", "use_adaptive_sampling", "adaptive_threshold", "use_denoising", "device")
+        if hasattr(sc, "cycles") and hasattr(sc.cycles, k)
+    }
+    eevee_attrs = {
+        k: getattr(sc.eevee, k)
+        for k in ("taa_render_samples", "use_raytracing")
+        if hasattr(sc, "eevee") and hasattr(sc.eevee, k)
+    }
     return {
         "scene": sc,
         "camera": sc.camera,
         "world": sc.world,
+        "world_fake_user": sc.world.use_fake_user if sc.world is not None else None,
         "active": getattr(vl.objects, "active", None),
         "selected": selected,
+        "cam_clips": cam_clips,
+        "render_attrs": render_attrs,
+        "view_attrs": view_attrs,
+        "cycles_attrs": cycles_attrs,
+        "eevee_attrs": eevee_attrs,
         "ids": before_ids,
     }
 
@@ -844,8 +874,29 @@ def _restore_live_append_state(bpy, snap) -> None:
         pass
     try:
         sc.world = snap["world"]
+        if snap["world"] is not None and snap["world_fake_user"] is not None:
+            snap["world"].use_fake_user = snap["world_fake_user"]
     except Exception:
         pass
+    for cam, clip_start, clip_end in snap["cam_clips"]:
+        try:
+            cam.clip_start = clip_start
+            cam.clip_end = clip_end
+        except Exception:
+            pass
+    for target, attrs in (
+        (sc.render, snap["render_attrs"]),
+        (sc.view_settings, snap["view_attrs"]),
+        (getattr(sc, "cycles", None), snap["cycles_attrs"]),
+        (getattr(sc, "eevee", None), snap["eevee_attrs"]),
+    ):
+        if target is None:
+            continue
+        for k, v in attrs.items():
+            try:
+                setattr(target, k, v)
+            except Exception:
+                pass
     added_ids = []
     for attr, before_set in snap["ids"].items():
         coll = getattr(bpy.data, attr, None)
@@ -1011,37 +1062,37 @@ def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False
         bounds_min, bounds_max = bounds
         if need_bird and bounds_min is None:
             raise ValueError("Bird's-eye framing requires geometry bounds")
+        # Auto-detected OBJ sunlight belongs to a fresh import. Picking a camera
+        # or rendering an append must not replace the artist's existing world.
+        preserve_world = is_blend or (live and not replace_scene)
+        if not args.no_sky and (not preserve_world or flags & sky_flags):
+            _setup_sky_world(bpy, sc, elevation, rotation, args.sky_strength)
+        elif not preserve_world and sc.world is None:
+            w = bpy.data.worlds.new("World")
+            if w.node_tree is None:
+                w.use_nodes = True
+            # The default node name follows the user's Blender interface language.
+            background = next(n for n in w.node_tree.nodes if n.bl_idname == "ShaderNodeBackground")
+            background.inputs["Strength"].default_value = 0.3
+            sc.world = w
+
+        device_used = _configure_render(bpy, sc, args.engine, args.samples, args.width, args.height, aspect, args.exposure)
+
+        if need_bird:
+            _ensure_birdseye_camera(bpy, sc, bounds_min, bounds_max, Matrix, Vector)
+        _apply_camera_clipping(sc, bounds_min, bounds_max, Vector)
+        if args.save_blend:
+            _save_scene(bpy, args.save_blend)
+
+        # Default .blend renders retain the original edit. An explicit camera or
+        # freshly synthesized Auto_Birdseye requests that 3D view for the still only.
+        camera_view = bool(args.eye or args.camera.strip().lower() != "auto" or imported or need_bird)
+        rendered_size = _render_png(bpy, sc, args.output, camera_view=camera_view) if args.output else None
+        return _scene_summary(bpy, sc, src, args, bounds, device_used, rendered_size)
     except Exception:
         if live_append_snap is not None:
             _restore_live_append_state(bpy, live_append_snap)
         raise
-    # Auto-detected OBJ sunlight belongs to a fresh import. Picking a camera
-    # or rendering an append must not replace the artist's existing world.
-    preserve_world = is_blend or (live and not replace_scene)
-    if not args.no_sky and (not preserve_world or flags & sky_flags):
-        _setup_sky_world(bpy, sc, elevation, rotation, args.sky_strength)
-    elif not preserve_world and sc.world is None:
-        w = bpy.data.worlds.new("World")
-        if w.node_tree is None:
-            w.use_nodes = True
-        # The default node name follows the user's Blender interface language.
-        background = next(n for n in w.node_tree.nodes if n.bl_idname == "ShaderNodeBackground")
-        background.inputs["Strength"].default_value = 0.3
-        sc.world = w
-
-    device_used = _configure_render(bpy, sc, args.engine, args.samples, args.width, args.height, aspect, args.exposure)
-
-    if need_bird:
-        _ensure_birdseye_camera(bpy, sc, bounds_min, bounds_max, Matrix, Vector)
-    _apply_camera_clipping(sc, bounds_min, bounds_max, Vector)
-    if args.save_blend:
-        _save_scene(bpy, args.save_blend)
-
-    # Default .blend renders retain the original edit. An explicit camera or
-    # freshly synthesized Auto_Birdseye requests that 3D view for the still only.
-    camera_view = bool(args.eye or args.camera.strip().lower() != "auto" or imported or need_bird)
-    rendered_size = _render_png(bpy, sc, args.output, camera_view=camera_view) if args.output else None
-    return _scene_summary(bpy, sc, src, args, bounds, device_used, rendered_size)
 
 
 def _start_empty_file(bpy):

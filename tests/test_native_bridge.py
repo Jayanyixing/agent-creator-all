@@ -506,3 +506,29 @@ class NativeBridgeTest(unittest.TestCase):
             self.error(r, "failed readback verification")
         self.assertEqual(precious_skp.read_bytes(), orig_precious)
         self.assertFalse((self.home / "r26_lying_dir").exists())
+
+        # 4. R27 (MOD-5 P2): Cached upstream_sketchup_year from an earlier SU 2025 ping must re-probe
+        #    live when SketchUp restarts on SU 2026 in the same MCP session.
+        su26_after_restart = self.home / "r27_after_restart.skp"
+        state = {"year": "25.0.0"}
+
+        def mock_restart(q):
+            if q["cmd"] == "ping":
+                return success({"bridge": "1.10.0", "sketchup": state["year"], "model": "m"})
+            if q["cmd"] == "model_info":
+                state["year"] = "26.0.428"
+                return {"ok": False, "error": "bridge restarted"}
+            return write_v26(q)
+
+        res_rst, _ = self.call(
+            [
+                ("ping", {}),
+                ("model_info", {}),
+                ("save_model", {"path": str(su26_after_restart), "version": "2026"}),
+            ],
+            mock_restart,
+        )
+        self.ok(res_rst[0])
+        self.error(res_rst[1], "bridge restarted")
+        saved_rst = self.ok(res_rst[2])
+        self.assertTrue(saved_rst["version_verified"])

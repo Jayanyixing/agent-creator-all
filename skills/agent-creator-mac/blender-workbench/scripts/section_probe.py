@@ -58,6 +58,16 @@ def resolve_view_layer_object(view_layer, name):
     return None
 
 
+def _output_has_active_link(out):
+    if not getattr(out, "is_linked", False):
+        return False
+    links = getattr(out, "links", ())
+    return (not links) or any(
+        not getattr(lk, "is_muted", False) and getattr(lk, "is_valid", True)
+        for lk in links
+    )
+
+
 def _nodes_tree_uses_is_viewport(node_tree, visited=None):
     if node_tree is None:
         return False
@@ -70,7 +80,7 @@ def _nodes_tree_uses_is_viewport(node_tree, visited=None):
         if getattr(node, "mute", False):
             continue
         if getattr(node, "bl_idname", "") == "GeometryNodeIsViewport" or getattr(node, "type", "") == "IS_VIEWPORT":
-            if any(getattr(out, "is_linked", False) for out in getattr(node, "outputs", ())):
+            if any(_output_has_active_link(out) for out in getattr(node, "outputs", ())):
                 return True
         if getattr(node, "bl_idname", "") == "GeometryNodeGroup" or getattr(node, "type", "") == "GROUP":
             if _nodes_tree_uses_is_viewport(getattr(node, "node_tree", None), visited):
@@ -108,14 +118,13 @@ def _material_has_true_displacement(mat):
     return False
 
 
-def _cycles_displacement_materials(obj, evaluated):
+def _cycles_displacement_materials(evaluated):
     seen = set()
     names = []
-    candidates = [slot.material for slot in getattr(obj, "material_slots", ()) if slot.material is not None]
-    eval_data = getattr(evaluated, "data", None)
-    if eval_data is not None:
-        candidates.extend(m for m in getattr(eval_data, "materials", ()) if m is not None)
-    for mat in candidates:
+    for slot in getattr(evaluated, "material_slots", ()):
+        mat = slot.material
+        if mat is None:
+            continue
         key = getattr(mat, "name_full", mat.name)
         if key in seen:
             continue
@@ -195,7 +204,7 @@ def measure(opts):
                 item["uses_is_viewport"] = True
             divergent_modifiers.append(item)
     evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
-    displacement_materials = _cycles_displacement_materials(obj, evaluated) if is_cycles else []
+    displacement_materials = _cycles_displacement_materials(evaluated) if is_cycles else []
     render_geometry_may_differ = bool(divergent_modifiers or displacement_materials)
     if not evaluated.data.polygons:
         raise ValueError("Empty evaluated mesh")

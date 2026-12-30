@@ -199,6 +199,8 @@ def render_svg(dxf_path, out_path, stroke_px=1.4, display_px=800, mono=False,
     except _accore.ToolError as exc:
         raise ValueError(str(exc)) from exc
     out = out_parent / out.name
+    if out.is_dir():
+        raise ValueError(f"Output path is a directory: {out_path}")
     _atomic_write_text(out, data)
     return str(out), resolved_name
 
@@ -229,6 +231,8 @@ def render_png(dxf_path, out_path, width_in=16, height_in=12, dpi=150,
     except _accore.ToolError as exc:
         raise ValueError(str(exc)) from exc
     out = out_parent / out.name
+    if out.is_dir():
+        raise ValueError(f"Output path is a directory: {out_path}")
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent, prefix=".cadmcp-") as staging:
         tmp = Path(staging) / out.name

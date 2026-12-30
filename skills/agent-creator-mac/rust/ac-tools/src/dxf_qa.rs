@@ -1259,6 +1259,22 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
         }
     }
 
+    for blk in &blocks {
+        for ent in blk
+            .block_entity
+            .iter()
+            .chain(blk.entities.iter())
+            .chain(blk.endblk_entity.iter())
+        {
+            if let Some(h) = ent.handle_raw() {
+                let trimmed = h.trim();
+                if !trimmed.is_empty() && trimmed.bytes().all(|b| b == b'0') {
+                    return Err("Invalid handle 0.".to_string());
+                }
+            }
+        }
+    }
+
     Ok((
         DxfDoc {
             acadver,
@@ -1285,6 +1301,9 @@ fn validate_handle_str(s: &str) -> Result<String, String> {
     let trimmed = s.trim();
     if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("Expected a hexadecimal DXF entity handle".to_string());
+    }
+    if trimmed.bytes().all(|b| b == b'0') {
+        return Err("Invalid handle 0.".to_string());
     }
     Ok(trimmed.to_ascii_uppercase())
 }

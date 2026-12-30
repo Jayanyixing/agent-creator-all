@@ -39,20 +39,33 @@ done <<< "$events"
 
 mkdir -p -- "$dir/dist" "$HOME/.local/bin"
 local_bin="$(cd -- "$HOME/.local/bin" >/dev/null && pwd -P)"
-# Stage next to each destination. Running processes keep their old inode.
-publish_binary() (
-  set -eu
-  dest="$1/$bin_name"
+# Preflight and stage BOTH destinations before publishing either so partial failure never desyncs them.
+for dest_dir in "$dir/dist" "$local_bin"; do
+  dest="$dest_dir/$bin_name"
   [ ! -d "$dest" ] || { echo "Invalid binary destination: $dest" >&2; exit 1; }
-  tmp="$(mktemp "$1/.$bin_name.XXXXXXXX")"
-  trap 'if [ -f "$tmp" ]; then unlink "$tmp"; fi' EXIT
+  [ -w "$dest_dir" ] && [ -x "$dest_dir" ] || { echo "Unwritable binary destination dir: $dest_dir" >&2; exit 1; }
+done
+tmp_dist=""
+tmp_local=""
+cleanup_tmp() {
+  if [ -n "$tmp_dist" ] && [ -f "$tmp_dist" ]; then unlink "$tmp_dist"; fi
+  if [ -n "$tmp_local" ] && [ -f "$tmp_local" ]; then unlink "$tmp_local"; fi
+}
+trap cleanup_tmp EXIT
+stage_binary() {
+  local tmp="$1"
   cp -- "$built" "$tmp"
   chmod 755 "$tmp"
   "$tmp" --version >/dev/null
-  mv -f -- "$tmp" "$dest"
-)
-publish_binary "$dir/dist"
-publish_binary "$local_bin"
+}
+tmp_dist="$(mktemp "$dir/dist/.$bin_name.XXXXXXXX")"
+stage_binary "$tmp_dist"
+tmp_local="$(mktemp "$local_bin/.$bin_name.XXXXXXXX")"
+stage_binary "$tmp_local"
+mv -f -- "$tmp_dist" "$dir/dist/$bin_name"
+tmp_dist=""
+mv -f -- "$tmp_local" "$local_bin/$bin_name"
+tmp_local=""
 
 echo "Installed:"
 echo "  $dir/dist/$bin_name"

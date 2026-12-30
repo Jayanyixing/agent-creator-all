@@ -699,3 +699,110 @@ STUB
                 self.assertIn("嵌套重叠", pn.stderr, (order, pn.stderr))
                 self.assertIn("OLD_CLAUDE", (cdst / "SKILL.md").read_text(encoding="utf-8"))
                 self.assertTrue((ndst / "mcp" / "photoshop" / "node_modules" / "pkg" / "index.js").is_file())
+
+            # R27 (OUT-1/2/3/4/5):
+            # 1. Read-only $legacy during legacy migration fails in Phase 1 before mutating client #1.
+            h_ro_leg = real_td / "r27_ro_leg"
+            c1_rl = h_ro_leg / ".codex" / "skills" / "agent-creator-mac"; c1_rl.mkdir(parents=True)
+            (c1_rl / "SKILL.md").write_text("---\nname: agent-creator-mac\n---\nC1_R27\n", encoding="utf-8")
+            c2_rl = h_ro_leg / ".claude" / "skills" / "cad-creator-mac"
+            (c2_rl / "mcp" / "photoshop" / "node_modules" / "pkg").mkdir(parents=True)
+            (c2_rl / "SKILL.md").write_text("---\nname: cad-creator-mac\n---\nC2_LEG\n", encoding="utf-8")
+            c2_rl.chmod(0o555)
+            try:
+                p_rl = subprocess.run(
+                    ["/bin/bash", str(r26_repo / "install.sh"), "--client", "codex", "--client", "claude"],
+                    env={**base_clean, "HOME": str(h_ro_leg), "XDG_STATE_HOME": str(real_td / "r27_st_rl")},
+                    capture_output=True, text=True, timeout=10,
+                )
+                if os.geteuid() != 0:
+                    self.assertNotEqual(p_rl.returncode, 0)
+                    self.assertIn("C1_R27", (c1_rl / "SKILL.md").read_text(encoding="utf-8"))
+            finally:
+                c2_rl.chmod(0o755)
+
+            # 2. Preexisting file or symlink at $legacy/.migration-pending fails in Phase 1 before mutating client #1.
+            for mode in ("file", "symdir"):
+                w_m = real_td / f"r27_leg_pend_{mode}"
+                h_m = w_m / "home"
+                c1_m = h_m / ".codex" / "skills" / "agent-creator-mac"; c1_m.mkdir(parents=True)
+                (c1_m / "SKILL.md").write_text("---\nname: agent-creator-mac\n---\nC1_R27\n", encoding="utf-8")
+                c2_m = h_m / ".claude" / "skills" / "cad-creator-mac"
+                (c2_m / "mcp" / "photoshop" / "node_modules" / "pkg").mkdir(parents=True)
+                (c2_m / "SKILL.md").write_text("---\nname: cad-creator-mac\n---\nC2_LEG\n", encoding="utf-8")
+                if mode == "file":
+                    (c2_m / ".migration-pending").write_text("x\n", encoding="utf-8")
+                else:
+                    dum = w_m / "dummy"; dum.mkdir()
+                    (c2_m / ".migration-pending").symlink_to(dum)
+                p_m = subprocess.run(
+                    ["/bin/bash", str(r26_repo / "install.sh"), "--client", "codex", "--client", "claude"],
+                    env={**base_clean, "HOME": str(h_m), "XDG_STATE_HOME": str(w_m / "st")},
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertNotEqual(p_m.returncode, 0, (mode, p_m.stdout, p_m.stderr))
+                self.assertIn("C1_R27", (c1_m / "SKILL.md").read_text(encoding="utf-8"))
+
+            # 3. Trailing newline on existing directory component (`parent\n/profile`) must be preserved, never redirected.
+            w_tnl = real_td / "r27_trail_nl"
+            cx_real = w_tnl / "parent\n" / "profile"
+            cx_wrong = w_tnl / "parent" / "profile"
+            d_tnl = cx_real / "skills" / "agent-creator-mac"; d_tnl.mkdir(parents=True)
+            (d_tnl / "SKILL.md").write_text("---\nname: agent-creator-mac\n---\nOLD_NL\n", encoding="utf-8")
+            p_tnl = subprocess.run(
+                ["/bin/bash", str(r26_repo / "install.sh"), "--client", "codex"],
+                env={**base_clean, "HOME": str(w_tnl / "home"), "CODEX_HOME": str(cx_real), "XDG_STATE_HOME": str(w_tnl / "st")},
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(p_tnl.returncode, 0, p_tnl.stdout + p_tnl.stderr)
+            self.assertIn("NEW", (d_tnl / "SKILL.md").read_text(encoding="utf-8"))
+            self.assertFalse(cx_wrong.exists())
+
+            # 4. Non-empty .migration-pending: .DS_Store is cleaned cleanly; unexpected file fails in Phase 1 before client #1.
+            h_ds = real_td / "r27_pend_ds"
+            c2_ds = h_ds / ".claude" / "skills" / "agent-creator-mac"; (c2_ds / ".migration-pending").mkdir(parents=True)
+            (c2_ds / "SKILL.md").write_text("---\nname: cad-creator-mac\n---\nC2_DS\n", encoding="utf-8")
+            (c2_ds / ".migration-pending" / ".DS_Store").write_bytes(b"\x00\x00\x00\x01Bud1")
+            p_ds = subprocess.run(
+                ["/bin/bash", str(r26_repo / "install.sh"), "--client", "claude"],
+                env={**base_clean, "HOME": str(h_ds), "XDG_STATE_HOME": str(real_td / "r27_st_ds")},
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(p_ds.returncode, 0, p_ds.stdout + p_ds.stderr)
+            self.assertFalse((c2_ds / ".migration-pending").exists())
+
+            h_ne = real_td / "r27_pend_ne"
+            c1_ne = h_ne / ".codex" / "skills" / "agent-creator-mac"; c1_ne.mkdir(parents=True)
+            (c1_ne / "SKILL.md").write_text("---\nname: agent-creator-mac\n---\nC1_R27\n", encoding="utf-8")
+            c2_ne = h_ne / ".claude" / "skills" / "agent-creator-mac"; (c2_ne / ".migration-pending").mkdir(parents=True)
+            (c2_ne / "SKILL.md").write_text("---\nname: cad-creator-mac\n---\nC2_NE\n", encoding="utf-8")
+            (c2_ne / ".migration-pending" / "keep.txt").write_text("user\n", encoding="utf-8")
+            p_ne = subprocess.run(
+                ["/bin/bash", str(r26_repo / "install.sh"), "--client", "codex", "--client", "claude"],
+                env={**base_clean, "HOME": str(h_ne), "XDG_STATE_HOME": str(real_td / "r27_st_ne")},
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertNotEqual(p_ne.returncode, 0)
+            self.assertIn("C1_R27", (c1_ne / "SKILL.md").read_text(encoding="utf-8"))
+
+            # 5. build_and_install.sh must NOT update <crate>/dist/<bin> when ~/.local/bin/<bin> is a directory.
+            w_bi = real_td / "r27_bi_preflight"
+            bi_crate = w_bi / "crate"; (bi_crate / "dist").mkdir(parents=True)
+            shutil.copy2(ROOT / "skills/agent-creator-mac/rust/ac-tools/build_and_install.sh", bi_crate / "build_and_install.sh")
+            (bi_crate / "Cargo.toml").write_text("[package]\nname='ac-tools'\nversion='1.0.0'\n", encoding="utf-8")
+            (bi_crate / "dist" / "ac-tools").write_text("OLD_DIST", encoding="utf-8")
+            bi_exe = w_bi / "ac-tools"; bi_exe.write_text("#!/bin/sh\necho 'ac-tools 1.0.0'\n", encoding="utf-8"); bi_exe.chmod(0o755)
+            bi_stub = w_bi / "stub"; bi_stub.mkdir()
+            (bi_stub / "cargo").write_text(
+                f"#!/bin/sh\nprintf '{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"ac-tools\",\"kind\":[\"bin\"]}},\"executable\":\"{bi_exe}\"}}\\n'\n",
+                encoding="utf-8",
+            )
+            (bi_stub / "cargo").chmod(0o755)
+            bi_home = w_bi / "bh"; (bi_home / ".local" / "bin" / "ac-tools").mkdir(parents=True)
+            p_bi = subprocess.run(
+                ["/bin/bash", str(bi_crate / "build_and_install.sh")],
+                env={**os.environ, "HOME": str(bi_home), "PATH": f"{bi_stub}:{os.environ['PATH']}"},
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertNotEqual(p_bi.returncode, 0)
+            self.assertEqual((bi_crate / "dist" / "ac-tools").read_text(encoding="utf-8"), "OLD_DIST")

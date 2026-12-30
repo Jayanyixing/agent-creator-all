@@ -1774,3 +1774,67 @@ raise ValueError('drawing failed')
         vp_svg = self.root / "r26_vp_only.svg"
         py_render.render_svg(str(vp_only_dxf), str(vp_svg), layout_name="Layout1")
         self.assertIn("<svg", vp_svg.read_text(encoding="utf-8"))
+
+        # R27 (CAD-1 P0, CAD-2/3/4 P2):
+        # 1. Multi-byte Chinese block name >=13 UTF-8 bytes must never panic cad-dxf-rs summary or preview.
+        cn_blk_dxf = self.root / "r27_cn_block_utf8.dxf"
+        doc_cn = ezdxf.new("R2018", units=4)
+        doc_cn.blocks.new("A一层平面图").add_line((0, 0), (100, 0))
+        doc_cn.modelspace().add_blockref("A一层平面图", (0, 0))
+        doc_cn.saveas(str(cn_blk_dxf))
+        sum_cn = json.loads(subprocess.run([str(CAD_DXF_BIN), "summary", str(cn_blk_dxf)], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(sum_cn["total_entities"], 1, sum_cn)
+        cn_svg = self.root / "r27_cn_block.svg"
+        subprocess.run([str(CAD_DXF_BIN), "preview", str(cn_blk_dxf), str(cn_svg)], capture_output=True, text=True, check=True)
+        self.assertIn("<path ", cn_svg.read_text(encoding="utf-8"))
+
+        # 2. Partial BLOCK_RECORD (omitting *Paper_Space0) & handleless BLOCK_RECORD still pair Sheet2 -> *Paper_Space0.
+        for tag, br_ps0 in (("partial", ""), ("handleless", "0\nBLOCK_RECORD\n2\n*Paper_Space0\n")):
+            p_var = self.root / f"r27_ps0_{tag}.dxf"
+            p_var.write_text(
+                "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n"
+                "0\nBLOCK_RECORD\n5\n1F\n2\n*Model_Space\n340\n20\n"
+                "0\nBLOCK_RECORD\n5\n1B\n2\n*Paper_Space\n340\n21\n"
+                + br_ps0
+                + "0\nENDTAB\n0\nENDSEC\n0\nSECTION\n2\nBLOCKS\n"
+                "0\nBLOCK\n5\n30\n2\n*Paper_Space0\n10\n0\n20\n0\n30\n0\n"
+                "0\nLINE\n5\n201\n8\n0\n10\n0\n20\n0\n11\n80\n21\n0\n"
+                "0\nLINE\n5\n202\n8\n0\n10\n0\n20\n10\n11\n80\n21\n10\n"
+                "0\nENDBLK\n5\n31\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n"
+                "0\nLINE\n5\n100\n330\n1F\n8\n0\n10\n0\n20\n0\n11\n100\n21\n0\n"
+                "0\nLINE\n5\n101\n330\n1B\n67\n1\n8\n0\n10\n0\n20\n0\n11\n50\n21\n50\n"
+                "0\nENDSEC\n0\nSECTION\n2\nOBJECTS\n"
+                "0\nLAYOUT\n5\n20\n100\nAcDbLayout\n1\nModel\n71\n0\n330\n1F\n"
+                "0\nLAYOUT\n5\n21\n100\nAcDbLayout\n1\nLayout1\n71\n1\n330\n1B\n"
+                "0\nLAYOUT\n5\n22\n100\nAcDbLayout\n1\nSheet2\n71\n2\n330\n0\n"
+                "0\nENDSEC\n0\nEOF\n",
+                encoding="utf-8",
+            )
+            s_v = json.loads(subprocess.run([str(CAD_DXF_BIN), "summary", str(p_var)], capture_output=True, text=True, check=True).stdout)
+            self.assertEqual([(l["name"], l["entity_count"]) for l in s_v["layouts"]], [("Layout1", 1), ("Sheet2", 2)], (tag, s_v))
+
+        # 3. Missing OBJECTS section with PaperSpace entities in BLOCK *Paper_Space still exposes Layout1.
+        no_obj_ps = self.root / "r27_no_objects_ps_block.dxf"
+        no_obj_ps.write_text(
+            "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n"
+            "0\nBLOCK_RECORD\n5\n1F\n2\n*Model_Space\n"
+            "0\nBLOCK_RECORD\n5\n1B\n2\n*Paper_Space\n0\nENDTAB\n0\nENDSEC\n"
+            "0\nSECTION\n2\nBLOCKS\n"
+            "0\nBLOCK\n5\n30\n330\n1B\n2\n*Paper_Space\n10\n0\n20\n0\n30\n0\n"
+            "0\nLINE\n5\n201\n8\n0\n10\n0\n20\n0\n11\n80\n21\n0\n"
+            "0\nENDBLK\n5\n31\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n"
+            "0\nLINE\n5\n100\n330\n1F\n8\n0\n10\n0\n20\n0\n11\n100\n21\n0\n"
+            "0\nENDSEC\n0\nEOF\n",
+            encoding="utf-8",
+        )
+        s_nop = json.loads(subprocess.run([str(CAD_DXF_BIN), "summary", str(no_obj_ps)], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual([(l["name"], l["entity_count"]) for l in s_nop["layouts"]], [("Layout1", 1)], s_nop)
+
+        # 4. Python render.py render_svg & render_png reject symlink-to-directory without destroying the symlink.
+        real_dir_27 = self.root / "r27_real_dir"; real_dir_27.mkdir()
+        for ext in ("svg", "png"):
+            sym_d = self.root / f"r27_sym_dir.{ext}"
+            sym_d.symlink_to(real_dir_27)
+            with self.assertRaises(ValueError):
+                py_render.preview(str(cn_blk_dxf), str(sym_d))
+            self.assertTrue(sym_d.is_symlink(), ext)
