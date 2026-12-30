@@ -175,7 +175,8 @@ def validate_pairs(stream, *, handle_updates=None, raw_owners=None, child_owners
             return
         if record_handle is None:
             has_handleless_entity = True
-        elif raw_owners is not None and record_owner is not None:
+        elif raw_owners is not None:
+            # Index source handles even on older records that omit group 330.
             raw_owners[record_handle] = (record_owner, section == "ENTITIES")
         if expect_seqend is not None:
             parent_handle, parent_owner, child_index = record_handle, record_owner, 0
@@ -661,7 +662,9 @@ def run_rules(doc, contract, findings, *, owners=None):
                 finite(expected)
                 if kind == "radius" and expected <= 0:
                     raise ValueError("radius requires a positive expected value")
-            entity = by_handle.get(key)
+            # ezdxf allocates handles for anonymous entities. They count as
+            # geometry, but only a handle declared in the file can identify it.
+            entity = by_handle.get(key) if owners is None or key in owners else None
             if entity is None:
                 findings.append(dict(item, status="failed", reason="Handle not found in model space"))
                 continue
@@ -753,7 +756,7 @@ def run_diff(before, after, policy, findings, *, old_owners=None, new_owners=Non
     # Compare source handles when both records specify one. An absent
     # optional owner may legitimately be filled in on the next export.
     owner_changes = {k for k, (old, _) in (old_owners or {}).items()
-                     if k in (new_owners or {}) and new_owners[k][0] != old}
+                     if old is not None and k in (new_owners or {}) and new_owners[k][0] not in (None, old)}
     old_children, new_children = old_children or {}, new_children or {}
     owner_changes.update(k for k in old_children.keys() | new_children.keys()
                          if old_children.get(k) != new_children.get(k))

@@ -12,9 +12,10 @@ use std::{
 const MAX_RESPONSE: u64 = 64 * 1024 * 1024;
 pub(crate) const VERSION: &str = "1.10.0";
 /// The caller must still validate the tool-specific receipt after a reply.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Dispatch {
-    NotSent,
+    // No request sent, or the bridge explicitly refused it before execution.
+    NotRun,
     Unconfirmed,
     Replied,
 }
@@ -87,7 +88,7 @@ fn candidates(port: u16) -> Vec<String> {
 impl Bridge {
     pub(crate) fn new() -> Self {
         Self {
-            dispatch: Dispatch::NotSent,
+            dispatch: Dispatch::NotRun,
             host: setting("SKETCHUP_MCP_HOST").unwrap_or_else(|| "127.0.0.1".into()),
             port: number("SKETCHUP_MCP_PORT", 9876., 65535.).round() as u16,
             timeout: Duration::from_secs_f64(number("SKETCHUP_MCP_TIMEOUT", 120., 3600.)),
@@ -172,7 +173,7 @@ impl Bridge {
         label: &str,
         token: Option<String>,
     ) -> Result<Value, String> {
-        self.dispatch = Dispatch::NotSent;
+        self.dispatch = Dispatch::NotRun;
         self.seq = self.seq.wrapping_add(1);
         let expires = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -232,17 +233,7 @@ impl Bridge {
         if reply["id"] != self.seq {
             return Err(format!("SketchUp response ID mismatch.{}", hint(label)));
         }
-        if denied(&reply) {
-            self.dispatch = Dispatch::NotSent;
-        } else if (reply["ok"] == true
-            && reply.get("result").is_some()
-            && reply.get("error").is_none())
-            || (reply["ok"] == false
-                && reply["error"].as_str().is_some_and(|e| !e.is_empty())
-                && reply.get("result").is_none())
-        {
-            self.dispatch = Dispatch::Replied;
-        }
+        self.dispatch = dispatch_status(&reply);
         Ok(reply)
     }
 }
@@ -250,10 +241,73 @@ fn denied(reply: &Value) -> bool {
     reply["ok"] == false && reply["code"] == "BAD_TOKEN"
 }
 
+// The bundled Ruby bridge uses ok=false both for pre-dispatch refusals
+// and for failure to serialize a command that already ran. Neither case
+// means a caller can undo a save by writing to the destination.
+fn dispatch_status(reply: &Value) -> Dispatch {
+    if denied(reply) {
+        return Dispatch::NotRun;
+    }
+    if reply["ok"] == true && reply.get("result").is_some() && reply.get("error").is_none() {
+        return Dispatch::Replied;
+    }
+    let Some(error) = reply["error"].as_str() else {
+        return Dispatch::Unconfirmed;
+    };
+    if reply["ok"] != false || reply.get("result").is_some() || error.is_empty() {
+        return Dispatch::Unconfirmed;
+    }
+    if error.starts_with("Command '") && error.contains("' HAS RUN in SketchUp") {
+        return Dispatch::Unconfirmed;
+    }
+    if (error.starts_with("RuntimeError: Command '")
+        && error.contains("' was not run: it waited in SketchUp past its time limit"))
+        || error.starts_with("ArgumentError: SketchUp is still running a deferred run_ruby (")
+        || error.starts_with("ArgumentError: Unsupported command: ")
+        || error.starts_with("ArgumentError: run_ruby is turned off in SketchUp")
+        || error.starts_with("ArgumentError: Unsupported SKP version '")
+        || error == "RuntimeError: Active model changed before save"
+    {
+        return Dispatch::NotRun;
+    }
+    Dispatch::Replied
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::TcpListener;
+    #[test]
+    fn distinguish_preflight_and_post_dispatch_bridge_errors() {
+        for msg in [
+            "ArgumentError: Unsupported command: save_model. Available commands: ping",
+            "RuntimeError: Active model changed before save",
+            "ArgumentError: Unsupported SKP version '2018'. Available: 2020",
+            "RuntimeError: Command 'run_ruby' was not run: it waited in SketchUp past its time limit (the client had given up)",
+        ] {
+            assert_eq!(dispatch_status(&json!({"ok":false, "error":msg})), Dispatch::NotRun);
+        }
+        assert_eq!(
+            dispatch_status(&json!({"ok":false, "code":"BAD_TOKEN"})),
+            Dispatch::NotRun
+        );
+        for reply in [
+            json!({"ok":false, "error":"Command 'run_ruby' HAS RUN in SketchUp but its result could not be sent (JSON::GeneratorError)"}),
+            json!({"ok":false, "error":"failed", "result":{}}),
+            json!({"ok":true}),
+        ] {
+            assert_eq!(dispatch_status(&reply), Dispatch::Unconfirmed);
+        }
+        assert_eq!(
+            dispatch_status(&json!({"ok":false,"error":"IOError: write failed"})),
+            Dispatch::Replied
+        );
+        assert_eq!(
+            dispatch_status(&json!({"ok":true,"result":{"ok":false}})),
+            Dispatch::Replied
+        );
+    }
+
     #[test]
     fn fresh_connections_and_lost_receipt_no_replay() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();

@@ -1487,7 +1487,7 @@ impl McpServer {
             None
         };
         let mut created_dirs = Vec::new();
-        let mut dispatch = Dispatch::NotSent;
+        let mut dispatch = Dispatch::NotRun;
         let mut sent_parent = None;
         let save_result: Result<Value, String> = (|| {
             let resolved_explicit = explicit.map(|_| target.to_string_lossy().into_owned());
@@ -1511,7 +1511,7 @@ impl McpServer {
             if let Some(native) = &mut self.native {
                 // Validation can fail without touching the socket. Never reuse a
                 // preceding ping/model_info's dispatch status in that case.
-                native.bridge.dispatch = Dispatch::NotSent;
+                native.bridge.dispatch = Dispatch::NotRun;
             } else {
                 self.ensure_upstream("tools/call")?;
             }

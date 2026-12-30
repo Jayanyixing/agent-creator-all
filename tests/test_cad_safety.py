@@ -1884,6 +1884,42 @@ raise ValueError('drawing failed')
         self.assertEqual([(l["name"], l["entity_count"]) for l in s_dup["layouts"]], [("Layout1", 1), ("Sheet2", 1)], s_dup)
 
     @unittest.skipUnless(CAD_DXF_BIN, "build cad-dxf-rs")
+    def test_numbered_paperspace_without_layout_objects(self):
+        path = self.root / "paperspace.dxf"
+        drawing = (
+            "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n"
+            "0\nBLOCK_RECORD\n5\n1F\n2\n*Model_Space\n"
+            "0\nBLOCK_RECORD\n5\n1B\n2\n*Paper_Space\n"
+            "0\nBLOCK_RECORD\n2\n*paper_space0\n"
+            "0\nBLOCK_RECORD\n5\n1C\n2\n*Paper_Space0\n"
+            "0\nBLOCK_RECORD\n5\n1D\n2\n*U2\n0\nENDTAB\n0\nENDSEC\n"
+            "0\nSECTION\n2\nBLOCKS\n"
+            "0\nBLOCK\n5\n20\n2\n*Paper_Space1\n10\n0\n20\n0\n"
+            "0\nCIRCLE\n5\n21\n10\n5\n20\n5\n40\n2\n0\nENDBLK\n5\n22\n0\nENDSEC\n"
+            "0\nSECTION\n2\nENTITIES\n"
+            "0\nLINE\n5\n30\n330\n1F\n10\n0\n20\n0\n11\n10\n21\n0\n"
+            "0\nLINE\n5\n31\n330\n 1c \n10\n0\n20\n1\n11\n150\n21\n1\n"
+            "0\nLINE\n5\n32\n330\n1C\n67\n1\n10\n0\n20\n2\n11\n160\n21\n2\n"
+            "0\nLINE\n5\n33\n330\n1D\n10\n0\n20\n3\n11\n170\n21\n3\n"
+        )
+        active_line = "0\nLINE\n5\n34\n67\n1\n10\n0\n20\n4\n11\n30\n21\n4\n"
+        for active in (False, True):
+            with self.subTest(active=active):
+                path.write_text(drawing + (active_line if active else "") + "0\nENDSEC\n0\nEOF\n",
+                                encoding="utf-8")
+                summary = json.loads(subprocess.check_output([str(CAD_DXF_BIN), "summary", str(path)]))
+                self.assertEqual(summary["entity_counts"], {"LINE": 1})
+                self.assertEqual(summary["extents"]["max"], [10, 0])
+                expected = [("Layout1", {"LINE": 1})] if active else []
+                expected.extend([("*Paper_Space0", {"LINE": 2}), ("*Paper_Space1", {"CIRCLE": 1})])
+                self.assertEqual([(l["name"], l["entity_counts"]) for l in summary["layouts"]], expected)
+                for name, count in (("Model", 1), ("*Paper_Space0", 2)):
+                    svg = self.root / f"{name}.svg"
+                    subprocess.run([str(CAD_DXF_BIN), "preview", str(path), str(svg), "--layout", name],
+                                   capture_output=True, check=True)
+                    self.assertEqual(svg.read_text(encoding="utf-8").count("<path "), count)
+
+    @unittest.skipUnless(CAD_DXF_BIN, "build cad-dxf-rs")
     def test_duplicate_block_records_without_layout_objects(self):
         path = self.root / "duplicates.dxf"
         empty = "0\nBLOCK_RECORD\n2\n*paper_space\n0\nBLOCK_RECORD\n2\n*model_space\n"

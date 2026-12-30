@@ -140,6 +140,47 @@ class InstallTest(unittest.TestCase):
         finally:
             os.chflags(runtime, original)
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS file flags")
+    def test_append_only_skills_root_blocks_only_legacy_rename(self):
+        first = self.seed(self.codex, NEW)
+        second = self.seed(self.profile / "skills", OLD)
+        root = second.parent
+        original = root.stat().st_flags
+        args = ("--client", "codex", "--client", "hermes")
+        try:
+            os.chflags(root, original | stat.UF_APPEND)
+            self.install(*args, code=1)
+            for skill in (first, second):
+                self.assertIn("local ", (skill / "SKILL.md").read_text())
+            self.assertFalse((self.home / "state").exists())
+            self.assertFalse((second / ".migration-pending").exists())
+            self.assertFalse((root / NEW).exists())
+        finally:
+            os.chflags(root, original)
+
+        # The rename only needs the parent itself, not its other children.
+        sibling = root / "unrelated"
+        sibling.mkdir()
+        original = sibling.stat().st_flags
+        try:
+            os.chflags(sibling, original | stat.UF_IMMUTABLE)
+            self.install("--client", "hermes")
+            self.assertTrue((root / NEW / "SKILL.md").is_file())
+            self.assertTrue(sibling.stat().st_flags & stat.UF_IMMUTABLE)
+        finally:
+            os.chflags(sibling, original)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS file flags")
+    def test_fresh_install_in_append_only_skills_root(self):
+        self.codex.mkdir(parents=True)
+        original = self.codex.stat().st_flags
+        try:
+            os.chflags(self.codex, original | stat.UF_APPEND)
+            self.install("--client", "codex")
+            self.assertTrue((self.codex / NEW / "SKILL.md").is_file())
+        finally:
+            os.chflags(self.codex, original)
+
     def test_preflights_directory_to_file_with_protected_contents(self):
         first = self.seed(self.codex, NEW)
         for keep in (".DS_Store", "nested/__pycache__/module.pyc", ".migration-pending/note"):

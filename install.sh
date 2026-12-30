@@ -505,6 +505,8 @@ for client in ${requested:-$all_clients}; do
       exit 1
     fi
     if [ "$previous" = "$legacy" ]; then
+      # An append-only skills root permits new entries but not renaming the old one.
+      check_update_flags "$root" -maxdepth 0 || exit 1
       if [ ! -w "$root" ] || [ ! -x "$root" ]; then
         echo "[$client] 迁移所需目录不可写：$root" >&2
         exit 1

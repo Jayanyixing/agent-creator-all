@@ -611,6 +611,21 @@ impl DxfDocument {
         })
     }
 
+    fn layout_block(&self, block_name: &str, br_handle: &str) -> Option<&Block> {
+        (!block_name.is_empty())
+            .then(|| self.find_block(block_name))
+            .flatten()
+            .or_else(|| {
+                (!br_handle.is_empty())
+                    .then(|| {
+                        self.blocks
+                            .values()
+                            .find(|b| b.owner_handle.eq_ignore_ascii_case(br_handle))
+                    })
+                    .flatten()
+            })
+    }
+
     /// Resolve all layouts in the document: returns `(layout_name, block_record_handle, block_name, paper_size)`.
     pub fn resolved_layouts(&self) -> Vec<(String, String, String, Option<[f64; 2]>)> {
         let mut br_by_handle: HashMap<String, &BlockRecord> = HashMap::new();
@@ -618,56 +633,6 @@ impl DxfDocument {
             if !br.handle.is_empty() {
                 br_by_handle.insert(br.handle.to_ascii_uppercase(), br);
             }
-        }
-
-        if self.layouts.is_empty() {
-            // R12 or minimal DXF without OBJECTS/LAYOUT section
-            let model_handle = self
-                .named_block_record_handle("*Model_Space")
-                .unwrap_or_default();
-            let paper_handle = self
-                .named_block_record_handle("*Paper_Space")
-                .unwrap_or_default();
-            let mut out = vec![(
-                "Model".to_string(),
-                model_handle.clone(),
-                "*Model_Space".to_string(),
-                None,
-            )];
-            let has_ps_block = self
-                .find_block("*Paper_Space")
-                .or_else(|| {
-                    (!paper_handle.is_empty())
-                        .then(|| {
-                            self.blocks
-                                .values()
-                                .find(|b| b.owner_handle.eq_ignore_ascii_case(&paper_handle))
-                        })
-                        .flatten()
-                })
-                .is_some_and(|b| !b.entities.is_empty());
-            let has_paperspace = has_ps_block
-                || self.layout_candidates().any(|e| {
-                    if !model_handle.is_empty()
-                        && !e.common.owner_handle.is_empty()
-                        && e.common.owner_handle.eq_ignore_ascii_case(&model_handle)
-                    {
-                        return false;
-                    }
-                    e.common.paperspace
-                        || (!paper_handle.is_empty()
-                            && !e.common.owner_handle.is_empty()
-                            && e.common.owner_handle.eq_ignore_ascii_case(&paper_handle))
-                });
-            if has_paperspace {
-                out.push((
-                    "Layout1".to_string(),
-                    paper_handle,
-                    "*Paper_Space".to_string(),
-                    None,
-                ));
-            }
-            return out;
         }
 
         let mut sorted: Vec<&LayoutObject> = self.layouts.iter().collect();
@@ -746,10 +711,55 @@ impl DxfDocument {
                 unclaimed_ps.push((String::new(), blk.name.clone()));
             }
         }
-        if unclaimed_ps.is_empty() && seen_ps_names.is_empty() {
+        if seen_ps_names.is_empty()
+            || (self.layouts.is_empty() && !seen_ps_names.contains("*PAPER_SPACE"))
+        {
             unclaimed_ps.push((String::new(), "*Paper_Space".to_string()));
         }
         unclaimed_ps.sort_by_key(|(_, name)| paperspace_block_rank(name).unwrap_or((2, u64::MAX)));
+
+        if self.layouts.is_empty() {
+            // R12 or minimal DXF without OBJECTS. A known paper-space owner
+            // identifies its sheet even if group 67 was omitted. Only unknown
+            // owners fall back to the active sheet by flag.
+            let model = self
+                .named_block_record_handle("*Model_Space")
+                .unwrap_or_default();
+            let mut used = std::collections::HashSet::new();
+            for e in self.layout_candidates() {
+                let owner = &e.common.owner_handle;
+                if !model.is_empty() && owner.eq_ignore_ascii_case(&model) {
+                    continue;
+                }
+                if let Some(br) = br_by_handle
+                    .get(&owner.to_ascii_uppercase())
+                    .filter(|br| paperspace_block_rank(&br.name).is_some())
+                {
+                    used.insert(br.name.to_ascii_uppercase());
+                } else if e.common.paperspace {
+                    used.insert("*PAPER_SPACE".to_string());
+                }
+            }
+            let mut out = vec![("Model".to_string(), model, "*Model_Space".to_string(), None)];
+            for (handle, name) in unclaimed_ps {
+                if used.contains(&name.to_ascii_uppercase())
+                    || self
+                        .layout_block(&name, &handle)
+                        .is_some_and(|b| !b.entities.is_empty())
+                {
+                    // Preserve Layout1 for the active sheet. Other tab names
+                    // are unknown, so expose the actual numbered block name.
+                    let label = if name.eq_ignore_ascii_case("*Paper_Space") {
+                        "Layout1".to_string()
+                    } else {
+                        name.clone()
+                    };
+                    out.push((label, handle, name, None));
+                }
+            }
+            return out;
+        }
+
         let mut unclaimed_ps_iter = unclaimed_ps.into_iter();
 
         let mut out = Vec::with_capacity(sorted.len());
@@ -822,15 +832,7 @@ impl DxfDocument {
         let mut seen_handles: HashMap<String, ()> = HashMap::new();
 
         // 1. Entities stored inside `BLOCK *Model_Space` in the BLOCKS section.
-        let model_block = self.find_block("*Model_Space").or_else(|| {
-            (!model_br.is_empty())
-                .then(|| {
-                    self.blocks
-                        .values()
-                        .find(|b| b.owner_handle.eq_ignore_ascii_case(&model_br))
-                })
-                .flatten()
-        });
+        let model_block = self.layout_block("*Model_Space", &model_br);
         if let Some(blk) = model_block {
             for e in &blk.entities {
                 if !e.common.handle.is_empty() {
@@ -886,18 +888,7 @@ impl DxfDocument {
         let mut seen_handles: HashMap<String, ()> = HashMap::new();
 
         // 1. Entities in BLOCKS section belonging to this layout's block (*Paper_Space0, etc.)
-        let block_match = (!block_name.is_empty())
-            .then(|| self.find_block(block_name))
-            .flatten()
-            .or_else(|| {
-                (!br_handle.is_empty())
-                    .then(|| {
-                        self.blocks
-                            .values()
-                            .find(|b| b.owner_handle.eq_ignore_ascii_case(br_handle))
-                    })
-                    .flatten()
-            });
+        let block_match = self.layout_block(block_name, br_handle);
         if let Some(blk) = block_match {
             for e in &blk.entities {
                 if !e.common.handle.is_empty() {

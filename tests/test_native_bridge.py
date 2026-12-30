@@ -684,6 +684,73 @@ class NativeBridgeTest(unittest.TestCase):
                     self.assertTrue(backup.is_absolute())
                     self.assertEqual(backup.read_bytes(), old)
 
+    def test_save_bridge_preflight_refusals_do_not_remove_a_concurrent_sync(self):
+        for case, msg, legacy in [
+            ("busy", "ArgumentError: SketchUp is still running a deferred run_ruby (id 4): "
+             "wait until KhuongDoan::SuMcp.deferred_status shows it done or error.", False),
+            ("expired", "RuntimeError: Command 'save_model' was not run: it waited in SketchUp "
+             "past its time limit (the client had given up)", False),
+            ("disabled", "ArgumentError: run_ruby is turned off in SketchUp "
+             "(Extensions > SU MCP Bridge > Allow Ruby code (run_ruby))", True),
+        ]:
+            for existing in (False, True):
+                with self.subTest(case=case, existing=existing):
+                    target = self.home / f"{case}-{existing}" / "sync.skp"
+                    if existing:
+                        target.parent.mkdir()
+                        target.write_bytes(b"prior")
+                    opts = dict(path=str(target), overwrite=existing)
+                    if legacy:
+                        opts["version"] = "2020"
+
+                    def respond(req):
+                        # A sync client published its own file during the wait.
+                        synced = target.with_suffix(".new")
+                        synced.write_bytes(b"concurrent")
+                        synced.replace(target)
+                        return {"ok": False, "error": msg}
+
+                    results, calls = self.call([("save_model", opts)], respond)
+                    self.assertEqual([q["cmd"] for q in calls], ["run_ruby" if legacy else "save_model"])
+                    self.assertTrue(results[0].get("isError"))
+                    self.assertIn(msg, text(results[0]))
+                    self.assertNotIn("outcome unknown", text(results[0]))
+                    self.assertTrue(target.is_file(), case)
+                    self.assertEqual(target.read_bytes(), b"concurrent")
+                    self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_save_bridge_json_failure_retains_both_versions(self):
+        from test_sketchup_mcp import _make_synthetic_skp
+
+        for legacy in (False, True):
+            for existing in (False, True):
+                with self.subTest(legacy=legacy, existing=existing):
+                    target = self.home / f"result-{legacy}-{existing}" / "output.skp"
+                    if existing:
+                        target.parent.mkdir()
+                        target.write_bytes(b"previous model")
+                    opts = dict(path=str(target), overwrite=existing)
+                    if legacy:
+                        opts["version"] = "2020"
+                    command = "run_ruby" if legacy else "save_model"
+                    model = self.home / "source.skp"
+                    _make_synthetic_skp(model, "20.2.172" if legacy else "26.0.428", include_zip=not legacy)
+
+                    def respond(req):
+                        target.write_bytes(model.read_bytes())
+                        return {"ok": False, "error":
+                                f"Command '{command}' HAS RUN in SketchUp but its result could not be sent "
+                                "(JSON::GeneratorError: bad encoding). Do not run it again; "
+                                "call model_info/selection_info to check."}
+
+                    results, calls = self.call([("save_model", opts)], respond)
+                    self.assertEqual([q["cmd"] for q in calls], [command])
+                    self.error(results[0], "Save outcome unknown")
+                    self.assertEqual(target.read_bytes(), model.read_bytes())
+                    if existing:
+                        backup = Path(text(results[0]).split("Pre-save backup: ")[-1])
+                        self.assertEqual(backup.read_bytes(), b"previous model")
+
     def test_save_preserves_a_redirected_destination(self):
         from test_sketchup_mcp import _make_synthetic_skp
 

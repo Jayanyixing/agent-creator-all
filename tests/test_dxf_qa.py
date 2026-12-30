@@ -55,6 +55,26 @@ class DxfQaTest(unittest.TestCase):
         self.assertEqual(result["status"], status)
         return result
 
+    def test_check_only_looks_up_handles_declared_in_the_drawing(self):
+        # With no HANDSEED, ezdxf assigns 1 to the first handleless LINE on read.
+        head = ("0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1027\n9\n$INSUNITS\n70\n4\n"
+                "0\nENDSEC\n0\nSECTION\n2\nENTITIES\n")
+        lines = ("0\nLINE\n5\n1\n8\n0\n10\n0\n20\n0\n11\n150\n21\n0\n"
+                 "0\nLINE\n5\n 2a \n8\n0\n10\n0\n20\n0\n11\n240\n21\n0\n0\nENDSEC\n0\nEOF\n")
+        self.before.write_text(head + lines, encoding="utf-8")
+        self.after.write_text(head + lines.replace("5\n1\n", "", 1), encoding="utf-8")
+        checks = [{"kind": "count", "type": "LINE", "layer": "0", "expected": 2},
+                  {"kind": "length", "handle": "2A", "expected": 240, "tolerance": 0.01}]
+        for disable in (("0", "1") if AC_NATIVE else ("1",)):
+            with self.subTest(disable=disable), patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                self.rules = {"units": 4, "checks": list(checks)}
+                self.cli("passed", "check", self.after, "--rules", self.rules_file())
+                self.rules["checks"].append({"kind": "length", "handle": "1", "expected": 150, "tolerance": 0.01})
+                rules = self.rules_file()
+                self.cli("passed", "check", self.before, "--rules", rules)
+                report = self.cli("failed", "check", self.after, "--rules", rules)
+                self.assertEqual(report["findings"][-1]["reason"], "Handle not found in model space")
+
     def test_handle_preflight_and_layout_owner_normalization(self):
         doc = ezdxf.new("R2013")
         doc.units = 4
