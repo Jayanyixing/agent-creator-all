@@ -1420,6 +1420,42 @@ if fp.empty?
 end
 FileUtils.mkdir_p(File.dirname(fp)) unless fp.empty?
 ver_low = ver_s.downcase
+warnings = []
+if !ver_s.empty? && !%w[current latest 2021+ versionless zip].include?(ver_low)
+  begin
+    norm_y = ver_s.sub(/\A(?:version_|su|v)(?=\d)/i, '').to_i
+    if norm_y > 0 && norm_y <= 2020
+      scene_hits = []
+      if __m.respond_to?(:pages) && __m.pages && __m.pages.respond_to?(:each)
+        __m.pages.each do |pg|
+          next unless pg.respond_to?(:use_hidden_layers?) && pg.use_hidden_layers?
+          next unless pg.respond_to?(:hidden_layer_folders)
+          hf = pg.hidden_layer_folders
+          scene_hits << __utf8.call(pg.name) if hf && !hf.empty?
+        end
+      end
+      unless scene_hits.empty?
+        warnings << "SketchUp #{norm_y} format does not preserve scene-level hidden tag folders (Tag Folders require SketchUp 2021+); affected scenes (#{scene_hits.length}): #{scene_hits.join(', ')}. Convert folder hiding to per-tag visibility on a copy and verify each scene."
+      end
+      if __m.respond_to?(:layers) && __m.layers && __m.layers.respond_to?(:folders)
+        hidden_f = []
+        walk_f = lambda do |folders|
+          return unless folders && folders.respond_to?(:each)
+          folders.each do |fl|
+            hidden_f << __utf8.call(fl.name) if fl.respond_to?(:visible?) && !fl.visible?
+            walk_f.call(fl.folders) if fl.respond_to?(:folders)
+          end
+        end
+        walk_f.call(__m.layers.folders)
+        unless hidden_f.empty?
+          warnings << "SketchUp #{norm_y} format does not preserve hidden tag folder visibility (Tag Folders require SketchUp 2021+); hidden folders (#{hidden_f.length}): #{hidden_f.join(', ')}. Verify tag visibility after reopening."
+        end
+      end
+    end
+  rescue StandardError
+    # Advisory legacy-format check must never block an otherwise valid save.
+  end
+end
 ok = if ver_s.empty? || %w[current latest 2021+ versionless zip].include?(ver_low)
   fp.empty? ? __m.save : __m.save(fp)
 else
@@ -1441,6 +1477,7 @@ __res = {
   'size_bytes' => File.size(actual),
   'requested_version' => ver_s.empty? ? 'current' : ver_s
 }
+__res['warnings'] = warnings unless warnings.empty?
 "#,
     )
 }

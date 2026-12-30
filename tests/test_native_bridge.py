@@ -153,7 +153,7 @@ class NativeBridgeTest(unittest.TestCase):
     def test_ping_bridge_versions_expiry_and_native_precedence(self):
         upstream = self.home / "old.mjs"
         upstream.write_text("throw Error('must not run')")
-        versions = ["1.9.9", "1.10.0", "1.11.0"]
+        versions = ["1.10.0", "1.10.1", "1.11.0"]
         before = int(time.time() * 1000)
         results, calls = self.call(
             [("ping", {})] * 3,
@@ -167,8 +167,8 @@ class NativeBridgeTest(unittest.TestCase):
             self.assertGreater(q["expires"], before)
             payload = self.ok(result)
             self.assertEqual(payload["bridge"], v)
-            self.assertEqual(payload["mcp_server"], "1.10.0")
-            self.assertEqual(payload["bundled_bridge"], "1.10.0")
+            self.assertEqual(payload["mcp_server"], "1.10.1")
+            self.assertEqual(payload["bundled_bridge"], "1.10.1")
             self.assertIn("sketchup-mcp-rs", payload["engine"])
         self.assertIn("older", self.ok(results[0])["warning"])
         self.assertNotIn("warning", self.ok(results[1]))

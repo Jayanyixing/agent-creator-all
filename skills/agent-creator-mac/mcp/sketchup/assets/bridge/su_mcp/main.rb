@@ -23,7 +23,7 @@ end
 
 module KhuongDoan
   module SuMcp
-    VERSION      = '1.10.0'.freeze
+    VERSION      = '1.10.1'.freeze
     HOST         = '127.0.0.1'.freeze
     DEFAULT_PORT = 9876
     IN_TO_MM     = 25.4

@@ -513,9 +513,11 @@ impl Drawings {
                 } else {
                     "raw comparison canvas"
                 };
-                canvas.text(
+                canvas.banner_text(
                     6,
-                    6,
+                    0,
+                    w.saturating_sub(12),
+                    24,
                     &format!("Magenta: reference | cyan: candidate | {mode}"),
                     [255; 3],
                 );
@@ -540,14 +542,30 @@ impl Drawings {
                             }
                         }
                     });
-                canvas.text(8, 6, "REFERENCE | unannotated", [255; 3]);
-                canvas.text(
+                canvas.banner_text(
+                    8,
+                    0,
+                    w.saturating_sub(12),
+                    24,
+                    "REFERENCE | unannotated",
+                    [255; 3],
+                );
+                canvas.banner_text(
                     w + 16,
-                    6,
+                    0,
+                    w.saturating_sub(12),
+                    24,
                     "CANDIDATE | unannotated, raw comparison canvas",
                     [255; 3],
                 );
-                canvas.text(8,h+29,"See overlay.png for annotations and report.json for measurements and transform details.",[255;3]);
+                canvas.banner_text(
+                    8,
+                    h + 24,
+                    stride.saturating_sub(16),
+                    24,
+                    "See overlay.png for annotations and report.json for measurements and transform details.",
+                    [255; 3],
+                );
                 save_rgb(&out.join(NAMES[2]), canvas.size, &canvas.bytes)
             },
         );
@@ -589,18 +607,109 @@ impl Canvas {
         if x >= w || y >= h || label.is_empty() {
             return;
         }
-        let width = (w - x).min(label.len().saturating_mul(18)).min(16384);
-        let height = (h - y).min(16);
+        self.text_scaled(x, y, w - x, (h - y).min(16), label, 12.0, color);
+    }
+    fn banner_text(
+        &mut self,
+        x: usize,
+        bar_y: usize,
+        max_w: usize,
+        bar_h: usize,
+        label: &str,
+        color: [u8; 3],
+    ) {
+        let [w, h] = self.size;
+        let avail_w = max_w.min(w.saturating_sub(x));
+        let avail_h = bar_h.min(h.saturating_sub(bar_y));
+        if avail_w == 0 || avail_h == 0 || label.is_empty() {
+            return;
+        }
+        let base_w = measure_text(label, 12.0);
+        if base_w <= avail_w as f32 || base_w <= 0.0 {
+            let y = bar_y + avail_h.saturating_sub(14) / 2 + 1;
+            self.text_scaled(
+                x,
+                y,
+                avail_w,
+                avail_h.saturating_sub(y - bar_y),
+                label,
+                12.0,
+                color,
+            );
+            return;
+        }
+        if avail_h >= 20 {
+            if let Some((line1, line2)) = split_two_lines(label) {
+                let w1 = measure_text(line1, 10.0);
+                let w2 = measure_text(line2, 10.0);
+                let widest = w1.max(w2);
+                if widest > 0.0 {
+                    let font_px = if widest <= avail_w as f32 {
+                        10.0
+                    } else {
+                        (10.0 * avail_w as f32 / widest).clamp(5.0, 10.0)
+                    };
+                    let row_h = (avail_h / 2).max(1);
+                    self.text_scaled(x, bar_y + 1, avail_w, row_h, line1, font_px, color);
+                    self.text_scaled(
+                        x,
+                        bar_y + row_h,
+                        avail_w,
+                        avail_h.saturating_sub(row_h),
+                        line2,
+                        font_px,
+                        color,
+                    );
+                    return;
+                }
+            }
+        }
+        let font_px = (12.0 * avail_w as f32 / base_w).clamp(5.0, 12.0);
+        let box_h = (font_px.ceil() as usize + 4).min(avail_h);
+        let y = bar_y + avail_h.saturating_sub(box_h) / 2;
+        self.text_scaled(
+            x,
+            y,
+            avail_w,
+            avail_h.saturating_sub(y - bar_y),
+            label,
+            font_px,
+            color,
+        );
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn text_scaled(
+        &mut self,
+        x: usize,
+        y: usize,
+        max_w: usize,
+        max_h: usize,
+        label: &str,
+        font_px: f32,
+        color: [u8; 3],
+    ) {
+        let [w, h] = self.size;
+        if x >= w || y >= h || max_w == 0 || max_h == 0 || label.is_empty() {
+            return;
+        }
+        let width = (w - x)
+            .min(max_w)
+            .min(label.len().saturating_mul(18).max(1))
+            .min(16384);
+        let height = (h - y).min(max_h);
         let Some(mut tile) = tiny_skia::Pixmap::new(width as u32, height as u32) else {
             return;
         };
+        let baseline = (font_px * 0.92)
+            .min(height.saturating_sub(1) as f32)
+            .max(1.0);
         let mut pen = 0.;
         let mut builder = Glyph(tiny_skia::PathBuilder::new());
         for c in label.chars() {
             let Some((face, gid)) = font(c) else {
                 continue;
             };
-            let scale = 12. / face.units_per_em() as f32;
+            let scale = font_px / face.units_per_em() as f32;
             if face.outline_glyph(gid, &mut builder).is_some() {
                 let path =
                     std::mem::replace(&mut builder.0, tiny_skia::PathBuilder::new()).finish();
@@ -611,7 +720,7 @@ impl Canvas {
                         &path,
                         &paint,
                         tiny_skia::FillRule::Winding,
-                        tiny_skia::Transform::from_row(scale, 0., 0., -scale, pen, 11.),
+                        tiny_skia::Transform::from_row(scale, 0., 0., -scale, pen, baseline),
                         None,
                     );
                 }
@@ -628,6 +737,52 @@ impl Canvas {
             }
         }
     }
+}
+
+fn measure_text(label: &str, font_px: f32) -> f32 {
+    let mut pen = 0.0f32;
+    for c in label.chars() {
+        if let Some((face, gid)) = font(c) {
+            let scale = font_px / face.units_per_em() as f32;
+            pen += face.glyph_hor_advance(gid).unwrap_or(0) as f32 * scale;
+        }
+    }
+    pen
+}
+
+fn split_two_lines(label: &str) -> Option<(&str, &str)> {
+    fn consider<'a>(
+        best: &mut Option<(f32, &'a str, &'a str)>,
+        left: &'a str,
+        right: &'a str,
+        bonus: f32,
+    ) {
+        let l = left.trim();
+        let r = right.trim();
+        if l.is_empty() || r.is_empty() {
+            return;
+        }
+        let wl = measure_text(l, 10.0);
+        let wr = measure_text(r, 10.0);
+        let score = wl.max(wr) + (wl - wr).abs() * 0.15 - bonus;
+        if best.is_none_or(|(b, _, _)| score < b) {
+            *best = Some((score, l, r));
+        }
+    }
+    let total = measure_text(label, 10.0);
+    let mut best: Option<(f32, &str, &str)> = None;
+    let mut pos = 0usize;
+    while let Some(rel) = label[pos..].find(" | ") {
+        let idx = pos + rel;
+        consider(&mut best, &label[..idx], &label[idx + 3..], total * 0.08);
+        pos = idx + 3;
+    }
+    for (idx, ch) in label.char_indices() {
+        if ch == ' ' {
+            consider(&mut best, &label[..idx], &label[idx + 1..], 0.0);
+        }
+    }
+    best.map(|(_, l, r)| (l, r))
 }
 
 struct Glyph(tiny_skia::PathBuilder);
@@ -734,6 +889,48 @@ mod tests {
             let neg = affine_axis(1, 1e-20, 1e20, linear);
             assert!(pos.iter().all(|x| *x > MAX_SIDE as i64));
             assert!(neg[0] < 0);
+        }
+    }
+
+    #[test]
+    fn narrow_banner_wraps_without_right_edge_clipping() {
+        let label = "Magenta: reference | cyan: candidate | raw comparison canvas";
+        let (l1, l2) = split_two_lines(label).expect("should split banner into two lines");
+        assert_eq!(l1, "Magenta: reference | cyan: candidate");
+        assert_eq!(l2, "raw comparison canvas");
+
+        let mut narrow = Canvas::new([240, 48]);
+        narrow.banner_text(6, 0, 228, 24, label, [255; 3]);
+        // Text stays inside top 24px bar and leaves right margin unclipped.
+        let mut lit_top = 0usize;
+        let mut lit_bottom = 0usize;
+        let mut max_lit_x = 0usize;
+        for y in 0..24 {
+            for x in 0..240 {
+                let i = (y * 240 + x) * 3;
+                if narrow.bytes[i] > 40 {
+                    if y < 12 {
+                        lit_top += 1;
+                    } else {
+                        lit_bottom += 1;
+                    }
+                    max_lit_x = max_lit_x.max(x);
+                }
+            }
+        }
+        assert!(
+            lit_top > 20 && lit_bottom > 20,
+            "expected two rendered lines in narrow banner"
+        );
+        assert!(
+            max_lit_x < 234,
+            "narrow banner clipped right margin: max_lit_x={max_lit_x}"
+        );
+        for y in 24..48 {
+            for x in 0..240 {
+                let i = (y * 240 + x) * 3;
+                assert_eq!(&narrow.bytes[i..i + 3], &[25, 29, 33]);
+            }
         }
     }
 

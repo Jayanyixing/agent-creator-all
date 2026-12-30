@@ -146,6 +146,7 @@ pub fn parse_version_spec(raw: &str) -> Result<SkpVersionSpec, String> {
 }
 
 /// Unified `SUModelVersion` C enum resolver backed by [`parse_version_spec`].
+#[cfg(test)]
 pub fn parse_model_version(s: &str) -> Result<c_int, String> {
     parse_version_spec(s).map(SkpVersionSpec::to_c_enum)
 }

@@ -1,4 +1,4 @@
-//! SU MCP Bridge 1.10.0: one JSON request per connection, serialized on the
+//! SU MCP Bridge 1.10.1: one JSON request per connection, serialized on the
 //! stdio thread. A lost reply must never replay an operation.
 use serde_json::{json, Value};
 use std::{
@@ -10,7 +10,7 @@ use std::{
 };
 
 const MAX_RESPONSE: u64 = 64 * 1024 * 1024;
-pub(crate) const VERSION: &str = "1.10.0";
+pub(crate) const VERSION: &str = "1.10.1";
 /// The caller must still validate the tool-specific receipt after a reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Dispatch {

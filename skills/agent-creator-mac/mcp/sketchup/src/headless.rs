@@ -22,12 +22,12 @@ use unicode_normalization::UnicodeNormalization;
 use zip::ZipArchive;
 
 use crate::ffi::{
-    parse_model_version, su_error_name, su_material_type_name, su_units_name, CacheLoadError,
-    CacheLookup, FileIdentity, SUBoundingBox3D, SUCameraRef, SUColor, SUComponentDefinitionRef,
-    SUComponentInstanceRef, SUDrawingElementRef, SUEdgeRef, SUEntitiesRef, SUEntityRef, SUFaceRef,
-    SUGroupRef, SULayerFolderRef, SULayerRef, SUMaterialRef, SUMeshHelperRef, SUModelRef,
-    SUModelStatistics, SUPlane3D, SUPoint3D, SUSceneRef, SUSectionPlaneRef, SUShadowInfoRef,
-    SUTextureRef, SUTextureWriterRef, SUTransformation, SUTypedValueRef, SUVector3D, SketchUpApi,
+    su_error_name, su_material_type_name, su_units_name, CacheLoadError, CacheLookup, FileIdentity,
+    SUBoundingBox3D, SUCameraRef, SUColor, SUComponentDefinitionRef, SUComponentInstanceRef,
+    SUDrawingElementRef, SUEdgeRef, SUEntitiesRef, SUEntityRef, SUFaceRef, SUGroupRef,
+    SULayerFolderRef, SULayerRef, SUMaterialRef, SUMeshHelperRef, SUModelRef, SUModelStatistics,
+    SUPlane3D, SUPoint3D, SUSceneRef, SUSectionPlaneRef, SUShadowInfoRef, SUTextureRef,
+    SUTextureWriterRef, SUTransformation, SUTypedValueRef, SUVector3D, SketchUpApi,
     SuMeshHelperGuard, SuTextureWriterGuard, SuTypedValueGuard, SU_ERROR_NONE,
 };
 use crate::version::check_expected_version;
@@ -5048,7 +5048,8 @@ pub fn headless_save_version(
             ));
         }
     }
-    let ver_enum = parse_model_version(version)?;
+    let ver_spec = crate::version::parse_version_spec(version)?;
+    let ver_enum = ver_spec.to_c_enum();
 
     let api = SketchUpApi::global()?;
     let guard = api.open_model(path)?;
@@ -5059,6 +5060,7 @@ pub fn headless_save_version(
     let mut operations = Map::new();
     let mut executed_ops: Vec<&'static str> = Vec::new();
     let mut skipped_ops: Vec<Value> = Vec::new();
+    let warnings: Vec<String>;
     let api_ver = format!("{}.{}", api.api_major, api.api_minor);
 
     unsafe {
@@ -5184,6 +5186,10 @@ pub fn headless_save_version(
             }
         }
 
+        // Warn when saving to a pre-2021 legacy format if tag-folder visibility
+        // is used by scenes or currently hidden folders (Tag Folders were added in 2021).
+        warnings = legacy_tag_folder_warnings(api, model, ver_spec);
+
         // Write to staging first, verify header & version match, then publish atomically.
         let staging =
             TempDir::new().map_err(|e| format!("Failed to create save staging dir: {e}"))?;
@@ -5232,6 +5238,100 @@ pub fn headless_save_version(
         "operations": Value::Object(operations),
         "skipped_operations": skipped_ops,
         "purged_layers": purged_layers,
-        "purged_layer_folders": purged_layer_folders
+        "purged_layer_folders": purged_layer_folders,
+        "warnings": warnings
     }))
+}
+
+fn legacy_tag_folder_warnings(
+    api: &SketchUpApi,
+    model: SUModelRef,
+    ver_spec: crate::version::SkpVersionSpec,
+) -> Vec<String> {
+    let crate::version::SkpVersionSpec::LegacyYear { year, .. } = ver_spec else {
+        return Vec::new();
+    };
+    let mut warnings = Vec::new();
+    unsafe {
+        let mut scene_names: Vec<String> = Vec::new();
+        if let Some(f_num) = api.SUSceneGetNumLayerFolders {
+            let mut n_scenes: usize = 0;
+            if (api.SUModelGetNumScenes)(model, &mut n_scenes) == SU_ERROR_NONE && n_scenes > 0 {
+                let mut scenes = vec![SUSceneRef::null(); n_scenes];
+                let mut got: usize = 0;
+                if (api.SUModelGetScenes)(model, n_scenes, scenes.as_mut_ptr(), &mut got)
+                    == SU_ERROR_NONE
+                {
+                    for sc in &scenes[..got] {
+                        if !sc.is_valid() {
+                            continue;
+                        }
+                        let mut use_hl = false;
+                        let _ = (api.SUSceneGetUseHiddenLayers)(*sc, &mut use_hl);
+                        if !use_hl {
+                            continue;
+                        }
+                        let mut n_sf: usize = 0;
+                        if f_num(*sc, &mut n_sf) == SU_ERROR_NONE && n_sf > 0 {
+                            let name = api.read_su_string(|s| (api.SUSceneGetName)(*sc, s));
+                            scene_names.push(if name.is_empty() {
+                                "(unnamed)".to_string()
+                            } else {
+                                name
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if !scene_names.is_empty() {
+            warnings.push(format!(
+                "SketchUp {year} format does not preserve scene-level hidden tag folders (Tag Folders require SketchUp 2021+); affected scenes ({}): {}. Convert folder hiding to per-tag visibility on a copy and verify each scene.",
+                scene_names.len(),
+                scene_names.join(", ")
+            ));
+        }
+
+        let mut hidden_folders: Vec<String> = Vec::new();
+        let mut seen_folders: HashSet<*mut c_void> = HashSet::new();
+        for layer in get_model_layers(api, model) {
+            if !layer.is_valid() {
+                continue;
+            }
+            let mut folder = SULayerFolderRef::null();
+            if (api.SULayerGetParentLayerFolder)(layer, &mut folder) != SU_ERROR_NONE {
+                continue;
+            }
+            let mut depth = 0usize;
+            while folder.is_valid() && depth < 64 {
+                if seen_folders.insert(folder.ptr) {
+                    let mut visible = true;
+                    if (api.SULayerFolderGetVisibility)(folder, &mut visible) == SU_ERROR_NONE
+                        && !visible
+                    {
+                        let name = api.read_su_string(|s| (api.SULayerFolderGetName)(folder, s));
+                        hidden_folders.push(if name.is_empty() {
+                            "(unnamed)".to_string()
+                        } else {
+                            name
+                        });
+                    }
+                }
+                let mut parent = SULayerFolderRef::null();
+                if (api.SULayerFolderGetParentLayerFolder)(folder, &mut parent) != SU_ERROR_NONE {
+                    break;
+                }
+                folder = parent;
+                depth += 1;
+            }
+        }
+        if !hidden_folders.is_empty() {
+            warnings.push(format!(
+                "SketchUp {year} format does not preserve hidden tag folder visibility (Tag Folders require SketchUp 2021+); hidden folders ({}): {}. Verify tag visibility after reopening.",
+                hidden_folders.len(),
+                hidden_folders.join(", ")
+            ));
+        }
+    }
+    warnings
 }

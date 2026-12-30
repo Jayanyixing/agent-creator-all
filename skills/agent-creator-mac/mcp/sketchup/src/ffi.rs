@@ -231,6 +231,7 @@ pub fn su_material_type_name(code: c_int) -> &'static str {
 
 /// Verified empirically against SketchUp 2026 `SketchUpAPI.framework`:
 /// SU2018=11, SU2019=12, SU2020=13, SU2021=14 (= SUModelVersion_Current).
+#[cfg(test)]
 pub use crate::version::parse_model_version;
 
 // ---- Opaque Handle Refs (C `struct { void *ptr; }`) ----

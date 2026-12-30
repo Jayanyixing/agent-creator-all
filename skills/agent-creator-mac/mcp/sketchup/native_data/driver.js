@@ -1,6 +1,6 @@
 // Pure calculation adapter. The host supplies only JSON; this context has
 // no Node, browser, filesystem, process, or socket bindings.
-const VERSION = "1.10.0";
+const VERSION = "1.10.1";
 const SketchUpError = Error;
 const text = value => value;
 let previousCSV, previewImage, filesToWrite, nextStep, resume;

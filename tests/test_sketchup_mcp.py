@@ -1093,11 +1093,16 @@ class SketchUpRustMCPTest(unittest.TestCase):
             self.assertEqual(far["returned"], 0)
             self.assertEqual(hit["returned"], 1)
 
-            # P2-7 + P1-4: save_version verifies 2020 header and explicitly reports skipped purge_unused_materials on API 14.0
+            # P2-7 + P1-4: save_version verifies 2020 header, warns about legacy Tag Folder loss,
+            # and explicitly reports skipped purge_unused_materials on API 14.0
             sv = json.loads(by_id[10]["result"]["content"][0]["text"])
             self.assertTrue(sv["ok"])
             self.assertTrue(sv["version_verified"])
             self.assertTrue(sv["skp_header_version"].startswith("20."))
+            self.assertTrue(
+                any("ShowTagHideFolder" in w and "2020" in w for w in sv.get("warnings", [])),
+                sv,
+            )
             if sv["api_version"] == "14.0":
                 self.assertEqual(sv["operations"]["purge_unused_materials"]["status"], "skipped")
                 self.assertTrue(any(s["operation"] == "purge_unused_materials" for s in sv["skipped_operations"]))
@@ -1192,6 +1197,13 @@ class SketchUpRustMCPTest(unittest.TestCase):
                 payload = json.loads(alias_resps[i]["result"]["content"][0]["text"])
                 self.assertTrue(payload["ok"] and payload["version_verified"], payload)
                 self.assertTrue((root / fname).is_file())
+                if ver_alias == "v2020":
+                    self.assertTrue(
+                        any("ShowTagHideFolder" in w for w in payload.get("warnings", [])),
+                        payload,
+                    )
+                else:
+                    self.assertEqual(payload.get("warnings"), [], payload)
 
     @unittest.skipUnless(NODE, "requires a simulated Node.js desktop upstream")
     def test_upstream_rpc_codes_and_transport_errors(self):
