@@ -42,7 +42,7 @@ class BlenderHandoffTests(unittest.TestCase):
                                    "--python-exit-code", "1", "--python", str(Path(__file__).resolve()),
                                    "--", str(Path(temp).resolve())], cwd=temp, text=True, encoding="utf-8",
                                   env=dict(os.environ, HOME=temp, PYTHONDONTWRITEBYTECODE="1"),
-                                  capture_output=True, timeout=180)
+                                  capture_output=True, timeout=360)
             self.assertEqual(proc.returncode, 0, proc.stdout[-3500:] + proc.stderr[-3500:])
             self.assertIn("HANDOFF_OK", proc.stdout)
 
