@@ -6,8 +6,12 @@ set -euo pipefail
 unset CDPATH
 
 export PATH="$HOME/.cargo/bin:$PATH"
-script_dir="$(dirname -- "$0")"
-dir="$(cd -- "$script_dir" >/dev/null && pwd -P)"
+nl='
+'
+script_dir="$(dirname -- "$0"; printf x)"
+script_dir="${script_dir%${nl}x}"
+dir="$(cd -- "$script_dir" >/dev/null && pwd -P && printf x)"
+dir="${dir%${nl}x}"
 bin_name="photoshop-mcp-rs"
 
 if ! command -v cargo >/dev/null 2>&1; then
@@ -38,7 +42,8 @@ done <<< "$events"
 [ -f "$built" ] && [ -x "$built" ] || { echo "Cargo did not produce an executable for $bin_name" >&2; exit 1; }
 
 mkdir -p -- "$dir/dist" "$HOME/.local/bin"
-local_bin="$(cd -- "$HOME/.local/bin" >/dev/null && pwd -P)"
+local_bin="$(cd -- "$HOME/.local/bin" >/dev/null && pwd -P && printf x)"
+local_bin="${local_bin%${nl}x}"
 # Preflight and stage BOTH destinations before publishing either so partial failure never desyncs them.
 for dest_dir in "$dir/dist" "$local_bin"; do
   dest="$dest_dir/$bin_name"

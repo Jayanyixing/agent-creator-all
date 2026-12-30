@@ -796,7 +796,11 @@ impl McpServer {
             let res = native
                 .request(method, params)
                 .map_err(|(code, message)| UpstreamErr::Rpc { code, message });
-            if res.is_err() {
+            if res.is_err()
+                || res
+                    .as_ref()
+                    .is_ok_and(|v| v.get("isError").and_then(|b| b.as_bool()) == Some(true))
+            {
                 self.upstream_sketchup_year = None;
             }
             return res;
@@ -1413,20 +1417,18 @@ impl McpServer {
             );
         }
         // SketchUp 2021+ is versionless and Desktop save_model only writes the
-        // running SketchUp application's own build year. Reject mismatched
-        // 2022+ targets BEFORE creating directories or overwriting files.
-        // Re-probe via ping whenever the cached year is absent or disagrees,
-        // so switching SketchUp versions during a session never sticks stale.
+        // running SketchUp application's own build year. Always probe the live
+        // running SketchUp version via ping before creating directories or
+        // overwriting files, so switching SketchUp versions mid-session (in
+        // either direction) never bypasses the pre-write version check.
         if let Some(SkpVersionSpec::VersionlessYear { year: want_year }) = spec {
-            if self.upstream_sketchup_year != Some(want_year) {
-                self.upstream_sketchup_year = None;
-                let ping_res = self.handle_ping(json!({}))?;
-                if ping_res.get("isError").and_then(|v| v.as_bool()) == Some(true) {
-                    return Err(format!(
-                        "Cannot verify running SketchUp version before saving as {want_year}: {}",
-                        extract_tool_text(&ping_res)
-                    ));
-                }
+            self.upstream_sketchup_year = None;
+            let ping_res = self.handle_ping(json!({}))?;
+            if ping_res.get("isError").and_then(|v| v.as_bool()) == Some(true) {
+                return Err(format!(
+                    "Cannot verify running SketchUp version before saving as {want_year}: {}",
+                    extract_tool_text(&ping_res)
+                ));
             }
             if let Some(running_year) = self.upstream_sketchup_year {
                 if running_year != want_year {

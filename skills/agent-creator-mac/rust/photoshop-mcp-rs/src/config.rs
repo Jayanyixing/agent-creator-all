@@ -1,14 +1,25 @@
 //! Runtime configuration and binary/upstream discovery for `photoshop-mcp-rs`.
 
 use std::env;
-use std::os::unix::fs::PermissionsExt;
+use std::ffi::{c_char, c_int, CString};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-fn is_executable_file(path: &Path) -> bool {
-    path.metadata()
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-        .unwrap_or(false)
+extern "C" {
+    fn access(path: *const c_char, amode: c_int) -> c_int;
+}
+
+const X_OK: c_int = 1;
+
+pub(crate) fn is_executable_file(path: &Path) -> bool {
+    if !path.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return false;
+    }
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe { access(c_path.as_ptr(), X_OK) == 0 }
 }
 
 fn expand_tilde(raw: &str) -> PathBuf {

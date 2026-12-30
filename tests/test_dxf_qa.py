@@ -877,6 +877,42 @@ class NativeDxfQaTest(unittest.TestCase):
                 self.cli("passed", "check", pad_h_dxf, "--rules", pad_h_rules)
                 self.cli("passed", "diff", pad_h_dxf, pad_h_dxf, "--policy", empty_pol)
 
+        # R28 (CAD-3 & CAD-4 P2): Full Rust/Python handle validation & diff normalization parity.
+        r28_hdr = (
+            "  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1027\n  9\n$INSUNITS\n 70\n4\n"
+            "  9\n$FINGERPRINTGUID\n  2\n{11111111-1111-1111-1111-111111111111}\n  0\nENDSEC\n"
+        )
+        r28_cnt = self.root / "r28_cnt.json"
+        r28_cnt.write_text(json.dumps({"units": 4, "checks": [{"kind": "count", "type": "LINE", "layer": "0", "expected": 1}]}), encoding="utf-8")
+        r28_3c = self.root / "r28_3c.json"
+        r28_3c.write_text(json.dumps({"units": 4, "checks": [{"kind": "length", "handle": "3C", "expected": 3000, "tolerance": 0.1}]}), encoding="utf-8")
+        for tag, body, rpath in (
+            ("pad0", "  0\nSECTION\n  2\nENTITIES\n  0\nLINE\n  5\n 0 \n100\nAcDbEntity\n  8\n0\n100\nAcDbLine\n 10\n0\n 20\n0\n 11\n3000\n 21\n0\n  0\nENDSEC\n  0\nEOF\n", null_h_rules),
+            ("000", "  0\nSECTION\n  2\nENTITIES\n  0\nLINE\n  5\n000\n100\nAcDbEntity\n  8\n0\n100\nAcDbLine\n 10\n0\n 20\n0\n 11\n3000\n 21\n0\n  0\nENDSEC\n  0\nEOF\n", r28_cnt),
+            ("vtx0", "  0\nSECTION\n  2\nENTITIES\n  0\nLINE\n  5\n3C\n  8\n0\n 10\n0\n 20\n0\n 11\n3000\n 21\n0\n  0\nPOLYLINE\n  5\n40\n  8\n0\n 66\n1\n  0\nVERTEX\n  5\n0\n  8\n0\n 10\n0\n 20\n0\n  0\nSEQEND\n  5\n42\n  0\nENDSEC\n  0\nEOF\n", r28_3c),
+            ("lay0", "  0\nSECTION\n  2\nTABLES\n  0\nTABLE\n  2\nLAYER\n  0\nLAYER\n  5\n0\n  2\n0\n 70\n0\n 62\n7\n  6\nContinuous\n  0\nENDTAB\n  0\nENDSEC\n  0\nSECTION\n  2\nENTITIES\n  0\nLINE\n  5\n3C\n  8\n0\n 10\n0\n 20\n0\n 11\n3000\n 21\n0\n  0\nENDSEC\n  0\nEOF\n", r28_3c),
+            ("xyz", "  0\nSECTION\n  2\nENTITIES\n  0\nLINE\n  5\nXYZ\n100\nAcDbEntity\n  8\n0\n100\nAcDbLine\n 10\n0\n 20\n0\n 11\n3000\n 21\n0\n  0\nENDSEC\n  0\nEOF\n", r28_cnt),
+        ):
+            fp = self.root / f"r28_{tag}.dxf"
+            fp.write_text(r28_hdr + body, encoding="utf-8")
+            for disable in ("0", "1"):
+                with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                    self.cli("pending", "check", fp, "--rules", rpath)
+
+        d_lc = self.root / "r28_diff_lc.dxf"
+        d_uc = self.root / "r28_diff_uc.dxf"
+        d_sp = self.root / "r28_diff_sp.dxf"
+        d_nh = self.root / "r28_diff_nh.dxf"
+        d_lc.write_text(r28_hdr + "  0\nSECTION\n  2\nENTITIES\n  0\nLINE\n  5\n3c\n100\nAcDbEntity\n  8\n0\n100\nAcDbLine\n 10\n0\n 20\n0\n 11\n3000\n 21\n0\n  0\nENDSEC\n  0\nEOF\n", encoding="utf-8")
+        d_uc.write_text(r28_hdr + "  0\nSECTION\n  2\nENTITIES\n  0\nLINE\n  5\n3C\n100\nAcDbEntity\n  8\n0\n100\nAcDbLine\n 10\n0\n 20\n0\n 11\n3000\n 21\n0\n  0\nENDSEC\n  0\nEOF\n", encoding="utf-8")
+        d_sp.write_text(r28_hdr + "  0\nSECTION\n  2\nENTITIES\n  0\nLINE\n  5\n 3C \n100\nAcDbEntity\n  8\n0\n100\nAcDbLine\n 10\n0\n 20\n0\n 11\n3000\n 21\n0\n  0\nENDSEC\n  0\nEOF\n", encoding="utf-8")
+        d_nh.write_text(r28_hdr + "  0\nSECTION\n  2\nENTITIES\n  0\nLINE\n100\nAcDbEntity\n  8\n0\n100\nAcDbLine\n 10\n0\n 20\n0\n 11\n3000\n 21\n0\n  0\nENDSEC\n  0\nEOF\n", encoding="utf-8")
+        for disable in ("0", "1"):
+            with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                self.cli("passed", "diff", d_lc, d_uc, "--policy", empty_pol)
+                self.cli("passed", "diff", d_sp, d_uc, "--policy", empty_pol)
+                self.cli("pending", "diff", d_nh, d_nh, "--policy", empty_pol)
+
         for disable in ("0", "1"):
             with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
                 self.cli("pending", "check", f"{gb_dxf}/", "--rules", gb_rules)

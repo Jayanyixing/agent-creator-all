@@ -687,16 +687,21 @@ impl DxfDocument {
             .collect();
 
         let mut unclaimed_ps: Vec<(String, String)> = Vec::new();
-        for br in &self.block_records {
-            if paperspace_block_rank(&br.name).is_none() {
-                continue;
-            }
-            if !br.handle.is_empty() && claimed.contains(&br.handle.to_ascii_uppercase()) {
-                continue;
-            }
-            let upper = br.name.to_ascii_uppercase();
-            if seen_ps_names.insert(upper) {
-                unclaimed_ps.push((br.handle.clone(), br.name.clone()));
+        for require_handle in [true, false] {
+            for br in &self.block_records {
+                if br.handle.is_empty() == require_handle {
+                    continue;
+                }
+                if paperspace_block_rank(&br.name).is_none() {
+                    continue;
+                }
+                if !br.handle.is_empty() && claimed.contains(&br.handle.to_ascii_uppercase()) {
+                    continue;
+                }
+                let upper = br.name.to_ascii_uppercase();
+                if seen_ps_names.insert(upper) {
+                    unclaimed_ps.push((br.handle.clone(), br.name.clone()));
+                }
             }
         }
         for blk in self.blocks.values() {
@@ -853,15 +858,18 @@ impl DxfDocument {
         let mut seen_handles: HashMap<String, ()> = HashMap::new();
 
         // 1. Entities in BLOCKS section belonging to this layout's block (*Paper_Space0, etc.)
-        let block_match = if !block_name.is_empty() {
-            self.find_block(block_name)
-        } else if !br_handle.is_empty() {
-            self.blocks
-                .values()
-                .find(|b| b.owner_handle.eq_ignore_ascii_case(br_handle))
-        } else {
-            None
-        };
+        let block_match = (!block_name.is_empty())
+            .then(|| self.find_block(block_name))
+            .flatten()
+            .or_else(|| {
+                (!br_handle.is_empty())
+                    .then(|| {
+                        self.blocks
+                            .values()
+                            .find(|b| b.owner_handle.eq_ignore_ascii_case(br_handle))
+                    })
+                    .flatten()
+            });
         if let Some(blk) = block_match {
             for e in &blk.entities {
                 if !e.common.handle.is_empty() {

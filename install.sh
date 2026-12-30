@@ -229,15 +229,22 @@ check_pending_dir() {
     return 1
   fi
   if [ -d "$pdir" ]; then
-    if [ "$dry_run" = 0 ] && { [ ! -w "$pdir" ] || [ ! -x "$pdir" ]; }; then
+    if [ ! -r "$pdir" ] || [ ! -x "$pdir" ]; then
+      echo "[$cl] 迁移标记目录不可读：$pdir" >&2
+      return 1
+    fi
+    if [ "$dry_run" = 0 ] && [ ! -w "$pdir" ]; then
       echo "[$cl] 迁移标记目录不可写：$pdir" >&2
       return 1
     fi
-    if [ -L "$pdir/.DS_Store" ] || [ -d "$pdir/.DS_Store" ]; then
+    if [ -L "$pdir/.DS_Store" ] || { [ -e "$pdir/.DS_Store" ] && [ ! -f "$pdir/.DS_Store" ]; }; then
       echo "[$cl] 迁移标记目录含异常项目，未覆盖：$pdir" >&2
       return 1
     fi
-    extra="$(find "$pdir" -mindepth 1 -maxdepth 1 ! -name '.DS_Store' -exec printf x {} + 2>/dev/null)"
+    if ! extra="$(find "$pdir" -mindepth 1 -maxdepth 1 ! -name '.DS_Store' -exec printf x {} + 2>/dev/null)"; then
+      echo "[$cl] 无法读取迁移标记目录：$pdir" >&2
+      return 1
+    fi
     if [ -n "$extra" ]; then
       echo "[$cl] 迁移标记目录非空，未覆盖：$pdir" >&2
       return 1
@@ -351,6 +358,10 @@ for client in ${requested:-$all_clients}; do
     fi
   done
   if [ -e "$previous" ]; then
+    if [ -d "$previous" ] && { [ ! -r "$previous" ] || [ ! -x "$previous" ]; }; then
+      echo "[$client] 现有安装目录不可读：$previous" >&2
+      exit 1
+    fi
     expected="${previous##*/}"
     # A moved but not yet synced directory still has the old manifest name.
     if [ "$previous" = "$dst" ] && [ -d "$dst/$pending" ] && [ ! -L "$dst/$pending" ]; then

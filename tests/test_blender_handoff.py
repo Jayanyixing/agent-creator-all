@@ -1099,6 +1099,23 @@ def _in_blender(root):
             check.assertEqual(sc27.render.engine, "BLENDER_EEVEE")
             check.assertEqual((sc27.render.resolution_x, sc27.render.resolution_y), (800, 600))
             check.assertAlmostEqual(sc27.view_settings.exposure, 0.5, places=5)
+
+            # R28 (MOD-1 P1): save_blend + failing output must NOT write other.blend, overwrite artist.blend,
+            # or hijack bpy.data.filepath!
+            artist28 = root / "r28_artist.blend"
+            other28 = root / "r28_other.blend"
+            bpy.ops.wm.save_as_mainfile(filepath=str(artist28))
+            with check.assertRaises(PermissionError):
+                br.run(tile, replace_scene=False, save_blend=other28, output=ro27 / "fail.png",
+                       engine="CYCLES", samples=4, width=64, height=64)
+            check.assertEqual(Path(bpy.data.filepath).resolve(), artist28.resolve())
+            check.assertFalse(other28.exists())
+            with check.assertRaises(PermissionError):
+                br.run(tile, replace_scene=False, save_blend=artist28, allow_in_place=True,
+                       output=ro27 / "fail.png", engine="CYCLES", samples=4, width=64, height=64)
+            bpy.ops.wm.open_mainfile(filepath=str(artist28))
+            check.assertEqual(sorted(o.name for o in bpy.context.scene.objects), ["R27ArtistCam", "R27ArtistCube"])
+            check.assertEqual(bpy.context.scene.render.engine, "BLENDER_EEVEE")
     finally:
         os.chmod(ro27, 0o700)
 

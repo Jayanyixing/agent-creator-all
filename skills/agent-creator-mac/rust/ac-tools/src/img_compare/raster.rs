@@ -136,13 +136,38 @@ pub(super) struct Source<'a> {
     pub size: Size,
 }
 
+fn png_complete(bytes: &[u8]) -> bool {
+    const SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    const IEND_CHUNK: &[u8; 12] = b"\x00\x00\x00\x00IEND\xaeB\x60\x82";
+    if !bytes.starts_with(SIG) {
+        return false;
+    }
+    let mut pos = SIG.len();
+    while pos < bytes.len() {
+        if bytes.len() - pos < 12 {
+            return false;
+        }
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
+        let ctype = &bytes[pos + 4..pos + 8];
+        let next = match pos.checked_add(12).and_then(|v| v.checked_add(len)) {
+            Some(n) if n <= bytes.len() => n,
+            _ => return false,
+        };
+        if ctype == b"IEND" {
+            return len == 0 && &bytes[pos..next] == IEND_CHUNK;
+        }
+        pos = next;
+    }
+    false
+}
+
 impl<'a> Source<'a> {
     pub fn open(path: &'a Path) -> Result<Self> {
         let bytes = read_file(path)?;
         let err = |e: image::ImageError| format!("{}: {e}", path.display());
         let format = image::guess_format(&bytes).map_err(err)?;
-        if format == ImageFormat::Png && !bytes.windows(8).rev().any(|w| w == b"IEND\xaeB\x60\x82")
-        {
+        if format == ImageFormat::Png && !png_complete(&bytes) {
             return Err(format!("Truncated PNG: {}", path.display()));
         }
         if format == ImageFormat::Jpeg && !jpeg_complete(&bytes) {

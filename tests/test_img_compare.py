@@ -416,6 +416,28 @@ class ImageCompareTest(unittest.TestCase):
             self.assertEqual(p_ep.returncode, 2, p_ep.stdout + p_ep.stderr)
             self.assertEqual(json.loads(p_ep.stderr)["status"], "error")
 
+        # R28 (OUT-5 P2): Truncated PNG missing outer IEND must fail even when eXIf contains an embedded PNG thumbnail with IEND.
+        import struct, zlib
+        def _png_chunk(tag: bytes, data: bytes) -> bytes:
+            return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        def _make_png(w: int, h: int, extra: bytes = b"", iend: bool = True) -> bytes:
+            ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+            raw = b"".join(b"\x00" + bytes([255, 0, 0, 255]) * w for _ in range(h))
+            out_b = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + extra + _png_chunk(b"IDAT", zlib.compress(raw))
+            return out_b + (_png_chunk(b"IEND", b"") if iend else b"")
+        ref_p = self.root / "r28_ref.png"
+        ref_p.write_bytes(_make_png(8, 8))
+        exif_c = _png_chunk(b"eXIf", b"Exif\x00\x00" + _make_png(2, 2))
+        trunc_exif = self.root / "r28_trunc_exif.png"
+        trunc_exif.write_bytes(_make_png(8, 8, extra=exif_c, iend=False) + b"\x00\x00\x00\x20tEXtpartial")
+        p_te = subprocess.run(
+            [str(self.tool), "img-compare", "--reference", str(ref_p), "--candidate", str(trunc_exif),
+             "--out", str(self.root / "r28_out_te")],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(p_te.returncode, 2, p_te.stdout + p_te.stderr)
+        self.assertEqual(json.loads(p_te.stderr)["status"], "error")
+
 
 if __name__ == "__main__":
     unittest.main()

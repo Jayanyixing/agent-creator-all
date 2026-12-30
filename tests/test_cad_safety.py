@@ -1838,3 +1838,47 @@ raise ValueError('drawing failed')
             with self.assertRaises(ValueError):
                 py_render.preview(str(cn_blk_dxf), str(sym_d))
             self.assertTrue(sym_d.is_symlink(), ext)
+
+        # R28 (CAD-1 P1, CAD-2 P2):
+        # 1. layout_entities() falls back to block owner_handle when block name doesn't match *Paper_Space.
+        alt_ps = self.root / "r28_alt_ps_owner.dxf"
+        alt_ps.write_text(
+            "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n"
+            "0\nBLOCK_RECORD\n5\n1F\n2\n*Model_Space\n"
+            "0\nBLOCK_RECORD\n5\n1B\n2\n*Paper_Space\n0\nENDTAB\n0\nENDSEC\n"
+            "0\nSECTION\n2\nBLOCKS\n"
+            "0\nBLOCK\n5\n30\n330\n1B\n2\n*Paper_Alt\n10\n0\n20\n0\n30\n0\n"
+            "0\nLINE\n5\n201\n8\n0\n10\n0\n20\n0\n11\n80\n21\n0\n"
+            "0\nENDBLK\n5\n31\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n"
+            "0\nLINE\n5\n100\n330\n1F\n8\n0\n10\n0\n20\n0\n11\n100\n21\n0\n"
+            "0\nENDSEC\n0\nEOF\n",
+            encoding="utf-8",
+        )
+        s_alt = json.loads(subprocess.run([str(CAD_DXF_BIN), "summary", str(alt_ps)], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual([(l["name"], l["entity_count"]) for l in s_alt["layouts"]], [("Layout1", 1)], s_alt)
+        alt_svg = self.root / "r28_alt_l1.svg"
+        subprocess.run([str(CAD_DXF_BIN), "preview", str(alt_ps), str(alt_svg), "--layout", "Layout1"], capture_output=True, text=True, check=True)
+        self.assertIn("<path ", alt_svg.read_text(encoding="utf-8"))
+
+        # 2. Duplicate BLOCK_RECORD with handleless entry before handled entry preserves handled 1C for Sheet2.
+        dup_br = self.root / "r28_dup_br.dxf"
+        dup_br.write_text(
+            "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n"
+            "0\nBLOCK_RECORD\n5\n1F\n2\n*Model_Space\n"
+            "0\nBLOCK_RECORD\n5\n1B\n2\n*Paper_Space\n"
+            "0\nBLOCK_RECORD\n2\n*Paper_Space0\n"
+            "0\nBLOCK_RECORD\n5\n1C\n2\n*Paper_Space0\n0\nENDTAB\n0\nENDSEC\n"
+            "0\nSECTION\n2\nBLOCKS\n"
+            "0\nBLOCK\n5\n30\n330\n1B\n2\n*Paper_Space\n10\n0\n20\n0\n30\n0\n0\nENDBLK\n5\n31\n"
+            "0\nBLOCK\n5\n32\n330\n1C\n2\n*Paper_Space0\n10\n0\n20\n0\n30\n0\n0\nENDBLK\n5\n33\n0\nENDSEC\n"
+            "0\nSECTION\n2\nENTITIES\n"
+            "0\nLINE\n5\n101\n67\n1\n330\n1B\n8\n0\n10\n0\n20\n0\n11\n50\n21\n50\n"
+            "0\nLINE\n5\n102\n67\n1\n330\n1C\n8\n0\n10\n0\n20\n0\n11\n60\n21\n60\n0\nENDSEC\n"
+            "0\nSECTION\n2\nOBJECTS\n"
+            "0\nLAYOUT\n5\n20\n100\nAcDbLayout\n1\nModel\n71\n0\n330\n1F\n"
+            "0\nLAYOUT\n5\n21\n100\nAcDbLayout\n1\nLayout1\n71\n1\n330\n1B\n"
+            "0\nLAYOUT\n5\n22\n100\nAcDbLayout\n1\nSheet2\n71\n2\n330\n0\n0\nENDSEC\n0\nEOF\n",
+            encoding="utf-8",
+        )
+        s_dup = json.loads(subprocess.run([str(CAD_DXF_BIN), "summary", str(dup_br)], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual([(l["name"], l["entity_count"]) for l in s_dup["layouts"]], [("Layout1", 1), ("Sheet2", 1)], s_dup)

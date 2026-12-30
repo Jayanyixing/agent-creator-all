@@ -4,7 +4,6 @@
 mod pipe_io;
 
 use std::io::{BufRead, BufReader};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,11 +48,7 @@ fn is_js_script(path: &Path) -> bool {
     )
 }
 
-fn is_executable_file(path: &Path) -> bool {
-    path.metadata()
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-        .unwrap_or(false)
-}
+use crate::config::is_executable_file;
 
 impl UpstreamClient {
     /// Spawn upstream process WITHOUT sending `initialize` (used for single-handshake `PSMCP_VISUAL=0` passthrough).

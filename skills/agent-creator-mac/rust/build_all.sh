@@ -9,9 +9,14 @@ set -euo pipefail
 unset CDPATH
 
 export PATH="$HOME/.cargo/bin:$PATH"
-script_dir="$(dirname -- "$0")"
-rust_dir="$(cd -- "$script_dir" >/dev/null && pwd -P)"
-skill_dir="$(cd -- "$rust_dir/.." >/dev/null && pwd -P)"
+nl='
+'
+script_dir="$(dirname -- "$0"; printf x)"
+script_dir="${script_dir%${nl}x}"
+rust_dir="$(cd -- "$script_dir" >/dev/null && pwd -P && printf x)"
+rust_dir="${rust_dir%${nl}x}"
+skill_dir="$(cd -- "$rust_dir/.." >/dev/null && pwd -P && printf x)"
+skill_dir="${skill_dir%${nl}x}"
 
 scripts=(
   "$skill_dir/mcp/sketchup/build_and_install.sh"
@@ -29,7 +34,8 @@ done
 echo ""
 echo "=== Installed Rust binaries (~/.local/bin) ==="
 mkdir -p -- "$HOME/.local/bin"
-local_bin="$(cd -- "$HOME/.local/bin" >/dev/null && pwd -P)"
+local_bin="$(cd -- "$HOME/.local/bin" >/dev/null && pwd -P && printf x)"
+local_bin="${local_bin%${nl}x}"
 bins=(sketchup-mcp-rs ac-tools cad-dxf-rs photoshop-mcp-rs)
 for b in "${bins[@]}"; do
   p="$local_bin/$b"

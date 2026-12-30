@@ -532,3 +532,32 @@ class NativeBridgeTest(unittest.TestCase):
         self.error(res_rst[1], "bridge restarted")
         saved_rst = self.ok(res_rst[2])
         self.assertTrue(saved_rst["version_verified"])
+
+        # 5. R28 (MOD-2 P1): Reverse restart (26.0.428 -> 25.0.0) in native TCP mode must re-probe ping
+        #    and reject save_model(version="2026") BEFORE dispatching save_model or creating dirs.
+        rev_out = self.home / "r28_rev_dir" / "out.skp"
+        rev_state = {"ver": "26.0.428"}
+        rev_cmds = []
+
+        def mock_reverse(q):
+            rev_cmds.append((rev_state["ver"], q["cmd"]))
+            if q["cmd"] == "ping":
+                return success({"bridge": "1.10.0", "sketchup": rev_state["ver"], "model": "m"})
+            if q["cmd"] == "model_info":
+                rev_state["ver"] = "25.0.0"
+                return {"ok": False, "error": "connection reset"}
+            return write_v26(q)
+
+        res_rev, _ = self.call(
+            [
+                ("ping", {}),
+                ("model_info", {}),
+                ("save_model", {"path": str(rev_out), "version": "2026"}),
+            ],
+            mock_reverse,
+        )
+        self.ok(res_rev[0])
+        self.error(res_rev[1], "connection reset")
+        self.error(res_rev[2], "Cannot save SketchUp 2026")
+        self.assertNotIn(("25.0.0", "save_model"), rev_cmds)
+        self.assertFalse((self.home / "r28_rev_dir").exists())

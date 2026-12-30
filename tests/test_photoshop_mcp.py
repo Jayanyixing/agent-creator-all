@@ -1068,3 +1068,23 @@ rl.on('line', (line) => {
             self.assertEqual([r["error"]["code"] for r in reps_proto], [-32600, -32600, -32600, -32600, -32700, -32600], reps_proto)
             self.assertTrue(all(r["id"] is None for r in reps_proto), reps_proto)
             self.assertFalse(spawn_marker2.exists(), "malformed tools/call must not spawn upstream")
+
+            # R28 (OUT-6 P2): PATH shadowed by non-owner-executable (0o601) dummy ac-tools must be skipped via access(X_OK).
+            if os.geteuid() != 0:
+                ac_bin = build_binary("ac-tools")
+                bad_bin = Path(td) / "r28_bad_bin"; bad_bin.mkdir()
+                dummy_ac = bad_bin / "ac-tools"
+                dummy_ac.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+                dummy_ac.chmod(0o601)
+                empty_home = Path(td) / "r28_empty_home"; empty_home.mkdir()
+                env_xok = {
+                    "HOME": str(empty_home),
+                    "PATH": f"{bad_bin}:{ac_bin.parent}:/usr/bin:/bin",
+                    "PHOTOSHOP_MCP_UPSTREAM": str(mock_marker2),
+                }
+                with _McpSession(self.bin, env_xok) as mcp_xok:
+                    mcp_xok.initialize()
+                    r_xok = mcp_xok.call_tool("photoshop_audit_psd", {"path": str(fake_psd)})
+                    # fake_psd is invalid PSD -> real ac-tools runs and returns exit_code 2 (NOT Permission denied spawn error!).
+                    self.assertNotIn("Permission denied", "\n".join(b.get("text", "") for b in r_xok["content"]))
+                    self.assertEqual(r_xok["structuredContent"].get("exit_code"), 2, r_xok)

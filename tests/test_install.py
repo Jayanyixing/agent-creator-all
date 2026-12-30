@@ -806,3 +806,80 @@ STUB
             )
             self.assertNotEqual(p_bi.returncode, 0)
             self.assertEqual((bi_crate / "dist" / "ac-tools").read_text(encoding="utf-8"), "OLD_DIST")
+
+            # R28 (OUT-1/2/3/4):
+            # 1. chmod 333 (.migration-pending unreadable with unexpected file) & FIFO .DS_Store & chmod 333 $dst/$legacy
+            #    must ALL fail closed in Phase 1 before mutating client #1.
+            if os.geteuid() != 0:
+                for kind, cname in (("resumed_333", "agent-creator-mac"), ("legacy_333", "cad-creator-mac")):
+                    h_333 = real_td / f"r28_{kind}"
+                    c1_3 = h_333 / ".codex" / "skills" / "agent-creator-mac"; c1_3.mkdir(parents=True)
+                    (c1_3 / "SKILL.md").write_text("---\nname: agent-creator-mac\n---\nC1_R28\n", encoding="utf-8")
+                    c2_3 = h_333 / ".claude" / "skills" / cname; mp3 = c2_3 / ".migration-pending"; mp3.mkdir(parents=True)
+                    (c2_3 / "SKILL.md").write_text("---\nname: cad-creator-mac\n---\nC2_ORIG\n", encoding="utf-8")
+                    (mp3 / "unexpected.txt").write_text("keep\n", encoding="utf-8")
+                    mp3.chmod(0o333)
+                    try:
+                        p3 = subprocess.run(
+                            ["/bin/bash", str(r26_repo / "install.sh"), "--client", "codex", "--client", "claude"],
+                            env={**base_clean, "HOME": str(h_333), "XDG_STATE_HOME": str(real_td / f"r28_st_{kind}")},
+                            capture_output=True, text=True, timeout=10,
+                        )
+                        self.assertNotEqual(p3.returncode, 0, (kind, p3.stdout, p3.stderr))
+                        self.assertIn("C1_R28", (c1_3 / "SKILL.md").read_text(encoding="utf-8"))
+                    finally:
+                        mp3.chmod(0o755)
+
+                for kind, cname in (("dst_333", "agent-creator-mac"), ("leg_333", "cad-creator-mac")):
+                    h_d3 = real_td / f"r28_{kind}"
+                    c1_d3 = h_d3 / ".codex" / "skills" / "agent-creator-mac"; c1_d3.mkdir(parents=True)
+                    (c1_d3 / "SKILL.md").write_text("---\nname: agent-creator-mac\n---\nC1_R28\n", encoding="utf-8")
+                    c2_d3 = h_d3 / ".claude" / "skills" / cname; c2_d3.mkdir(parents=True)
+                    (c2_d3 / "SKILL.md").write_text(f"---\nname: {cname}\n---\nC2_ORIG\n", encoding="utf-8")
+                    c2_d3.chmod(0o333)
+                    try:
+                        pd3 = subprocess.run(
+                            ["/bin/bash", str(r26_repo / "install.sh"), "--client", "codex", "--client", "claude"],
+                            env={**base_clean, "HOME": str(h_d3), "XDG_STATE_HOME": str(real_td / f"r28_st_{kind}")},
+                            capture_output=True, text=True, timeout=10,
+                        )
+                        self.assertNotEqual(pd3.returncode, 0, (kind, pd3.stdout, pd3.stderr))
+                        self.assertIn("C1_R28", (c1_d3 / "SKILL.md").read_text(encoding="utf-8"))
+                    finally:
+                        c2_d3.chmod(0o755)
+
+            # FIFO named .DS_Store inside .migration-pending must fail in Phase 1 before client #1.
+            h_fifo = real_td / "r28_fifo_ds"
+            c1_f = h_fifo / ".codex" / "skills" / "agent-creator-mac"; c1_f.mkdir(parents=True)
+            (c1_f / "SKILL.md").write_text("---\nname: agent-creator-mac\n---\nC1_R28\n", encoding="utf-8")
+            c2_f = h_fifo / ".claude" / "skills" / "agent-creator-mac"; mp_f = c2_f / ".migration-pending"; mp_f.mkdir(parents=True)
+            (c2_f / "SKILL.md").write_text("---\nname: cad-creator-mac\n---\nC2_ORIG\n", encoding="utf-8")
+            os.mkfifo(mp_f / ".DS_Store")
+            p_fifo = subprocess.run(
+                ["/bin/bash", str(r26_repo / "install.sh"), "--client", "codex", "--client", "claude"],
+                env={**base_clean, "HOME": str(h_fifo), "XDG_STATE_HOME": str(real_td / "r28_st_fifo")},
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertNotEqual(p_fifo.returncode, 0)
+            self.assertIn("C1_R28", (c1_f / "SKILL.md").read_text(encoding="utf-8"))
+
+            # 2. build_and_install.sh preserves trailing newline on crate dir and symlinked ~/.local/bin.
+            w_bnl = real_td / "r28_build_nl"
+            c_nl = w_bnl / "ac-tools\n"; c_nl.mkdir(parents=True)
+            c_sib = w_bnl / "ac-tools"; c_sib.mkdir(parents=True)
+            shutil.copy2(ROOT / "skills/agent-creator-mac/rust/ac-tools/build_and_install.sh", c_nl / "build_and_install.sh")
+            (c_nl / "Cargo.toml").write_text("[package]\nname='ac-tools'\nversion='1.0.0'\n", encoding="utf-8")
+            mybin_nl = w_bnl / "mybin\n"; mybin_nl.mkdir()
+            mybin_sib = w_bnl / "mybin"; mybin_sib.mkdir()
+            bh_nl = w_bnl / "bh"; (bh_nl / ".local").mkdir(parents=True)
+            (bh_nl / ".local" / "bin").symlink_to(mybin_nl)
+            p_bnl = subprocess.run(
+                ["/bin/bash", str(c_nl / "build_and_install.sh")],
+                env={**os.environ, "HOME": str(bh_nl), "PATH": f"{bi_stub}:{os.environ['PATH']}"},
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(p_bnl.returncode, 0, p_bnl.stdout + p_bnl.stderr)
+            self.assertTrue((c_nl / "dist" / "ac-tools").is_file())
+            self.assertTrue((mybin_nl / "ac-tools").is_file())
+            self.assertFalse((c_sib / "dist").exists())
+            self.assertFalse((mybin_sib / "ac-tools").exists())

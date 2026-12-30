@@ -94,6 +94,14 @@ def regular_bytes(path):
         return stream.read()
 
 
+def _validate_dxf_record_handle(raw: str, record: str, line: int) -> None:
+    trimmed = raw.strip()
+    if not trimmed or not re.fullmatch(r"[0-9A-Fa-f]+", trimmed):
+        raise ValueError(f"Expected a hexadecimal DXF entity handle on {record} at line {line}")
+    if all(ch == "0" for ch in trimmed):
+        raise ValueError(f"Invalid handle 0. ({record} at line {line})")
+
+
 def validate_pairs(stream):
     """Preserve raw line/handle diagnostics before ezdxf normalizes numeric tags."""
     record = owner = ""
@@ -108,7 +116,20 @@ def validate_pairs(stream):
     record_start_line = 0
     appdata_depth = 0
     in_xdata = False
+    record_has_handle = False
+    has_handleless_entity = False
     line = 0
+
+    def _finish_record():
+        nonlocal has_handleless_entity
+        if (
+            in_record
+            and section in ("BLOCKS", "ENTITIES")
+            and record not in ("VERTEX", "ATTRIB", "SEQEND")
+            and not record_has_handle
+        ):
+            has_handleless_entity = True
+
     for code_line in stream:
         line += 2
         raw = stream.readline()
@@ -117,6 +138,8 @@ def validate_pairs(stream):
         code = int(code_line.strip())
         value = raw.strip()
         if code == 0:
+            _finish_record()
+            record_has_handle = False
             appdata_depth = 0
             in_xdata = False
             if expect_seqend is not None:
@@ -156,7 +179,7 @@ def validate_pairs(stream):
                     raise ValueError(f"Unclosed BLOCK (started at line {in_block_line}): missing ENDBLK before EOF")
                 if in_section:
                     raise ValueError("Missing ENDSEC before EOF")
-                return
+                return has_handleless_entity
             elif not in_section:
                 raise ValueError(f"Unexpected record {value!r} outside SECTION at line {line}")
             elif section == "HEADER":
@@ -218,6 +241,16 @@ def validate_pairs(stream):
         elif section in ("TABLES", "BLOCKS", "ENTITIES", "OBJECTS") and not in_record:
             if code != 999:
                 raise ValueError(f"Unexpected stray tag (group {code}) outside record in {section} section at line {line}")
+        elif (
+            appdata_depth == 0
+            and not in_xdata
+            and in_record
+            and section in ("TABLES", "BLOCKS", "ENTITIES", "OBJECTS")
+            and ((record == "DIMSTYLE" and code == 105) or (record != "DIMSTYLE" and code == 5))
+        ):
+            _validate_dxf_record_handle(value, record, line)
+            owner = value
+            record_has_handle = True
         elif code in (5, 105):
             owner = value
         else:
@@ -319,7 +352,7 @@ def _normalize_header_casing(text: str) -> str:
     return "".join(out)
 
 
-def read_dxf(path):
+def read_dxf(path, *, require_handles: bool = False):
     # Hash the same bytes the parser receives. Never save a drawing.
     data = regular_bytes(path)
     if data.startswith(b"AutoCAD Binary DXF"):
@@ -346,7 +379,9 @@ def read_dxf(path):
             encoding = "gb18030"
     text = payload.decode(encoding)
     stream = io.StringIO(text, newline=None)
-    validate_pairs(stream)
+    has_handleless = validate_pairs(stream)
+    if require_handles and has_handleless:
+        raise ValueError("Expected a hexadecimal DXF entity handle")
     doc = ezdxf.read(io.StringIO(_normalize_header_casing(text), newline=None))
     return doc, hashlib.sha256(data).hexdigest()
 
@@ -552,6 +587,13 @@ def run_rules(doc, contract, findings):
         findings.append(dict(item, status="passed" if ok else "failed", actual=actual))
 
 
+def _norm_diff_tag(tag):
+    code = tag.code
+    if (code in (5, 105, 1005) or 320 <= code <= 369 or 390 <= code <= 399 or 480 <= code <= 481) and isinstance(tag.value, str):
+        return (code, tag.value.strip().upper())
+    return tag
+
+
 def snapshot(doc):
     entities = {}
     # Layouts are represented by block records, alongside reusable block definitions.
@@ -564,7 +606,7 @@ def snapshot(doc):
             tags = TagCollector.dxftags(entity, dxfversion=doc.dxfversion)
             if not tags or entity.dxftype() == "ACAD_PROXY_ENTITY":
                 raise NotImplementedError(f"Uncomparable record {key}: {entity.dxftype()}")
-            entities[key] = (block.name, entity.dxftype(), tuple(tags))
+            entities[key] = (block.name, entity.dxftype(), tuple(_norm_diff_tag(t) for t in tags))
     return entities
 
 
@@ -627,8 +669,8 @@ def main(argv=None):
             inputs["rules_sha256"] = hashlib.sha256(rule_bytes).hexdigest()
             run_rules(doc, unique_json_loads(rule_bytes), findings)
         else:
-            before, inputs["before_sha256"] = read_dxf(args.before)
-            after, inputs["after_sha256"] = read_dxf(args.after)
+            before, inputs["before_sha256"] = read_dxf(args.before, require_handles=True)
+            after, inputs["after_sha256"] = read_dxf(args.after, require_handles=True)
             policy_bytes = regular_bytes(args.policy)
             inputs["policy_sha256"] = hashlib.sha256(policy_bytes).hexdigest()
             run_diff(before, after, unique_json_loads(policy_bytes), findings)

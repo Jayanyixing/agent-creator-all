@@ -1104,6 +1104,7 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
                         if table_name == "DIMSTYLE" {
                             let entries = split_into_entities(&body[j..tend])?;
                             for ent in entries {
+                                validate_entity_handles(&ent)?;
                                 if ent.dxftype == "DIMSTYLE" {
                                     if let Some(name) = ent.str_group(2) {
                                         let ds = DimStyle {
@@ -1118,6 +1119,7 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
                         } else if table_name == "BLOCK_RECORD" {
                             let entries = split_into_entities(&body[j..tend])?;
                             for ent in entries {
+                                validate_entity_handles(&ent)?;
                                 if ent.dxftype == "BLOCK_RECORD" {
                                     if let (Some(h), Some(name)) =
                                         (ent.handle_raw(), ent.str_group(2))
@@ -1128,6 +1130,11 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
                                         );
                                     }
                                 }
+                            }
+                        } else {
+                            let entries = split_into_entities(&body[j..tend])?;
+                            for ent in &entries {
+                                validate_entity_handles(ent)?;
                             }
                         }
                         j = tend + 1;
@@ -1213,7 +1220,10 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
                 }
             }
             "OBJECTS" => {
-                let _ = split_into_entities(body)?;
+                let objs = split_into_entities(body)?;
+                for ent in &objs {
+                    validate_entity_handles(ent)?;
+                }
             }
             _ => {}
         }
@@ -1266,12 +1276,7 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
             .chain(blk.entities.iter())
             .chain(blk.endblk_entity.iter())
         {
-            if let Some(h) = ent.handle_raw() {
-                let trimmed = h.trim();
-                if !trimmed.is_empty() && trimmed.bytes().all(|b| b == b'0') {
-                    return Err("Invalid handle 0.".to_string());
-                }
-            }
+            validate_entity_handles(ent)?;
         }
     }
 
@@ -1295,6 +1300,21 @@ fn validate_handle(val: &Value) -> Result<String, String> {
         return Err("Expected a hexadecimal DXF entity handle".to_string());
     }
     Ok(s.to_ascii_uppercase())
+}
+
+fn validate_entity_handles(ent: &DxfEntity) -> Result<(), String> {
+    let raw = if ent.dxftype == "DIMSTYLE" {
+        ent.str_group(105)
+    } else {
+        ent.handle_raw()
+    };
+    if let Some(h) = raw {
+        validate_handle_str(h)?;
+    }
+    for sub in &ent.sub_entities {
+        validate_entity_handles(sub)?;
+    }
+    Ok(())
 }
 
 fn validate_handle_str(s: &str) -> Result<String, String> {

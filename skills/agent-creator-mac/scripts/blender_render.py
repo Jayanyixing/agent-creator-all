@@ -1047,7 +1047,8 @@ def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False
             if not args.no_sky and flags & sky_flags:
                 _setup_sky_world(bpy, sc, elevation, rotation, args.sky_strength)
             if args.save_blend:
-                _save_scene(bpy, args.save_blend)
+                save_copy = bool(not (active and _same_file(args.save_blend, active)))
+                _save_scene(bpy, args.save_blend, copy=save_copy)
             return _scene_summary(bpy, sc, src, args, bounds)
 
         if args.eye and args.target:
@@ -1082,12 +1083,17 @@ def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False
             _ensure_birdseye_camera(bpy, sc, bounds_min, bounds_max, Matrix, Vector)
         _apply_camera_clipping(sc, bounds_min, bounds_max, Vector)
         if args.save_blend:
-            _save_scene(bpy, args.save_blend)
+            _check_writable_parent(args.save_blend)
 
         # Default .blend renders retain the original edit. An explicit camera or
         # freshly synthesized Auto_Birdseye requests that 3D view for the still only.
+        # Render BEFORE saving --save-blend so a render failure never leaves a
+        # mutated .blend on disk or overwrites the artist's open file.
         camera_view = bool(args.eye or args.camera.strip().lower() != "auto" or imported or need_bird)
         rendered_size = _render_png(bpy, sc, args.output, camera_view=camera_view) if args.output else None
+        if args.save_blend:
+            save_copy = bool(live and not replace_scene and not (active and _same_file(args.save_blend, active)))
+            _save_scene(bpy, args.save_blend, copy=save_copy)
         return _scene_summary(bpy, sc, src, args, bounds, device_used, rendered_size)
     except Exception:
         if live_append_snap is not None:
@@ -1107,14 +1113,25 @@ def _require_finished(status, operation):
         raise RuntimeError(f"Failed to {operation}: {status}")
 
 
-def _save_scene(bpy, path):
+def _check_writable_parent(path: Path) -> None:
+    cur = _check_no_nondir_parent_traversal(path).parent
+    while not cur.exists():
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    if cur.exists() and not os.access(cur, os.W_OK | os.X_OK):
+        raise PermissionError(f"Output directory is not writable: {cur}")
+
+
+def _save_scene(bpy, path, *, copy: bool = False):
     path = _check_no_nondir_parent_traversal(path)
     if path.is_symlink():
         raise ValueError(f"Output path must not be a symlink: {path}")
     parent = path.parent.resolve()
     parent.mkdir(parents=True, exist_ok=True)
     path = parent / path.name
-    _require_finished(bpy.ops.wm.save_as_mainfile(filepath=str(path)), f"save {path}")
+    _require_finished(bpy.ops.wm.save_as_mainfile(filepath=str(path), copy=copy), f"save {path}")
 
 
 def _scene_summary(bpy, sc, src, args, bounds, device=None, rendered_size=None):
