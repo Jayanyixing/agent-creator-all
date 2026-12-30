@@ -140,6 +140,43 @@ class InstallTest(unittest.TestCase):
         finally:
             os.chflags(runtime, original)
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS ACLs")
+    def test_preflights_delete_acl_before_syncing_other_clients(self):
+        first = self.seed(self.codex, NEW)
+        second = self.seed(self.profile / "skills", NEW)
+        manifest = second / "SKILL.md"
+        marker = second / ".migration-pending/.DS_Store"
+        marker.parent.mkdir()
+        marker.write_text("metadata")
+        args = ("--client", "codex", "--client", "hermes")
+        for item in (manifest, marker):
+            with self.subTest(item=item):
+                subprocess.run(["chmod", "+a", "everyone deny delete", item], check=True)
+                try:
+                    self.install(*args, code=1)
+                    for skill in (first, second):
+                        self.assertIn("local ", (skill / "SKILL.md").read_text())
+                    self.assertFalse((self.home / "state").exists())
+                finally:
+                    subprocess.run(["chmod", "-N", item], check=True)
+
+        # Unrelated ACLs and excluded runtime files must still be allowed.
+        runtime = second / RUNTIME
+        same = second / "references/client-setup.md"
+        same.parent.mkdir()
+        shutil.copy2(ROOT / "skills" / NEW / "references/client-setup.md", same)
+        finder = second / ".DS_Store"
+        finder.write_text("keep")
+        keep = (runtime, same, same.parent, finder)
+        subprocess.run(["chmod", "+a", "everyone deny delete", *keep], check=True)
+        try:
+            subprocess.run(["chmod", "+a", "everyone allow read", manifest], check=True)
+            self.install(*args)
+            self.assertEqual(runtime.read_text(), "installed runtime")
+            self.assertEqual(manifest.read_bytes(), (ROOT / "skills" / NEW / "SKILL.md").read_bytes())
+        finally:
+            subprocess.run(["chmod", "-N", *keep], check=True)
+
     @unittest.skipUnless(sys.platform == "darwin", "requires macOS file flags")
     def test_append_only_skills_root_blocks_only_legacy_rename(self):
         first = self.seed(self.codex, NEW)
@@ -547,6 +584,16 @@ STUB
                         self.assertEqual(installed.read_text(), "#!/bin/sh\necho target\n")
                 finally:
                     os.chflags(shared, original)
+                subprocess.run(["chmod", "+a", "everyone deny delete", shared], check=True)
+                try:
+                    result = subprocess.run(["bash", str(script)], env=dict(env, TEST_OUTPUT="default"),
+                                            capture_output=True, timeout=10)
+                    self.assertNotEqual(result.returncode, 0)
+                    for installed in outputs:
+                        self.assertEqual(installed.read_text(), "#!/bin/sh\necho target\n")
+                finally:
+                    subprocess.run(["chmod", "-N", shared], check=True)
+                subprocess.run(["chmod", "+a", "everyone allow read", shared], check=True)
                 shared.chmod(0o444)  # still replaceable by build_all below
 
         # The aggregate entry point must publish exactly the same artifacts

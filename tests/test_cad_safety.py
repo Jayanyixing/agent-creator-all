@@ -1945,3 +1945,48 @@ raise ValueError('drawing failed')
                 subprocess.run([str(CAD_DXF_BIN), "preview", str(path), str(svg), "--layout", "Layout1"],
                                capture_output=True, check=True)
                 self.assertIn("<path ", svg.read_text(encoding="utf-8"))
+
+    @unittest.skipUnless(CAD_DXF_BIN, "build cad-dxf-rs")
+    def test_partial_layout_objects_preserve_populated_paper_spaces(self):
+        path = self.root / "sheets.dxf"
+        mirror = "0\nLINE\n5\n31\n330\n1C\n10\n0\n20\n1\n11\n150\n21\n1\n"
+        drawing = (
+            "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n"
+            "0\nBLOCK_RECORD\n5\n1F\n2\n*Model_Space\n"
+            "0\nBLOCK_RECORD\n5\n1B\n2\n*Paper_Space\n"
+            "0\nBLOCK_RECORD\n5\n1C\n2\n*Paper_Space0\n"
+            "0\nBLOCK_RECORD\n5\n1D\n2\n*Paper_Space1\n340\n23\n"
+            "0\nBLOCK_RECORD\n5\n1E\n2\n*Paper_Space2\n0\nENDTAB\n0\nENDSEC\n"
+            "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n5\n40\n330\n1C\n2\n*Paper_Space0\n"
+            + mirror + "0\nCIRCLE\n5\n41\n330\n1C\n10\n1\n20\n5\n40\n2\n"
+            "0\nENDBLK\n5\n42\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n"
+            "0\nLINE\n5\n30\n330\n1F\n67\n1\n10\n0\n20\n0\n11\n10\n21\n0\n"
+            + mirror + "0\nLINE\n5\n32\n330\n1c\n67\n1\n10\n0\n20\n2\n11\n160\n21\n2\n"
+            "0\nLINE\n5\n33\n330\n1B\n67\n1\n10\n0\n20\n3\n11\n30\n21\n3\n"
+            "0\nCIRCLE\n5\n34\n330\n1D\n10\n5\n20\n5\n40\n3\n0\nENDSEC\n"
+        )
+        model = "0\nLAYOUT\n5\n20\n100\nAcDbLayout\n1\nModel\n71\n0\n330\n1F\n"
+        active = "0\nLAYOUT\n5\n21\n100\nAcDbLayout\n1\nLayout1\n71\n1\n330\n1B\n"
+        detail = "0\nLAYOUT\n5\n22\n100\nAcDbLayout\n1\nDetail\n71\n2\n330\n1C\n"
+        other = "0\nLAYOUT\n5\n23\n100\nAcDbLayout\n1\nOther\n71\n3\n330\n0\n"
+        for records, names in (
+            (model + active + detail + other, ("Layout1", "Detail", "Other")),
+            (model + active + other, ("Layout1", "*Paper_Space0", "Other")),
+            (active + other, ("Layout1", "*Paper_Space0", "Other")),
+            (model + detail + other.replace("Other", "Layout1"), ("*Paper_Space", "Detail", "Layout1")),
+            ("", ("Layout1", "*Paper_Space0", "*Paper_Space1")),
+        ):
+            with self.subTest(records=records):
+                objects = "0\nSECTION\n2\nOBJECTS\n" + records + "0\nENDSEC\n" if records else ""
+                path.write_text(drawing + objects + "0\nEOF\n", encoding="utf-8")
+                summary = json.loads(subprocess.check_output([str(CAD_DXF_BIN), "summary", str(path)]))
+                self.assertEqual(summary["entity_counts"], {"LINE": 1})
+                self.assertEqual(summary["extents"]["max"], [10, 0])
+                self.assertEqual({s["name"]: s["entity_counts"] for s in summary["layouts"]},
+                                 {names[0]: {"LINE": 1}, names[1]: {"LINE": 2, "CIRCLE": 1},
+                                  names[2]: {"CIRCLE": 1}})
+                for label, count in (("Model", 1), (names[0], 1), (names[1], 3)):
+                    svg = self.root / "sheet.svg"
+                    subprocess.run([str(CAD_DXF_BIN), "preview", str(path), str(svg), "--layout", label],
+                                   capture_output=True, check=True)
+                    self.assertEqual(svg.read_text(encoding="utf-8").count("<path "), count)

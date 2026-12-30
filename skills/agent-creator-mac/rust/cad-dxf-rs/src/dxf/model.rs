@@ -718,48 +718,6 @@ impl DxfDocument {
         }
         unclaimed_ps.sort_by_key(|(_, name)| paperspace_block_rank(name).unwrap_or((2, u64::MAX)));
 
-        if self.layouts.is_empty() {
-            // R12 or minimal DXF without OBJECTS. A known paper-space owner
-            // identifies its sheet even if group 67 was omitted. Only unknown
-            // owners fall back to the active sheet by flag.
-            let model = self
-                .named_block_record_handle("*Model_Space")
-                .unwrap_or_default();
-            let mut used = std::collections::HashSet::new();
-            for e in self.layout_candidates() {
-                let owner = &e.common.owner_handle;
-                if !model.is_empty() && owner.eq_ignore_ascii_case(&model) {
-                    continue;
-                }
-                if let Some(br) = br_by_handle
-                    .get(&owner.to_ascii_uppercase())
-                    .filter(|br| paperspace_block_rank(&br.name).is_some())
-                {
-                    used.insert(br.name.to_ascii_uppercase());
-                } else if e.common.paperspace {
-                    used.insert("*PAPER_SPACE".to_string());
-                }
-            }
-            let mut out = vec![("Model".to_string(), model, "*Model_Space".to_string(), None)];
-            for (handle, name) in unclaimed_ps {
-                if used.contains(&name.to_ascii_uppercase())
-                    || self
-                        .layout_block(&name, &handle)
-                        .is_some_and(|b| !b.entities.is_empty())
-                {
-                    // Preserve Layout1 for the active sheet. Other tab names
-                    // are unknown, so expose the actual numbered block name.
-                    let label = if name.eq_ignore_ascii_case("*Paper_Space") {
-                        "Layout1".to_string()
-                    } else {
-                        name.clone()
-                    };
-                    out.push((label, handle, name, None));
-                }
-            }
-            return out;
-        }
-
         let mut unclaimed_ps_iter = unclaimed_ps.into_iter();
 
         let mut out = Vec::with_capacity(sorted.len());
@@ -801,6 +759,52 @@ impl DxfDocument {
                 None
             };
             out.push((ly.name.clone(), resolved_br_handle, block_name, paper));
+        }
+
+        // A partial OBJECTS section can omit just one sheet. Recover populated
+        // spaces only after the named layouts have taken their fallback blocks.
+        if self.layouts.is_empty() {
+            let model = self
+                .named_block_record_handle("*Model_Space")
+                .unwrap_or_default();
+            out.push(("Model".to_string(), model, "*Model_Space".to_string(), None));
+        }
+        if unclaimed_ps_iter.len() > 0 {
+            let model = self.modelspace_block_record_handle(&out);
+            let mut used = std::collections::HashSet::new();
+            for e in self.layout_candidates() {
+                let owner = &e.common.owner_handle;
+                if (!model.is_empty() && owner.eq_ignore_ascii_case(&model))
+                    || claimed.contains(&owner.to_ascii_uppercase())
+                {
+                    continue;
+                }
+                if let Some(br) = br_by_handle
+                    .get(&owner.to_ascii_uppercase())
+                    .filter(|br| paperspace_block_rank(&br.name).is_some())
+                {
+                    used.insert(br.name.to_ascii_uppercase());
+                } else if e.common.paperspace {
+                    used.insert("*PAPER_SPACE".to_string());
+                }
+            }
+            for (handle, name) in unclaimed_ps_iter {
+                if used.contains(&name.to_ascii_uppercase())
+                    || self
+                        .layout_block(&name, &handle)
+                        .is_some_and(|b| !b.entities.is_empty())
+                {
+                    // Use the block name when Layout1 belongs to another sheet.
+                    let label = if name.eq_ignore_ascii_case("*Paper_Space")
+                        && !out.iter().any(|(n, ..)| n.eq_ignore_ascii_case("Layout1"))
+                    {
+                        "Layout1".to_string()
+                    } else {
+                        name.clone()
+                    };
+                    out.push((label, handle, name, None));
+                }
+            }
         }
         out
     }

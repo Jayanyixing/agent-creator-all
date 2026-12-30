@@ -32,7 +32,7 @@ SketchUp 桥用 9876，桌面 Blender 桥用 9877，可选 Blender Lab 独立会
   # 或直接对桌面已打开场景切换鸟瞰/调日光并渲染：
   blender_render.run(camera="birdseye", sun_elevation=24, output="/path/to/out.png")
   ```
-  Live 中导入 OBJ、glTF、FBX 或 USD 默认追加到当前场景。单独查询当前场景用 `blender_render.run(info=True)`，查询指定文件会在独立后台进程读取。只有任务明确要求替换当前工程且已妥善保存工作时，传 `replace_scene=True`；Live 中打开另一份 .blend 也需要这一参数。导入文件时的替换相当于 **文件 → 新建** 一个空文件：未保存的场景数据会丢失，但偏好设置和已启用的插件保持不变，MCP 连接不会中断。
+  Live 中导入 OBJ、glTF、FBX 或 USD 默认追加到当前场景。单独查询当前场景用 `blender_render.run(info=True)`，查询指定文件会在独立后台进程读取。`replace_scene` 只接受 Python 布尔值，不能传字符串。只有任务明确要求替换当前工程且已妥善保存工作时，才传 `replace_scene=True`。Live 中打开另一份 .blend 也需要这一参数。替换场景相当于用 **文件 → 新建** 打开空文件。未保存的场景数据会丢失，但偏好设置和已启用的插件保持不变，MCP 连接不会中断。
 
   每次 `execute_blender_code` 都在新命名空间执行，按需 `import`；改过脚本文件后加 `importlib.reload(blender_render)`；调 `look` 检查视口结果。
 

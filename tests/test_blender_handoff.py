@@ -97,6 +97,14 @@ def _in_blender(root):
     hard = root / "alias.blend"
     os.link(src, hard)
     initial_meshes = set(bpy.context.scene.objects)
+    # "false" and "0" are truthy in Python. A string from a caller must
+    # never opt an unsaved live project into replacing its whole scene.
+    active_scene = bpy.context.scene
+    for flag in ("false", "0", "true", 0, 1, None):
+        with check.assertRaisesRegex(ValueError, "replace_scene.*boolean"):
+            br.run(input=src, replace_scene=flag)
+        check.assertEqual(bpy.context.scene, active_scene)
+        check.assertEqual(set(bpy.context.scene.objects), initial_meshes)
     for key in ("cameras", "lights", "sun"):
         for path in (root / "missing.json", root):
             with check.assertRaisesRegex(FileNotFoundError, "--" + key):

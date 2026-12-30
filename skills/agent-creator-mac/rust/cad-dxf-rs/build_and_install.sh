@@ -55,6 +55,12 @@ for dest_dir in "$dir/dist" "$local_bin"; do
     if [ -e "$dest" ] || [ -L "$dest" ]; then paths+=("$dest"); fi
     locked="$(/usr/bin/find "${paths[@]}" -maxdepth 0 -flags +uchg,uappnd,schg,sappnd -print)"
     [ -z "$locked" ] || { echo "Locked or append-only binary destination: $locked" >&2; exit 1; }
+    # Use Darwin _DELETE_OK (sys/unistd.h) when system Perl is available.
+    if [ -x /usr/bin/perl ] && [ ! -L "$dest" ] && [ -e "$dest" ] &&
+        ! /usr/bin/perl -MPOSIX -e 'exit(!POSIX::access($ARGV[0], 1 << 12))' -- "$dest"; then
+      echo "Cannot replace binary destination: $dest" >&2
+      exit 1
+    fi
   fi
 done
 tmp_dist=""

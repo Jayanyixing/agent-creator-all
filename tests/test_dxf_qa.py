@@ -241,10 +241,12 @@ class DxfQaTest(unittest.TestCase):
         moved = self.root / "移入模型.dxf"
         entry = record.replace(" 67\n1\n", "").replace(owner, "")
         moved.write_text(raw.replace(record, "").replace(marker, marker + entry), encoding="utf-8")
+        loose = self.root / "保留图纸归属.dxf"
         for flagged in (False, True):
             content = record if flagged else record.replace(" 67\n1\n", "")
             original = raw.replace(record, content)
             self.before.write_text(original, encoding="utf-8")
+            loose.write_text(raw.replace(record, "").replace(marker, marker + content), encoding="utf-8")
             self.after.write_text(original.replace(marker, marker + content), encoding="utf-8")
             for disable in (("0", "1") if AC_NATIVE else ("1",)):
                 with self.subTest(flagged=flagged, disable=disable), patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
@@ -252,6 +254,9 @@ class DxfQaTest(unittest.TestCase):
                     self.assertEqual(result["findings"][0]["actual"], 0)
                     self.assertEqual(result["findings"][1]["reason"], "Handle not found in model space")
                     self.cli("passed", "diff", self.before, self.after, "--policy", policy)
+                    # Removing only the BLOCKS mirror does not move the
+                    # entity if ENTITIES still names the very same owner.
+                    self.cli("passed", "diff", self.after, loose, "--policy", policy)
                     self.cli("passed", "check", moved, "--rules", rules)
                     report = self.cli("failed", "diff", self.after, moved, "--policy", policy)
                     self.assertEqual([(f["handle"], f["operation"]) for f in report["findings"]],

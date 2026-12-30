@@ -108,6 +108,34 @@ check_update_flags() {
   fi
 }
 
+# Darwin sys/unistd.h defines _DELETE_OK as 1 << 12 (file and parent ACLs).
+# Batch checks via system Perl when present, otherwise retain mode/flag checks.
+check_delete_access() {
+  [[ "$OSTYPE" == darwin* ]] && [ -x /usr/bin/perl ] || return 0
+  local source="$1"
+  shift
+  /usr/bin/find "$@" ! -type l -exec /usr/bin/perl -MPOSIX -e '
+    my $src = shift;
+    for (@ARGV) {
+      next if POSIX::access($_, 1 << 12);
+      if (length($src)) {
+        my $path = $src;
+        for my $part (split m{/}, $_) {
+          $path .= "/$part";
+          die "Cannot replace: $_\n" if -l $path;
+        }
+        next if -d $_ && -d $path;
+        # A checksum sync retains equal regular files in place.
+        if (-f $_ && -f $path) {
+          require File::Compare;
+          next if File::Compare::compare($_, $path) == 0;
+        }
+      }
+      die "Cannot replace or remove: $_\n";
+    }
+  ' -- "$source" {} +
+}
+
 # Check the paths rsync will back up and replace. A dry run alone does
 # not read the contents of destination-only files or try to remove them.
 check_sync_tree() (
@@ -124,6 +152,7 @@ check_sync_tree() (
   done
   if [ "$1" != "$src" ]; then
     check_update_flags . \( "${skip[@]}" \) -prune -o || exit 1
+    check_delete_access "$src" . \( "${skip[@]}" \) -prune -o || exit 1
   fi
   find . \( "${skip[@]}" \) -prune -o -print0 |
     while IFS= read -r -d '' item; do
@@ -320,6 +349,7 @@ check_pending_dir() {
     # The marker and its Finder metadata are removed separately from rsync.
     if [ "$dry_run" = 0 ]; then
       check_update_flags "$pdir" -maxdepth 1 || return 1
+      check_delete_access "" "$pdir" -maxdepth 1 || return 1
     fi
     if ! extra="$(find "$pdir" -mindepth 1 -maxdepth 1 ! -name '.DS_Store' -exec printf x {} + 2>/dev/null)"; then
       echo "[$cl] 无法读取迁移标记目录：$pdir" >&2
@@ -507,6 +537,7 @@ for client in ${requested:-$all_clients}; do
     if [ "$previous" = "$legacy" ]; then
       # An append-only skills root permits new entries but not renaming the old one.
       check_update_flags "$root" -maxdepth 0 || exit 1
+      check_delete_access "" "$legacy" -maxdepth 0 || exit 1
       if [ ! -w "$root" ] || [ ! -x "$root" ]; then
         echo "[$client] 迁移所需目录不可写：$root" >&2
         exit 1

@@ -102,7 +102,7 @@ def _validate_dxf_record_handle(raw: str, record: str, line: int) -> None:
         raise ValueError(f"Invalid handle 0. ({record} at line {line})")
 
 
-def validate_pairs(stream, *, handle_updates=None, raw_owners=None, child_owners=None, mirrors=None):
+def validate_pairs(stream, *, handle_updates=None, raw_owners=None, child_owners=None, mirrors=None, sheet_records=None):
     """Preserve raw line/handle diagnostics before ezdxf normalizes numeric tags."""
     record = owner = ""
     in_section = False
@@ -121,13 +121,15 @@ def validate_pairs(stream, *, handle_updates=None, raw_owners=None, child_owners
     is_paper = False
     seen, spaces, layout_records = set(), {}, {}
     mirror = None
+    sheet_ends = {}
+    sheet_record = None
     parent_handle = parent_owner = None
     child_index = 0
     has_handleless_entity = False
     line = 0
 
     def _finish_record():
-        nonlocal has_handleless_entity, parent_handle, parent_owner, child_index, block_name, mirror
+        nonlocal has_handleless_entity, parent_handle, parent_owner, child_index, block_name, mirror, sheet_record
         if section in ("TABLES", "OBJECTS") and record_handle:
             # Record definitions share the same namespace as geometry.
             if record_handle in seen:
@@ -140,6 +142,8 @@ def validate_pairs(stream, *, handle_updates=None, raw_owners=None, child_owners
         child = record in ("VERTEX", "ATTRIB", "SEQEND")
         if record == "BLOCK":
             block_name = record_name
+        elif record == "ENDBLK" and re.fullmatch(r"\*PAPER_SPACE[0-9]+", block_name):
+            sheet_ends[block_name] = record_start_line - 1
 
         # Allow one mirror of a layout record from BLOCKS in ENTITIES.
         # Compare complete sequences, including children, before ezdxf reads them.
@@ -160,6 +164,17 @@ def validate_pairs(stream, *, handle_updates=None, raw_owners=None, child_owners
                 mirrors.append((*mirror, line - 2))
                 mirror = None
             return
+        if sheet_records is not None and section == "ENTITIES":
+            # ezdxf only places loose records in Model or the active sheet.
+            # Keep each numbered sheet's complete parent/children together.
+            if not child:
+                dest = sheet_ends.get(spaces.get(record_owner))
+                if dest is not None:
+                    sheet_record = (dest, record_start_line - 1)
+            if sheet_record is not None and expect_seqend is None:
+                dest, start = sheet_record
+                sheet_records.setdefault(dest, []).append((start, line - 2))
+                sheet_record = None
         if child:
             if record == "SEQEND" and section == "BLOCKS" and parent_handle in layout_records:
                 name, start, _ = layout_records[parent_handle]
@@ -409,7 +424,7 @@ def _same_layout_record(lines, start, end, other, stop):
     return True
 
 
-def _normalize_for_ezdxf(text: str, handle_updates: dict[int, str], mirrors=()) -> str:
+def _normalize_for_ezdxf(text: str, handle_updates: dict[int, str], mirrors=(), sheet_records=None) -> str:
     """Apply handle edits by physical line and normalize section and header names."""
     lines = io.StringIO(text, newline=None).readlines()
     for index, canonical in handle_updates.items():
@@ -449,6 +464,14 @@ def _normalize_for_ezdxf(text: str, handle_updates: dict[int, str], mirrors=()) 
                 eol = lines[i + 1][len(lines[i + 1].rstrip("\r\n")):]
                 out[i + 1] = v.upper() + eol
         i += 2
+    # Rehome loose numbered-sheet records in the in-memory reader input.
+    # Preserve physical indices until all handle and mirror checks are done.
+    for dest, records in (sheet_records or {}).items():
+        parts = []
+        for start, end in records:
+            parts.extend(out[start:end])
+            out[start:end] = [""] * (end - start)
+        out[dest] = "".join(parts) + out[dest]
     return "".join(out)
 
 
@@ -481,11 +504,13 @@ def read_dxf(path, *, require_handles: bool = False, raw_owners=None, child_owne
     stream = io.StringIO(text, newline=None)
     handle_updates = {}
     mirrors = []
+    sheet_records = {}
     has_handleless = validate_pairs(stream, handle_updates=handle_updates, raw_owners=raw_owners,
-                                    child_owners=child_owners, mirrors=mirrors)
+                                    child_owners=child_owners, mirrors=mirrors, sheet_records=sheet_records)
     if require_handles and has_handleless:
         raise ValueError("Expected a hexadecimal DXF entity handle")
-    doc = ezdxf.read(io.StringIO(_normalize_for_ezdxf(text, handle_updates, mirrors), newline=None))
+    normalized = _normalize_for_ezdxf(text, handle_updates, mirrors, sheet_records)
+    doc = ezdxf.read(io.StringIO(normalized, newline=None))
     return doc, hashlib.sha256(data).hexdigest()
 
 

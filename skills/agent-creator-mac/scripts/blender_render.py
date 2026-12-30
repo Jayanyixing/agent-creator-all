@@ -1734,8 +1734,10 @@ def _configure_render(bpy, sc, engine: str, samples: int, width: int, height: in
     return device_used
 
 
-def run(input_path: str | Path | None = None, *, replace_scene=False, **kwargs) -> dict:
+def run(input_path: str | Path | None = None, *, replace_scene: bool = False, **kwargs) -> dict:
     """In-Blender entry point (for live blender-mcp execute_blender_code calls)."""
+    if not isinstance(replace_scene, bool):
+        raise ValueError("Option 'replace_scene' must be a boolean")
     ns = parse_args([])
     defaults = vars(parse_args([]))
     ns.input = Path(input_path) if input_path else None
