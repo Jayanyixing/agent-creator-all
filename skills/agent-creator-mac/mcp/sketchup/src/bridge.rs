@@ -11,7 +11,16 @@ use std::{
 
 const MAX_RESPONSE: u64 = 64 * 1024 * 1024;
 pub(crate) const VERSION: &str = "1.10.0";
+/// The caller must still validate the tool-specific receipt after a reply.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Dispatch {
+    NotSent,
+    Unconfirmed,
+    Replied,
+}
+
 pub(crate) struct Bridge {
+    pub(crate) dispatch: Dispatch,
     host: String,
     port: u16,
     timeout: Duration,
@@ -78,6 +87,7 @@ fn candidates(port: u16) -> Vec<String> {
 impl Bridge {
     pub(crate) fn new() -> Self {
         Self {
+            dispatch: Dispatch::NotSent,
             host: setting("SKETCHUP_MCP_HOST").unwrap_or_else(|| "127.0.0.1".into()),
             port: number("SKETCHUP_MCP_PORT", 9876., 65535.).round() as u16,
             timeout: Duration::from_secs_f64(number("SKETCHUP_MCP_TIMEOUT", 120., 3600.)),
@@ -162,6 +172,7 @@ impl Bridge {
         label: &str,
         token: Option<String>,
     ) -> Result<Value, String> {
+        self.dispatch = Dispatch::NotSent;
         self.seq = self.seq.wrapping_add(1);
         let expires = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -196,6 +207,8 @@ impl Bridge {
             ),
             _ => format!("SketchUp connection error ({e}).{}", hint(label)),
         };
+        // A partial write or lost response cannot rule out execution.
+        self.dispatch = Dispatch::Unconfirmed;
         socket.write_all(&bytes).map_err(failure)?;
         let mut line = Vec::new();
         BufReader::new(socket)
@@ -218,6 +231,17 @@ impl Bridge {
             .map_err(|e| format!("Invalid JSON response from SketchUp: {e}.{}", hint(label)))?;
         if reply["id"] != self.seq {
             return Err(format!("SketchUp response ID mismatch.{}", hint(label)));
+        }
+        if denied(&reply) {
+            self.dispatch = Dispatch::NotSent;
+        } else if (reply["ok"] == true
+            && reply.get("result").is_some()
+            && reply.get("error").is_none())
+            || (reply["ok"] == false
+                && reply["error"].as_str().is_some_and(|e| !e.is_empty())
+                && reply.get("result").is_none())
+        {
+            self.dispatch = Dispatch::Replied;
         }
         Ok(reply)
     }

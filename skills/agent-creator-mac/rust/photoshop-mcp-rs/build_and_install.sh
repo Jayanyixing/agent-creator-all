@@ -49,6 +49,13 @@ for dest_dir in "$dir/dist" "$local_bin"; do
   dest="$dest_dir/$bin_name"
   [ ! -d "$dest" ] || { echo "Invalid binary destination: $dest" >&2; exit 1; }
   [ -w "$dest_dir" ] && [ -x "$dest_dir" ] || { echo "Unwritable binary destination dir: $dest_dir" >&2; exit 1; }
+  # Finder locks can prevent the second rename after both stages succeed.
+  if [[ "$OSTYPE" == darwin* ]]; then
+    paths=("$dest_dir/.")
+    if [ -e "$dest" ] || [ -L "$dest" ]; then paths+=("$dest"); fi
+    locked="$(/usr/bin/find "${paths[@]}" -maxdepth 0 -flags +uchg,uappnd,schg,sappnd -print)"
+    [ -z "$locked" ] || { echo "Locked or append-only binary destination: $locked" >&2; exit 1; }
+  fi
 done
 tmp_dist=""
 tmp_local=""

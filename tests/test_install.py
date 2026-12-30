@@ -5,6 +5,7 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -100,6 +101,44 @@ class InstallTest(unittest.TestCase):
                 finally:
                     if restricted:
                         restricted.chmod(0o755)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS file flags")
+    def test_preflights_locked_files_without_blocking_exclusions_or_0444(self):
+        first = self.seed(self.codex, NEW)
+        second = self.seed(self.profile / "skills", NEW)
+        manifest = second / "SKILL.md"
+        old = second / "旧说明.md"
+        old.write_text("local")
+        marker = second / ".migration-pending/.DS_Store"
+        marker.parent.mkdir()
+        marker.write_bytes(b"metadata")
+        args = ("--client", "codex", "--client", "hermes")
+        for item, flag in ((manifest, stat.UF_IMMUTABLE), (old, stat.UF_APPEND), (marker, stat.UF_IMMUTABLE)):
+            with self.subTest(item=item):
+                original = item.stat().st_flags
+                try:
+                    os.chflags(item, original | flag)
+                    self.install(*args, code=1)
+                    self.assertTrue(item.stat().st_flags & flag)
+                    for skill in (first, second):
+                        self.assertIn("local ", (skill / "SKILL.md").read_text())
+                    self.assertFalse((self.home / "state").exists())
+                finally:
+                    os.chflags(item, original)
+
+        manifest.chmod(0o444)
+        runtime = second / RUNTIME
+        original = runtime.stat().st_flags
+        try:
+            os.chflags(runtime, original | stat.UF_IMMUTABLE)
+            self.install(*args)
+            self.assertTrue(runtime.stat().st_flags & stat.UF_IMMUTABLE)
+            self.assertEqual(runtime.read_text(), "installed runtime")
+            self.assertEqual(manifest.read_bytes(), (ROOT / "skills" / NEW / "SKILL.md").read_bytes())
+            self.assertFalse(old.exists())
+            self.assertFalse(marker.parent.exists())
+        finally:
+            os.chflags(runtime, original)
 
     def test_preflights_directory_to_file_with_protected_contents(self):
         first = self.seed(self.codex, NEW)
@@ -433,6 +472,23 @@ STUB
                     expected = 'target' if mode == 'missing' else mode
                     for installed in outputs:
                         self.assertEqual(installed.read_text(), f"#!/bin/sh\necho {expected}\n")
+
+            if sys.platform == "darwin":
+                # A locked shared binary must not leave the dist copy at a different version.
+                fresh.write_text("#!/bin/sh\necho replacement\n")
+                shared = outputs[1]
+                original = shared.stat().st_flags
+                try:
+                    os.chflags(shared, original | stat.UF_IMMUTABLE)
+                    result = subprocess.run(["bash", str(script)], env=dict(env, TEST_OUTPUT="default"),
+                                            capture_output=True, timeout=10)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertTrue(shared.stat().st_flags & stat.UF_IMMUTABLE)
+                    for installed in outputs:
+                        self.assertEqual(installed.read_text(), "#!/bin/sh\necho target\n")
+                finally:
+                    os.chflags(shared, original)
+                shared.chmod(0o444)  # still replaceable by build_all below
 
         # The aggregate entry point must publish exactly the same artifacts
         # as the four standalone scripts, also with target-specific output.

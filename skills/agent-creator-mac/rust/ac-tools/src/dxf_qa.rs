@@ -948,6 +948,9 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
     let mut blocks: Vec<DxfBlock> = Vec::new();
     let mut block_index_by_upper: HashMap<String, usize> = HashMap::new();
     let mut loose_entities: Vec<DxfEntity> = Vec::new();
+    // All record definitions share one handle namespace. Check geometry after
+    // resolving layout mirrors so a complete copy counts as one definition.
+    let mut record_handles = HashSet::new();
 
     let mut i = 0;
     let mut saw_section = false;
@@ -1104,7 +1107,7 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
                         if table_name == "DIMSTYLE" {
                             let entries = split_into_entities(&body[j..tend])?;
                             for ent in entries {
-                                validate_entity_handles(&ent, None)?;
+                                validate_entity_handles(&ent, &mut record_handles)?;
                                 if ent.dxftype == "DIMSTYLE" {
                                     if let Some(name) = ent.str_group(2) {
                                         let ds = DimStyle {
@@ -1119,7 +1122,7 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
                         } else if table_name == "BLOCK_RECORD" {
                             let entries = split_into_entities(&body[j..tend])?;
                             for ent in entries {
-                                validate_entity_handles(&ent, None)?;
+                                validate_entity_handles(&ent, &mut record_handles)?;
                                 if ent.dxftype == "BLOCK_RECORD" {
                                     if let (Some(h), Some(name)) =
                                         (ent.handle_raw(), ent.str_group(2))
@@ -1134,7 +1137,7 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
                         } else {
                             let entries = split_into_entities(&body[j..tend])?;
                             for ent in &entries {
-                                validate_entity_handles(ent, None)?;
+                                validate_entity_handles(ent, &mut record_handles)?;
                             }
                         }
                         j = tend + 1;
@@ -1205,8 +1208,8 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
                 }
             }
             "ENTITIES" => {
-                loose_entities = split_into_entities(body)?;
-                for ent in &loose_entities {
+                let entities = split_into_entities(body)?;
+                for ent in &entities {
                     if matches!(
                         ent.dxftype.as_str(),
                         "BLOCK" | "ENDBLK" | "TABLE" | "ENDTAB"
@@ -1218,11 +1221,12 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
                         ));
                     }
                 }
+                loose_entities.extend(entities);
             }
             "OBJECTS" => {
                 let objs = split_into_entities(body)?;
                 for ent in &objs {
-                    validate_entity_handles(ent, None)?;
+                    validate_entity_handles(ent, &mut record_handles)?;
                 }
             }
             _ => {}
@@ -1298,7 +1302,6 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
         }
     }
 
-    let mut geometry_handles = HashSet::new();
     for blk in &blocks {
         for ent in blk
             .block_entity
@@ -1306,7 +1309,7 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
             .chain(blk.entities.iter())
             .chain(blk.endblk_entity.iter())
         {
-            validate_entity_handles(ent, Some(&mut geometry_handles))?;
+            validate_entity_handles(ent, &mut record_handles)?;
         }
     }
 
@@ -1332,30 +1335,29 @@ fn validate_handle(val: &Value) -> Result<String, String> {
     Ok(s.to_ascii_uppercase())
 }
 
-fn validate_entity_handles(
-    ent: &DxfEntity,
-    mut seen: Option<&mut HashSet<String>>,
-) -> Result<(), String> {
+fn validate_entity_handles(ent: &DxfEntity, seen: &mut HashSet<String>) -> Result<(), String> {
     // Group 5 is an arrow block name on DIMSTYLE. Its handle uses group 105.
     let code = if ent.dxftype == "DIMSTYLE" { 105 } else { 5 };
     for (i, tag) in ent
         .body_tags()
         .into_iter()
+        // An XRECORD can store arbitrary group 5 data in its payload.
+        .take_while(|tag| {
+            !(ent.dxftype == "XRECORD" && tag.code == 100 && tag.value.trim() == "AcDbXrecord")
+        })
         .filter(|tag| tag.code == code)
         .enumerate()
     {
         let handle = validate_handle_str(&tag.value)?;
-        if let Some(handles) = seen.as_deref_mut() {
-            if i != 0 || !handles.insert(handle.clone()) {
-                return Err(format!(
-                    "Duplicate DXF handle {handle} at line {}",
-                    tag.value_line
-                ));
-            }
+        if i != 0 || !seen.insert(handle.clone()) {
+            return Err(format!(
+                "Duplicate DXF handle {handle} at line {}",
+                tag.value_line
+            ));
         }
     }
     for sub in &ent.sub_entities {
-        validate_entity_handles(sub, seen.as_deref_mut())?;
+        validate_entity_handles(sub, seen)?;
     }
     Ok(())
 }
@@ -2574,6 +2576,15 @@ mod tests {
         );
         fs::write(&path, valid).unwrap();
         read_dxf(&path).unwrap();
+
+        // A later ENTITIES section cannot hide a previously defined handle.
+        let repeated = valid.replace(
+            "0\nEOF\n",
+            "0\nSECTION\n2\nENTITIES\n0\nCIRCLE\n5\n f \n0\nENDSEC\n0\nEOF\n",
+        );
+        fs::write(&path, repeated).unwrap();
+        let error = read_dxf(&path).unwrap_err();
+        assert!(error.contains("Duplicate DXF handle F"), "{error}");
     }
 
     #[test]

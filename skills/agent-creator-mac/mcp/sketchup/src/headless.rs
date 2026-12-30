@@ -677,7 +677,7 @@ pub(crate) fn normalize_file_parent(parent: &Path) -> Result<PathBuf, String> {
     Ok(resolved)
 }
 
-fn ensure_dir_tracking(dir: &Path, created: &mut Vec<PathBuf>) -> Result<(), String> {
+pub(crate) fn ensure_dir_tracking(dir: &Path, created: &mut Vec<PathBuf>) -> Result<(), String> {
     if dir.as_os_str().is_empty() {
         return Ok(());
     }

@@ -745,23 +745,36 @@ def _watch_output(path: Path):
         return target, (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
     initial = version()
+    # A new file has no identity yet. Remember the nearest existing
+    # directory as well, allowing us to create missing subdirectories.
+    anchor = initial[0].parent
+    while not anchor.exists() and anchor != anchor.parent:
+        anchor = anchor.parent
+    directory = anchor.stat()
 
     def check():
-        if version() != initial:
+        try:
+            same_directory = os.path.samestat(directory, anchor.stat())
+        except FileNotFoundError:
+            same_directory = False
+        if not same_directory or version() != initial:
             raise RuntimeError(f"Output changed during rendering, not replacing it: {path}")
-        _check_writable_parent(path)
+        _check_writable_parent(initial[0])
 
     return check
 
 
 def _render_png(bpy, sc, path: Path, *, camera_view=False, save_scene=None):
-    path = _check_no_nondir_parent_traversal(path)
+    requested = path
+    path = _check_no_nondir_parent_traversal(requested)
     if path.is_symlink():
         raise ValueError(f"Output path must not be a symlink: {path}")
     parent = path.parent.resolve()
     parent.mkdir(parents=True, exist_ok=True)
     path = parent / path.name
-    check_output = _watch_output(path)
+    # Observe the original spelling, including directory links, even
+    # though the actual render is staged in the resolved directory.
+    check_output = _watch_output(requested)
     render = sc.render
     image = render.image_settings
     expected = (render.resolution_x, render.resolution_y)

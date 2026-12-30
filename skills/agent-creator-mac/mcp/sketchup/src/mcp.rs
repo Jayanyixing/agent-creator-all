@@ -22,6 +22,7 @@ use base64::Engine;
 use serde_json::{json, Map, Value};
 use tempfile::TempDir;
 
+use crate::bridge::Dispatch;
 use crate::ffi::FileIdentity;
 use crate::headless::{
     audit_skp_container, disabled_metadata, headless_export_obj, headless_extract_thumbnail,
@@ -1422,6 +1423,9 @@ impl McpServer {
             Err(e) => Err(format!("Cannot inspect '{}': {e}", target.display())),
         };
         let before = inspect_target()?;
+        // A desktop model may already be open through a link. Preserve that
+        // convention for Save, but never accept a new link created mid-save.
+        let active_link = explicit.is_none() && crate::native::linked_output(&target)?;
         let ruby_ver = spec.as_ref().and_then(|s| s.ruby_version_suffix());
         if ruby_ver.is_some()
             && (self.upstream_has_run_ruby == Some(false)
@@ -1482,45 +1486,64 @@ impl McpServer {
         } else {
             None
         };
-        let mut created_dirs: Vec<PathBuf> = Vec::new();
-        if let Some(parent) = target.parent() {
-            let mut cur = parent;
-            while !cur.as_os_str().is_empty() && fs::symlink_metadata(cur).is_err() {
-                created_dirs.push(cur.to_path_buf());
-                match cur.parent() {
-                    Some(p) if p != cur => cur = p,
-                    _ => break,
-                }
-            }
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Cannot create '{}': {e}", parent.display()))?;
-        }
-        let resolved_explicit = explicit.map(|_| target.to_string_lossy().into_owned());
+        let mut created_dirs = Vec::new();
+        let mut dispatch = Dispatch::NotSent;
+        let mut sent_parent = None;
         let save_result: Result<Value, String> = (|| {
-            let mut receipt = if let Some(rv) = ruby_ver {
-                self.run_ruby_json(
-                    build_save_model_versioned(&json!({
-                        "path": resolved_explicit.as_deref().unwrap_or_default(),
-                        "version": rv,
-                        "expected_path": explicit.is_none().then_some(&target),
-                    })),
-                    false,
-                )?
+            let resolved_explicit = explicit.map(|_| target.to_string_lossy().into_owned());
+            let (name, request) = if let Some(rv) = ruby_ver {
+                let code = build_save_model_versioned(&json!({
+                    "path": resolved_explicit.as_deref().unwrap_or_default(),
+                    "version": rv,
+                    "expected_path": explicit.is_none().then_some(&target),
+                }));
+                ("run_ruby", json!({"code":code, "undo_step":false}))
             } else {
                 let mut upstream_args = args.clone();
                 upstream_args.as_object_mut().unwrap().remove("version");
                 if let Some(path) = resolved_explicit.as_deref() {
                     upstream_args["path"] = json!(path);
                 }
-                let res = self.call_upstream_tool("save_model", upstream_args)?;
-                if res["isError"] == true {
-                    return Ok(res);
-                }
+                ("save_model", upstream_args)
+            };
+            crate::headless::ensure_dir_tracking(&parent, &mut created_dirs)?;
+            sent_parent = Some(save_parent_identity(&parent)?);
+            if let Some(native) = &mut self.native {
+                // Validation can fail without touching the socket. Never reuse a
+                // preceding ping/model_info's dispatch status in that case.
+                native.bridge.dispatch = Dispatch::NotSent;
+            } else {
+                self.ensure_upstream("tools/call")?;
+            }
+            let response = self.call_upstream_tool(name, request);
+            // The compatibility proxy can also wrap a lost bridge response in
+            // an MCP isError. Without a structured receipt execution is unknown.
+            dispatch = self
+                .native
+                .as_ref()
+                .map_or(Dispatch::Unconfirmed, |n| n.bridge.dispatch);
+            let res = response?;
+            if res["isError"] == true {
+                return Err(extract_tool_text(&res));
+            }
+            let invalid_envelope = self.native.is_some() && dispatch != Dispatch::Replied;
+            dispatch = Dispatch::Unconfirmed;
+            if invalid_envelope || res.get("isError").is_some_and(|e| !e.is_boolean()) {
+                return Err("Invalid save_model response".into());
+            }
+            let mut receipt = if name == "run_ruby" {
+                parse_ruby_json_result(&res)?
+            } else {
                 serde_json::from_str::<Value>(&extract_tool_text(&res))
                     .map_err(|e| format!("Unverified save_model receipt: {e}"))?
             };
-            if receipt["ok"] != true {
-                return Err(format!("SketchUp save_model failed: {receipt}"));
+            match receipt["ok"].as_bool() {
+                Some(true) => {}
+                Some(false) => {
+                    dispatch = Dispatch::Replied;
+                    return Err(format!("SketchUp save_model failed: {receipt}"));
+                }
+                None => return Err(format!("Invalid save_model receipt: {receipt}")),
             }
             let reported = Path::new(receipt["path"].as_str().ok_or("Missing saved file path")?);
             if !reported.is_absolute()
@@ -1533,6 +1556,9 @@ impl McpServer {
                     target.display()
                 ));
             }
+            // Only this matching receipt establishes a completed write.
+            // Failed readback (including a wrong format/year) can now roll back.
+            dispatch = Dispatch::Replied;
             let after = FileIdentity::from_path(&target)?;
             if before.as_ref() == Some(&after) {
                 return Err(format!(
@@ -1558,23 +1584,70 @@ impl McpServer {
             }
             Ok(ok_text(receipt))
         })();
-        if save_result.is_err()
-            || save_result
-                .as_ref()
-                .is_ok_and(|v| v.get("isError").and_then(|b| b.as_bool()) == Some(true))
-        {
-            if let Some((_dir, backup_path)) = &backup_guard {
+        // A matching path and valid header can still belong to another
+        // model if the directory or file was redirected during the call.
+        // Never restore through a linked file, even for an in-place Save.
+        let redirected = dispatch == Dispatch::Replied
+            && (save_parent_identity(&parent).ok() != sent_parent
+                || !crate::headless::normalize_file_parent(raw_parent).is_ok_and(|p| p == parent)
+                || ((!active_link || save_result.is_err())
+                    && !matches!(crate::native::linked_output(&target), Ok(false))));
+        let error = match save_result {
+            Ok(value) if !redirected => return Ok(value),
+            Ok(_) => "Cannot verify saved model at the original destination".into(),
+            Err(error) => error,
+        };
+        if dispatch == Dispatch::Unconfirmed || redirected {
+            // The bridge may have completed the save or may still be writing.
+            // Leave the file, its directories and the pre-save copy untouched.
+            let backup = if let Some((dir, path)) = backup_guard {
+                let _ = dir.keep();
+                format!(" Pre-save backup: {}", path.display())
+            } else {
+                String::new()
+            };
+            let reason = if redirected {
+                "Save destination changed"
+            } else {
+                "Save outcome unknown"
+            };
+            return Err(format!(
+                "{error}\n{reason}. Check '{}' before retrying. No rollback performed.{backup}",
+                target.display()
+            ));
+        }
+        if dispatch == Dispatch::Replied {
+            if let Some((dir, backup_path)) = backup_guard {
                 if FileIdentity::from_path(&target).ok() != before {
-                    let _ = fs::copy(backup_path, &target);
+                    // Stage beside the destination. A failed copy cannot
+                    // truncate the target or follow a replacement leaf link.
+                    let restore = (|| -> io::Result<()> {
+                        let stage = tempfile::NamedTempFile::new_in(&parent)?;
+                        fs::copy(&backup_path, stage.path())?;
+                        stage.persist(&target)?;
+                        Ok(())
+                    })();
+                    if let Err(e) = restore {
+                        let _ = dir.keep();
+                        return Err(format!(
+                            "{error}. Restore failed: {e}. Pre-save backup: {}",
+                            backup_path.display()
+                        ));
+                    }
                 }
-            } else if fs::symlink_metadata(&target).is_ok() {
-                let _ = fs::remove_file(&target);
-            }
-            for dir in &created_dirs {
-                let _ = fs::remove_dir(dir);
+            } else if let Err(e) = fs::remove_file(&target) {
+                if e.kind() != io::ErrorKind::NotFound {
+                    return Err(format!(
+                        "{error}. Could not remove '{}': {e}",
+                        target.display()
+                    ));
+                }
             }
         }
-        save_result
+        for dir in created_dirs.iter().rev() {
+            let _ = fs::remove_dir(dir);
+        }
+        Err(error)
     }
 
     fn handle_tool_call(&mut self, name: &str, raw_args: Option<Value>) -> Value {

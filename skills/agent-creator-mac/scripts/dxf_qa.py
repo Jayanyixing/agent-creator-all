@@ -115,7 +115,7 @@ def validate_pairs(stream, *, handle_updates=None, raw_owners=None, child_owners
     expect_seqend: tuple[str, str, int] | None = None
     record_start_line = 0
     appdata_depth = 0
-    in_xdata = False
+    in_payload = False
     record_handle = record_owner = None
     record_name = block_name = ""
     is_paper = False
@@ -128,8 +128,13 @@ def validate_pairs(stream, *, handle_updates=None, raw_owners=None, child_owners
 
     def _finish_record():
         nonlocal has_handleless_entity, parent_handle, parent_owner, child_index, block_name, mirror
-        if section == "TABLES" and record == "BLOCK_RECORD" and record_handle:
-            spaces[record_handle] = record_name
+        if section in ("TABLES", "OBJECTS") and record_handle:
+            # Record definitions share the same namespace as geometry.
+            if record_handle in seen:
+                raise ValueError(f"Duplicate DXF handle {record_handle} at line {record_start_line}")
+            seen.add(record_handle)
+            if section == "TABLES" and record == "BLOCK_RECORD":
+                spaces[record_handle] = record_name
         if not in_record or section not in ("BLOCKS", "ENTITIES"):
             return
         child = record in ("VERTEX", "ATTRIB", "SEQEND")
@@ -188,7 +193,7 @@ def validate_pairs(stream, *, handle_updates=None, raw_owners=None, child_owners
             record_name = ""
             is_paper = False
             appdata_depth = 0
-            in_xdata = False
+            in_payload = False
             if expect_seqend is not None:
                 parent_kind, allowed_sub, start_ln = expect_seqend
                 if value == "SEQEND":
@@ -290,7 +295,7 @@ def validate_pairs(stream, *, handle_updates=None, raw_owners=None, child_owners
                 raise ValueError(f"Unexpected stray tag (group {code}) outside record in {section} section at line {line}")
         elif (
             appdata_depth == 0
-            and not in_xdata
+            and not in_payload
             and in_record
             and section in ("TABLES", "BLOCKS", "ENTITIES", "OBJECTS")
             and code in (330, 105 if record == "DIMSTYLE" else 5)
@@ -298,10 +303,9 @@ def validate_pairs(stream, *, handle_updates=None, raw_owners=None, child_owners
             if code != 330:
                 _validate_dxf_record_handle(value, record, line)
                 owner = value
-                if record_handle is not None and section in ("BLOCKS", "ENTITIES"):
+                if record_handle is not None:
                     raise ValueError(f"Duplicate DXF handle tag on {record} at line {line}")
-                if record_handle is None:
-                    record_handle = value.upper()
+                record_handle = value.upper()
             elif record_owner is None:
                 record_owner = value.upper()
             # ezdxf resolves layout owners during loading, before snapshot() can normalize tags.
@@ -318,9 +322,10 @@ def validate_pairs(stream, *, handle_updates=None, raw_owners=None, child_owners
                 elif value == "}":
                     appdata_depth = max(0, appdata_depth - 1)
                 continue
-            if code == 1001:
-                in_xdata = True
-            if not appdata_depth and not in_xdata:
+            # XDATA and AcDbXrecord payloads can contain references or arbitrary data.
+            if code == 1001 or (code == 100 and record == "XRECORD" and value == "AcDbXrecord"):
+                in_payload = True
+            if not appdata_depth and not in_payload:
                 if code in (2, 3) and record in ("BLOCK", "BLOCK_RECORD") and not record_name:
                     record_name = value.upper()
             kind = TYPE_TABLE.get(code)
@@ -334,11 +339,11 @@ def validate_pairs(stream, *, handle_updates=None, raw_owners=None, child_owners
                 except ValueError as exc:
                     raise ValueError(f"Invalid {record} (handle {owner}) group {code} "
                                      f"value {value!r} at line {line}") from exc
-                if code == 67 and not appdata_depth and not in_xdata:
+                if code == 67 and not appdata_depth and not in_payload:
                     is_paper = number != 0
                 if (
                     appdata_depth == 0
-                    and not in_xdata
+                    and not in_payload
                     and section in ("ENTITIES", "BLOCKS")
                     and record == "INSERT"
                     and code == 66
@@ -383,13 +388,33 @@ def _sniff_dxf_header_meta(payload: bytes) -> tuple[str, str]:
     return acadver, codepage
 
 
+def _same_layout_record(lines, start, end, other, stop):
+    """Compare complete records by DXF group type while preserving literal text."""
+    if end - start != stop - other:
+        return False
+    for i, j in zip(range(start, end, 2), range(other, stop, 2)):
+        code = int(lines[i])
+        if code != int(lines[j]):
+            return False
+        left, right = lines[i + 1], lines[j + 1]
+        if left == right:
+            continue
+        kind = TYPE_TABLE.get(code)
+        if kind in (float, int) and kind(left) == kind(right):
+            continue
+        if _is_handle_group(code) and left.strip().upper() == right.strip().upper():
+            continue
+        return False
+    return True
+
+
 def _normalize_for_ezdxf(text: str, handle_updates: dict[int, str], mirrors=()) -> str:
     """Apply handle edits by physical line and normalize section and header names."""
     lines = io.StringIO(text, newline=None).readlines()
     for index, canonical in handle_updates.items():
         lines[index] = canonical + "\n"
     for key, start, end, other, stop in mirrors:
-        if lines[start:end] != lines[other:stop]:
+        if not _same_layout_record(lines, start, end, other, stop):
             raise ValueError(f"Duplicate DXF handle {key} at line {other + 1}")
         # Retain ENTITIES so ezdxf resolves POLYLINE/INSERT child owners normally.
         lines[start:end] = [""] * (end - start)
@@ -674,9 +699,13 @@ def run_rules(doc, contract, findings, *, owners=None):
         findings.append(dict(item, status="passed" if ok else "failed", actual=actual))
 
 
+def _is_handle_group(code):
+    return code in (5, 105, 1005) or 320 <= code <= 369 or 390 <= code <= 399 or 480 <= code <= 481
+
+
 def _norm_diff_tag(tag):
     code = tag.code
-    if (code in (5, 105, 1005) or 320 <= code <= 369 or 390 <= code <= 399 or 480 <= code <= 481) and isinstance(tag.value, str):
+    if _is_handle_group(code) and isinstance(tag.value, str):
         return (code, tag.value.strip().upper())
     return tag
 

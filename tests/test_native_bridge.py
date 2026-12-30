@@ -629,3 +629,156 @@ class NativeBridgeTest(unittest.TestCase):
                 self.assertEqual([q["cmd"] for q in calls], ["save_model"])
                 self.error(replies[0], "save reached")
                 self.assertFalse(target.parent.exists())
+
+    def test_save_ambiguous_receipts_keep_written_model_and_recoverable_original(self):
+        from test_sketchup_mcp import _make_synthetic_skp
+
+        original = self.home / "original.skp"
+        _make_synthetic_skp(original, "25.1.123")
+        old = original.read_bytes()
+        for label, reply, mode in [
+            ("new", DROP, "new"),
+            ("overwritten", DROP, "overwrite"),
+            ("timeout", WAIT, "active"),
+            ("wrong_id", b'{"id":987,"ok":true,"result":{}}', "overwrite"),
+            ("malformed", b'{', "overwrite"),
+            ("empty", {}, "new"),
+            ("missing_payload", {"ok": True}, "new"),
+            ("bad_receipt", success({"ok": True}), "overwrite"),
+            ("no_status", success({"result": "invalid"}), "overwrite"),
+            ("legacy_drop", DROP, "legacy"),
+            ("legacy_invalid", success({"stdout": "no receipt"}), "legacy"),
+        ]:
+            with self.subTest(label=label):
+                target = self.home / label / "模型.skp"
+                if mode != "new":
+                    target.parent.mkdir()
+                    target.write_bytes(old)
+                legacy = mode == "legacy"
+                args = dict(version="2020" if legacy else "2026", overwrite=mode != "new")
+                if mode != "active":
+                    args["path"] = str(target)
+                expected = self.home / "written.skp"
+                _make_synthetic_skp(expected, "20.2.172" if legacy else "26.0.428", include_zip=not legacy)
+
+                def respond(q):
+                    if q["cmd"] == "model_info":
+                        return success({"path": str(target)})
+                    if q["cmd"] == "ping":
+                        return success({"sketchup": "26.0.428", "model": "model"})
+                    target.write_bytes(expected.read_bytes())
+                    return reply
+
+                results, calls = self.call([("save_model", args)], respond, SKETCHUP_MCP_TIMEOUT="1")
+                commands = (["model_info"] if mode == "active" else [])
+                commands += ["run_ruby"] if legacy else ["ping", "save_model"]
+                self.assertEqual([q["cmd"] for q in calls], commands)
+                self.error(results[0], "Save outcome unknown")
+                message = text(results[0])
+                self.assertIn(str(target), message)
+                self.assertEqual(target.read_bytes(), expected.read_bytes())
+                if mode == "new":
+                    self.assertNotIn("Pre-save backup:", message)
+                else:
+                    backup = Path(message.split("Pre-save backup: ")[-1])
+                    self.assertTrue(backup.is_absolute())
+                    self.assertEqual(backup.read_bytes(), old)
+
+    def test_save_preserves_a_redirected_destination(self):
+        from test_sketchup_mcp import _make_synthetic_skp
+
+        for reply_ok in (False, True):
+            for mode in ("directory", "link", "hardlink"):
+                with self.subTest(mode=mode, reply_ok=reply_ok):
+                    dest = self.home / f"{mode}-{reply_ok}"
+                    dest.mkdir()
+                    target = dest / "model.skp"
+                    target.write_bytes(b"original")
+                    other = self.home / (dest.name + "-other")
+                    other.mkdir()
+                    external = other / target.name
+                    _make_synthetic_skp(external, "26.0.428")
+                    independent = external.read_bytes()
+
+                    def respond(q):
+                        self.assertEqual(q["cmd"], "save_model")
+                        if mode == "directory":
+                            dest.rename(self.home / (dest.name + "-moved"))
+                            dest.symlink_to(other, target_is_directory=True)
+                        else:
+                            target.unlink()
+                            if mode == "hardlink":
+                                os.link(external, target)
+                            else:
+                                target.symlink_to(external)
+                        if reply_ok:
+                            return success({"ok": True, "path": str(target)})
+                        return {"ok": False, "error": "save failed"}
+
+                    results, calls = self.call([("save_model", dict(path=str(target), overwrite=True))], respond)
+                    self.assertEqual(len(calls), 1)
+                    self.error(results[0], "Save destination changed")
+                    self.assertEqual(external.read_bytes(), independent)
+                    self.assertTrue(external.samefile(target))
+                    backup = Path(text(results[0]).split("Pre-save backup: ")[-1])
+                    self.assertEqual(backup.read_bytes(), b"original")
+
+    def test_save_definite_failure_and_corrupt_completed_save_still_roll_back(self):
+        for label in ("bridge", "receipt", "corrupt"):
+            for existing in (False, True):
+                with self.subTest(label=label, existing=existing):
+                    root = self.home / (label + str(existing))
+                    target = root / "nested" / "m.skp"
+                    if existing:
+                        target.parent.mkdir(parents=True)
+                        target.write_bytes(b"original")
+
+                    def respond(q):
+                        target.write_bytes(b"partial")
+                        if label == "bridge":
+                            return {"ok": False, "error": "write failed"}
+                        return success({"ok": label == "corrupt", "path": str(target)})
+
+                    results, calls = self.call(
+                        [("save_model", dict(path=str(target), overwrite=existing))], respond)
+                    self.assertEqual([q["cmd"] for q in calls], ["save_model"])
+                    self.assertTrue(results[0].get("isError"))
+                    self.assertNotIn("outcome unknown", text(results[0]))
+                    if existing:
+                        self.assertEqual(target.read_bytes(), b"original")
+                    else:
+                        self.assertFalse(root.exists())
+                    self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_save_lost_compatibility_proxy_reply_does_not_undo_a_write(self):
+        import sys
+        # A local stdio substitute for the opt-in upstream process. No Node
+        # installation, desktop or external socket is involved.
+        self.no_node = Path(sys.executable)
+        stub = self.home / "proxy.py"
+        stub.write_text("""
+import json, sys
+from pathlib import Path
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req:
+        continue
+    if req['method'] == 'tools/call':
+        target = Path(req['params']['arguments']['path'])
+        target.write_bytes(b'new bytes')
+        with open('dispatched', 'a') as f:
+            f.write('1')
+        break
+    print(json.dumps({'jsonrpc':'2.0', 'id':req['id'], 'result':{}}), flush=True)
+""")
+        target = self.home / "model.skp"
+        target.write_bytes(b"old bytes")
+        results, calls = self.call(
+            [("save_model", dict(path=str(target), overwrite=True))], lambda q: success({}),
+            SKETCHUP_MCP_UPSTREAM=str(stub))
+        self.assertFalse(calls)
+        self.assertEqual((self.home / "dispatched").read_text(), "1")
+        self.error(results[0], "Save outcome unknown")
+        self.assertEqual(target.read_bytes(), b"new bytes")
+        backup = Path(text(results[0]).split("Pre-save backup: ")[-1])
+        self.assertEqual(backup.read_bytes(), b"old bytes")

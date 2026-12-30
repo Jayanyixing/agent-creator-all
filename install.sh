@@ -95,6 +95,19 @@ sync_checksum() {
   if sync_file "$1" "$2"; then cksum < "$1/$2"; fi
 }
 
+# Finder locks and append-only flags prevent rename/unlink even in writable
+# directories. Check the destination tree in one pass, without following links.
+# A plain 0444 file can still be replaced by its directory owner.
+check_update_flags() {
+  local locked
+  [[ "$OSTYPE" == darwin* ]] || return 0
+  locked="$(/usr/bin/find "$@" -flags +uchg,uappnd,schg,sappnd -print -quit)" || return 1
+  if [ -n "$locked" ]; then
+    echo "文件已锁定或仅允许追加，未覆盖：$locked" >&2
+    return 1
+  fi
+}
+
 # Check the paths rsync will back up and replace. A dry run alone does
 # not read the contents of destination-only files or try to remove them.
 check_sync_tree() (
@@ -109,6 +122,9 @@ check_sync_tree() (
       /*) skip+=( -o -path ".$pattern" ) ;;
     esac
   done
+  if [ "$1" != "$src" ]; then
+    check_update_flags . \( "${skip[@]}" \) -prune -o || exit 1
+  fi
   find . \( "${skip[@]}" \) -prune -o -print0 |
     while IFS= read -r -d '' item; do
       if [ -L "$item" ]; then
@@ -300,6 +316,10 @@ check_pending_dir() {
     if [ -L "$pdir/.DS_Store" ] || { [ -e "$pdir/.DS_Store" ] && [ ! -f "$pdir/.DS_Store" ]; }; then
       echo "[$cl] 迁移标记目录含异常项目，未覆盖：$pdir" >&2
       return 1
+    fi
+    # The marker and its Finder metadata are removed separately from rsync.
+    if [ "$dry_run" = 0 ]; then
+      check_update_flags "$pdir" -maxdepth 1 || return 1
     fi
     if ! extra="$(find "$pdir" -mindepth 1 -maxdepth 1 ! -name '.DS_Store' -exec printf x {} + 2>/dev/null)"; then
       echo "[$cl] 无法读取迁移标记目录：$pdir" >&2

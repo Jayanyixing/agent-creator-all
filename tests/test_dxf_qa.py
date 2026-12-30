@@ -209,6 +209,58 @@ class DxfQaTest(unittest.TestCase):
                     self.cli("pending", "check", self.after, "--rules", rules)
                     self.cli("pending", "diff", self.before, self.after, "--policy", policy)
 
+    def test_handles_are_shared_by_tables_objects_and_geometry(self):
+        doc = self.doc
+        model = doc.modelspace().block_record_handle
+        layer = doc.layers.get("墙线").dxf.handle
+        style = doc.dimstyles.get("Standard").dxf.handle
+        layout = doc.layout().dxf.handle
+        # This application payload is not a set of record definitions.
+        doc.rootdict.add_xrecord("project").reset([(5, self.wall), (5, model), (330, layer)])
+        doc.saveas(self.before)
+        raw = self.before.read_text(encoding="utf-8")
+        policy = self.root / "none.json"
+        policy.write_text('{"allow":[]}', encoding="utf-8")
+        rules = self.rules_file()
+        for disable in (("0", "1") if AC_NATIVE else ("1",)):
+            with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                self.cli("passed", "check", self.before, "--rules", rules)
+                self.cli("passed", "diff", self.before, self.before, "--policy", policy)
+                for kind, old, collision in (("LINE", self.wall, model), ("BLOCK_RECORD", model, self.wall),
+                                             ("LAYER", layer, layout), ("LAYOUT", layout, self.block_line),
+                                             ("DIMSTYLE", style, self.wall)):
+                    with self.subTest(disable=disable, kind=kind):
+                        code = 105 if kind == "DIMSTYLE" else 5
+                        prefix = f"  0\n{kind}\n{code:3}\n"
+                        self.assertIn(prefix + old + "\n", raw)
+                        altered = raw.replace(prefix + old + "\n", prefix + f" {collision.lower()} \n")
+                        self.after.write_text(altered, encoding="utf-8")
+                        result = self.cli("pending", "check", self.after, "--rules", rules)
+                        self.assertIn(f"Duplicate DXF handle {collision}", result["findings"][0]["reason"])
+                        self.cli("pending", "diff", self.before, self.after, "--policy", policy)
+
+    def test_mirrors_preserve_text_but_allow_equivalent_numbers(self):
+        model = self.doc.modelspace()
+        label = model.add_text("  M01  ", dxfattribs={"color": 3, "height": 2.5})
+        self.doc.saveas(self.before)
+        raw = self.before.read_text(encoding="utf-8")
+        start = raw.index(f"  0\nTEXT\n  5\n{label.dxf.handle}\n")
+        chunk = raw[start:raw.index("\n  0\n", start) + 1]
+        marker = f"  0\nENDBLK\n  5\n{model.block_record.endblk.dxf.handle}\n"
+        self.assertIn(marker, raw)
+        equivalent = chunk.replace(" 40\n2.5\n", "40\n2.5000\n").replace(" 62\n3\n", " 62\n003\n")
+        self.assertIn("40\n2.5000\n", equivalent)
+        self.assertIn(" 62\n003\n", equivalent)
+        policy = self.root / "none.json"
+        policy.write_text('{"allow":[]}', encoding="utf-8")
+        for disable in (("0", "1") if AC_NATIVE else ("1",)):
+            with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                for text, status in (("  M01  ", "passed"), ("M01", "pending")):
+                    payload = equivalent.replace("  M01  ", text)
+                    self.after.write_text(raw.replace(marker, payload + marker), encoding="utf-8")
+                    self.cli(status, "check", self.after, "--rules", self.rules_file())
+                    self.cli(status, "diff", self.before, self.after, "--policy", policy)
+
     def test_rule_pass_and_inputs_unchanged(self):
         content = self.before.read_bytes()
         report = self.cli("passed", "check", self.before, "--rules", self.rules_file())

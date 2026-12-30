@@ -15,7 +15,7 @@
    ```
    产物自动安装到 `~/.local/bin/sketchup-mcp-rs` 与 `$skill_dir/mcp/sketchup/dist/sketchup-mcp-rs`。运行时自动探测最新年份 `/Applications/SketchUp YYYY/.../SketchUpAPI.framework/SketchUpAPI`（可用环境变量 `SKETCHUP_API_FRAMEWORK` 覆盖）。
 2. 桌面模式使用随附的 [SU MCP Bridge 1.10.0](../mcp/sketchup/assets/bridge/)。先通过 `install_sketchup_bridge(dry_run=true)` 核对目录，再根据需要安装。也可用扩展管理器安装 [su_mcp.rbz](../mcp/sketchup/assets/bridge/su_mcp.rbz)。更新后重启 SketchUp，在 Extensions → SU MCP Bridge → Status 检查版本，保持令牌验证启用。
-3. [注册客户端](client-setup.md#mcp-注册)时运行 `~/.local/bin/sketchup-mcp-rs`。可用 `SKETCHUP_MCP_HOST`、`SKETCHUP_MCP_PORT`、`SKETCHUP_MCP_TIMEOUT` 覆盖默认地址、端口和 120 秒超时。对本机桥接，令牌失效时会查找安装目录内对应端口的令牌。只有桥在执行前明确拒绝令牌时才允许重新认证。请求发出后超时或丢失回执，先查实际状态，不自动重复写入或撤销。
+3. [注册客户端](client-setup.md#mcp-注册)时运行 `~/.local/bin/sketchup-mcp-rs`。可用 `SKETCHUP_MCP_HOST`、`SKETCHUP_MCP_PORT`、`SKETCHUP_MCP_TIMEOUT` 覆盖默认地址、端口和 120 秒超时。对本机桥接，令牌失效时会查找安装目录内对应端口的令牌。只有桥在执行前明确拒绝令牌时才允许重新认证。请求发出后超时或丢失回执，先查实际状态，不自动重复写入或撤销。保存结果不明、或保存过程中目标被改向时，工具保留现场。如果返回 `Pre-save backup`，请按该临时路径及时保留原件副本，核对目标路径与模型版本后再决定是否恢复。
 4. **开工连接检查**：
    - **纯查图/审计/转存/导出 OBJ**：直接调 `skp_headless_info` / `skp_headless_scenes` / `skp_headless_find` / `skp_headless_export_obj` / `skp_headless_save_version`，**不需要先开桌面 SketchUp**。
    - **需要桌面交互建模或视口截图**：未打开 SketchUp 时调用 `ensure_sketchup(path="/abs/target.skp")` 直接拉起本机最新版 SketchUp 打开目标文件并等待 `9876` 端口就绪；随后调用 `ping` 与 `model_info` 核对版本、完整路径与 `modified` 状态。

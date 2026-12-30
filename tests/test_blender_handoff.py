@@ -1184,6 +1184,46 @@ def _in_blender(root):
                 target.unlink()
                 check.assertEqual(device_state(), artist_devices)
 
+            # The user-facing path may point through a stable directory
+            # alias. A new target during a render belongs to someone else.
+            for mode in ("stable", "redirect", "new-parent", "new-scene-parent"):
+                workspace = root / mode
+                original = workspace / "first"
+                original.mkdir(parents=True)
+                alternate = workspace / "second"
+                alternate.mkdir()
+                current = workspace / "current"
+                swap = mode.startswith("new-")
+                if swap:
+                    current.mkdir()
+                else:
+                    current.symlink_to(original, target_is_directory=True)
+                preview = (workspace if mode == "new-scene-parent" else current) / "view.png"
+                scene_output = (current if mode == "new-scene-parent" else workspace) / "result.blend"
+
+                def change_folder(*_):
+                    if swap:
+                        current.rename(workspace / "old")
+                        current.mkdir()
+                    else:
+                        current.unlink()
+                        current.symlink_to(alternate, target_is_directory=True)
+
+                if mode == "stable":
+                    summary = br.run(output=preview, **cycles)
+                    check.assertTrue((original / "view.png").samefile(summary["output"]))
+                    continue
+                bpy.app.handlers.render_pre.append(change_folder)
+                try:
+                    with check.assertRaisesRegex(RuntimeError, "Output changed"):
+                        br.run(tile, save_blend=scene_output, output=preview, **cycles)
+                finally:
+                    bpy.app.handlers.render_pre.remove(change_folder)
+                check.assertFalse(preview.exists())
+                check.assertFalse(scene_output.exists())
+                check.assertFalse((original / "view.png").exists())
+                check.assertEqual(Path(bpy.data.filepath).resolve(), artist28.resolve())
+
             # Inject a real late save error from Blender's save handler.
             late_dir = root / "late"
             late_dir.mkdir()
