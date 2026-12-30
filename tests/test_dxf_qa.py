@@ -117,6 +117,37 @@ class DxfQaTest(unittest.TestCase):
                 self.after.write_text(raw.replace(prefix, head), encoding="utf-8")
                 self.cli("passed", "diff", self.after, self.after, "--policy", policy)
 
+    def test_diff_reports_only_parent_for_abnormal_sequence_owners(self):
+        model = self.doc.modelspace()
+        poly = model.add_polyline2d([(0, 0), (0, 10), (10, 10)])
+        ins = model.add_blockref("窗块", (0, 20))
+        attr = ins.add_attrib("NO", "A")
+        paper = self.doc.layout().block_record_handle
+        # Reactor 330s precede the real owner. Extended data follows the entity.
+        poly.vertices[1].set_reactors([paper])
+        poly.vertices[1].set_xdata("ACAD", [(1005, paper)])
+        self.doc.saveas(self.before)
+        raw = self.before.read_text(encoding="utf-8")
+        policy = self.root / "empty.json"
+        policy.write_text('{"allow":[]}', encoding="utf-8")
+        children = [(poly, poly.vertices[1]), (ins, attr), (poly, poly.seqend), (ins, ins.seqend)]
+        for disable in (("0", "1") if AC_NATIVE else ("1",)):
+            with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                ezdxf.readfile(self.before).saveas(self.after)
+                self.cli("passed", "diff", self.before, self.after, "--policy", policy)
+                for parent, child in children:
+                    with self.subTest(disable=disable, child=child.dxf.handle):
+                        prefix = f"  0\n{child.dxftype()}\n  5\n{child.dxf.handle}\n"
+                        if child is poly.vertices[1]:
+                            prefix += f"102\n{{ACAD_REACTORS\n330\n{paper}\n102\n}}\n"
+                        prefix += "330\n"
+                        old = prefix + child.dxf.owner + "\n"
+                        self.assertIn(old, raw)
+                        self.after.write_text(raw.replace(old, prefix + paper + "\n"), encoding="utf-8")
+                        report = self.cli("failed", "diff", self.before, self.after, "--policy", policy)
+                        self.assertEqual([(f["handle"], f["operation"]) for f in report["findings"]],
+                                         [(parent.dxf.handle, "modified")])
+
     def test_rule_pass_and_inputs_unchanged(self):
         content = self.before.read_bytes()
         report = self.cli("passed", "check", self.before, "--rules", self.rules_file())

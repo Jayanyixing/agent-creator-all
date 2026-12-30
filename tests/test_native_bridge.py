@@ -562,6 +562,43 @@ class NativeBridgeTest(unittest.TestCase):
         self.assertNotIn(("25.0.0", "save_model"), rev_cmds)
         self.assertFalse((self.home / "r28_rev_dir").exists())
 
+    def test_year_specific_save_preserves_changes_during_ping(self):
+        for change in ("new", "new_overwrite", "replaced", "in_place", "parent", "ancestor"):
+            with self.subTest(change=change):
+                directory = self.home / change
+                directory.mkdir()
+                parent = directory / "missing" if change == "ancestor" else directory
+                target = parent / "model.skp"
+                args = dict(version="2026", overwrite=change != "new")
+                if change != "in_place":
+                    args["path"] = str(target)
+                if change in ("replaced", "in_place"):
+                    target.write_bytes(b"original")
+
+                def respond(q):
+                    if q["cmd"] == "model_info":
+                        return success({"path": str(target)})
+                    if q["cmd"] != "ping":
+                        return {"ok": False, "error": "unexpected save"}
+                    if change in ("parent", "ancestor"):
+                        directory.rename(directory.with_suffix(".old"))
+                        directory.mkdir()
+                    else:
+                        if change == "replaced":
+                            target.rename(target.with_suffix(".old"))
+                        target.write_bytes(b"other writer")
+                    return success({"bridge": "1.10.0", "sketchup": "26.0.428", "model": "m"})
+
+                replies, calls = self.call([("save_model", args)], respond)
+                if change in ("parent", "ancestor"):
+                    self.assertEqual(list(directory.iterdir()), [])
+                else:
+                    self.assertTrue(target.exists())
+                    self.assertEqual(target.read_bytes(), b"other writer")
+                expected = ["model_info", "ping"] if change == "in_place" else ["ping"]
+                self.assertEqual([q["cmd"] for q in calls], expected)
+                self.error(replies[0], "changed")
+
     def test_year_specific_save_requires_a_usable_fresh_ping(self):
         target = self.home / "new" / "model.skp"
         initial = success({"bridge": "1.10.0", "sketchup": "26.0.428", "model": "m"})

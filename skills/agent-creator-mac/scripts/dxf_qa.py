@@ -102,7 +102,7 @@ def _validate_dxf_record_handle(raw: str, record: str, line: int) -> None:
         raise ValueError(f"Invalid handle 0. ({record} at line {line})")
 
 
-def validate_pairs(stream, *, handle_updates=None, raw_owners=None):
+def validate_pairs(stream, *, handle_updates=None, raw_owners=None, child_owners=None):
     """Preserve raw line/handle diagnostics before ezdxf normalizes numeric tags."""
     record = owner = ""
     in_section = False
@@ -117,20 +117,31 @@ def validate_pairs(stream, *, handle_updates=None, raw_owners=None):
     appdata_depth = 0
     in_xdata = False
     record_handle = record_owner = None
+    parent_handle = parent_owner = None
+    child_index = 0
     has_handleless_entity = False
     line = 0
 
     def _finish_record():
-        nonlocal has_handleless_entity
-        if (
-            in_record
-            and section in ("BLOCKS", "ENTITIES")
-            and record not in ("VERTEX", "ATTRIB", "SEQEND")
-        ):
-            if record_handle is None:
-                has_handleless_entity = True
-            elif raw_owners is not None and record_owner is not None:
-                raw_owners[record_handle] = (record_owner, section == "ENTITIES")
+        nonlocal has_handleless_entity, parent_handle, parent_owner, child_index
+        if not in_record or section not in ("BLOCKS", "ENTITIES"):
+            return
+        if record in ("VERTEX", "ATTRIB", "SEQEND"):
+            # ezdxf swaps parent and layout handles on resave. Only preserve
+            # unexpected top-level 330s, tied to their position in this sequence.
+            if (child_owners is not None and parent_handle is not None
+                    and record_owner not in (None, parent_handle, parent_owner)):
+                child_owners.setdefault(parent_handle, []).append((child_index, record_owner))
+            child_index += 1
+            if record == "SEQEND":
+                parent_handle = parent_owner = None
+            return
+        if record_handle is None:
+            has_handleless_entity = True
+        elif raw_owners is not None and record_owner is not None:
+            raw_owners[record_handle] = (record_owner, section == "ENTITIES")
+        if expect_seqend is not None:
+            parent_handle, parent_owner, child_index = record_handle, record_owner, 0
 
     for code_line in stream:
         line += 2
@@ -365,7 +376,7 @@ def _normalize_for_ezdxf(text: str, handle_updates: dict[int, str]) -> str:
     return "".join(out)
 
 
-def read_dxf(path, *, require_handles: bool = False, raw_owners=None):
+def read_dxf(path, *, require_handles: bool = False, raw_owners=None, child_owners=None):
     # Hash the same bytes the parser receives. Never save a drawing.
     data = regular_bytes(path)
     if data.startswith(b"AutoCAD Binary DXF"):
@@ -393,7 +404,8 @@ def read_dxf(path, *, require_handles: bool = False, raw_owners=None):
     text = payload.decode(encoding)
     stream = io.StringIO(text, newline=None)
     handle_updates = {}
-    has_handleless = validate_pairs(stream, handle_updates=handle_updates, raw_owners=raw_owners)
+    has_handleless = validate_pairs(stream, handle_updates=handle_updates, raw_owners=raw_owners,
+                                    child_owners=child_owners)
     if require_handles and has_handleless:
         raise ValueError("Expected a hexadecimal DXF entity handle")
     doc = ezdxf.read(io.StringIO(_normalize_for_ezdxf(text, handle_updates), newline=None))
@@ -639,7 +651,8 @@ def snapshot(doc, owners=None):
     return entities
 
 
-def run_diff(before, after, policy, findings, *, old_owners=None, new_owners=None):
+def run_diff(before, after, policy, findings, *, old_owners=None, new_owners=None,
+             old_children=None, new_children=None):
     checked_fields(policy, ("allow",))
     allowed = policy["allow"]
     if not isinstance(allowed, list):
@@ -665,6 +678,9 @@ def run_diff(before, after, policy, findings, *, old_owners=None, new_owners=Non
     # optional owner may legitimately be filled in on the next export.
     owner_changes = {k for k, (old, _) in (old_owners or {}).items()
                      if k in (new_owners or {}) and new_owners[k][0] != old}
+    old_children, new_children = old_children or {}, new_children or {}
+    owner_changes.update(k for k in old_children.keys() | new_children.keys()
+                         if old_children.get(k) != new_children.get(k))
     for key in sorted(a.keys() | b.keys(), key=lambda x: int(x, 16)):
         if key in a and key in b and a[key] == b[key] and key not in owner_changes:
             continue
@@ -704,12 +720,16 @@ def main(argv=None):
             run_rules(doc, unique_json_loads(rule_bytes), findings, owners=owners)
         else:
             old_owners, new_owners = {}, {}
-            before, inputs["before_sha256"] = read_dxf(args.before, require_handles=True, raw_owners=old_owners)
-            after, inputs["after_sha256"] = read_dxf(args.after, require_handles=True, raw_owners=new_owners)
+            old_children, new_children = {}, {}
+            before, inputs["before_sha256"] = read_dxf(
+                args.before, require_handles=True, raw_owners=old_owners, child_owners=old_children)
+            after, inputs["after_sha256"] = read_dxf(
+                args.after, require_handles=True, raw_owners=new_owners, child_owners=new_children)
             policy_bytes = regular_bytes(args.policy)
             inputs["policy_sha256"] = hashlib.sha256(policy_bytes).hexdigest()
             run_diff(before, after, unique_json_loads(policy_bytes), findings,
-                     old_owners=old_owners, new_owners=new_owners)
+                     old_owners=old_owners, new_owners=new_owners,
+                     old_children=old_children, new_children=new_children)
     except (OSError, ValueError, TypeError, AttributeError, KeyError, NotImplementedError, RecursionError, *((ezdxf.DXFError,) if ezdxf is not None else ())) as exc:
         findings.append({"check": "input_or_coverage", "status": "pending", "reason": str(exc)})
     statuses = {item["status"] for item in findings}

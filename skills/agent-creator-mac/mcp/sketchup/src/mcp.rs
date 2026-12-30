@@ -732,6 +732,21 @@ fn parse_sketchup_app_year(raw: &str) -> Option<i64> {
     }
 }
 
+// A save may need to create several directories. Pin the nearest existing
+// ancestor, ignoring timestamp changes caused by unrelated sibling files.
+fn save_parent_identity(parent: &Path) -> Result<(&Path, u64, u64), String> {
+    use std::os::unix::fs::MetadataExt;
+    for dir in parent.ancestors() {
+        match fs::metadata(dir) {
+            Ok(m) if m.is_dir() => return Ok((dir, m.dev(), m.ino())),
+            Ok(_) => return Err(format!("Not a directory: '{}'", dir.display())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("Cannot inspect '{}': {e}", dir.display())),
+        }
+    }
+    Err(format!("No existing parent for '{}'", parent.display()))
+}
+
 struct McpServer {
     cfg: McpConfig,
     init_params: Value,
@@ -1383,8 +1398,9 @@ impl McpServer {
         let raw_parent = target
             .parent()
             .ok_or_else(|| format!("Output '{}' is not a regular file", target.display()))?;
-        let target = crate::headless::normalize_file_parent(raw_parent)?.join(leaf);
-        let before = match fs::symlink_metadata(&target) {
+        let parent = crate::headless::normalize_file_parent(raw_parent)?;
+        let target = parent.join(leaf);
+        let inspect_target = || match fs::symlink_metadata(&target) {
             Ok(_) => {
                 if !target.is_file()
                     || (explicit.is_some() && crate::native::linked_output(&target)?)
@@ -1400,11 +1416,12 @@ impl McpServer {
                         target.display()
                     ));
                 }
-                Some(FileIdentity::from_path(&target)?)
+                FileIdentity::from_path(&target).map(Some)
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(format!("Cannot inspect '{}': {e}", target.display())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("Cannot inspect '{}': {e}", target.display())),
         };
+        let before = inspect_target()?;
         let ruby_ver = spec.as_ref().and_then(|s| s.ruby_version_suffix());
         if ruby_ver.is_some()
             && (self.upstream_has_run_ruby == Some(false)
@@ -1420,6 +1437,7 @@ impl McpServer {
         // overwriting files, so switching SketchUp versions mid-session (in
         // either direction) never bypasses the pre-write version check.
         if let Some(SkpVersionSpec::VersionlessYear { year: want_year }) = spec {
+            let parent_before = save_parent_identity(&parent)?;
             self.upstream_sketchup_year = None;
             let ping_res = self.handle_ping(json!({}))?;
             if ping_res.get("isError").and_then(|v| v.as_bool()) == Some(true) {
@@ -1436,6 +1454,17 @@ impl McpServer {
             if running_year != want_year {
                 return Err(format!(
                     "Cannot save SketchUp {want_year} versionless format from running SketchUp {running_year}; SketchUp 2021+ only writes its own build year (use version='2021+'/'current' or a legacy year <= 2020)"
+                ));
+            }
+            // A file that appeared during ping is not ours to overwrite or
+            // remove on failure. Recheck before entering the rollback scope.
+            if crate::headless::normalize_file_parent(raw_parent)? != parent
+                || save_parent_identity(&parent)? != parent_before
+                || !inspect_target().is_ok_and(|current| current == before)
+            {
+                return Err(format!(
+                    "Save target or parent changed during version check: '{}'",
+                    target.display()
                 ));
             }
         }

@@ -1095,6 +1095,20 @@ def _in_blender(root):
 
     artist_devices = device_state()
     cycles = dict(engine="CYCLES", samples=1, width=32, height=32)
+    # Both paths are still absent. A conflicting pair must not replace
+    # the artist's live scene, create a directory or publish a partial PNG.
+    nested = root / "outputs"
+    pairs = [(nested / "a.png", nested / "a.png" / "b.blend"),
+             (nested / "b.blend" / "a.png", nested / "b.blend"),
+             (nested / "new" / ".." / "b.blend" / "a.png", nested / "b.blend")]
+    if sys.platform == "darwin":
+        pairs.append((nested / "Café.png", nested / "CAFE\u0301.PNG" / "b.blend"))
+    for png, blend in pairs:
+        with check.assertRaisesRegex(ValueError, "separate files"):
+            br.run(tile, replace_scene=True, output=png, save_blend=blend, width=32, samples=1)
+        check.assertEqual(bpy.context.scene, sc27)
+        check.assertFalse(nested.exists())
+
     ro27 = root / "r27_ro"; ro27.mkdir(); os.chmod(ro27, 0o500)
     try:
         if os.geteuid() != 0:
@@ -1151,6 +1165,25 @@ def _in_blender(root):
             check.assertEqual(sorted(o.name for o in bpy.context.scene.objects), ["R27ArtistCam", "R27ArtistCube"])
             check.assertEqual(bpy.context.scene.render.engine, "BLENDER_EEVEE")
 
+            # A file sync or another process may update either output during rendering.
+            pair = (root / "review.png", root / "review.blend")
+            for idx, target in enumerate(pair):
+                if idx:
+                    target.write_bytes(b"previous")
+                def external_change(*_):
+                    target.write_bytes(b"another revision")
+
+                bpy.app.handlers.render_pre.append(external_change)
+                try:
+                    with check.assertRaisesRegex(RuntimeError, "Output changed"):
+                        br.run(tile, output=pair[0], save_blend=pair[1], **cycles)
+                finally:
+                    bpy.app.handlers.render_pre.remove(external_change)
+                check.assertEqual(target.read_bytes(), b"another revision")
+                check.assertFalse(pair[1 - idx].exists())
+                target.unlink()
+                check.assertEqual(device_state(), artist_devices)
+
             # Inject a real late save error from Blender's save handler.
             late_dir = root / "late"
             late_dir.mkdir()
@@ -1158,13 +1191,18 @@ def _in_blender(root):
             def block_save(*_):
                 late_dir.chmod(0o500)
 
-            bpy.app.handlers.save_pre.append(block_save)
-            try:
-                with check.assertRaises(RuntimeError):
-                    br.run(tile, save_blend=late_dir / "out.blend", **cycles)
-            finally:
-                bpy.app.handlers.save_pre.remove(block_save)
-                late_dir.chmod(0o700)
+            prior = root / "approved.png"
+            prior.write_bytes(b"existing approved preview")
+            for outputs in ({}, {"output": prior}):
+                bpy.app.handlers.save_pre.append(block_save)
+                try:
+                    with check.assertRaises(RuntimeError):
+                        br.run(tile, save_blend=late_dir / "out.blend", **outputs, **cycles)
+                finally:
+                    bpy.app.handlers.save_pre.remove(block_save)
+                    late_dir.chmod(0o700)
+            check.assertEqual(prior.read_bytes(), b"existing approved preview")
+            check.assertFalse((late_dir / "out.blend").exists())
             check.assertEqual(device_state(), artist_devices)
             check.assertEqual(Path(bpy.data.filepath).resolve(), artist28.resolve())
             check.assertEqual(sorted(o.name for o in bpy.context.scene.objects), ["R27ArtistCam", "R27ArtistCube"])

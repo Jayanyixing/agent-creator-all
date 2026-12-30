@@ -1,6 +1,7 @@
 """Exercise the installer in an isolated HOME, including old MCP paths."""
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -45,9 +46,10 @@ class InstallTest(unittest.TestCase):
 
     def test_invalid_second_client_leaves_first_unmodified(self):
         first = self.seed(self.codex, NEW)
-        problems = ["marker-file", "marker-link", "manifest-fifo"]
+        problems = ["marker-file", "marker-link", "manifest-fifo", "rust-fifo", "rust-loop"]
         if os.geteuid() != 0:
-            problems += ["legacy-inaccessible", "nested-unreadable", "nested-readonly", "unreadable-file"]
+            problems += ["legacy-inaccessible", "nested-unreadable", "nested-readonly", "unreadable-file",
+                         "rust-link", "deep-target", "pycache-file"]
         for case in problems:
             with self.subTest(case=case), tempfile.TemporaryDirectory(dir=self.home) as folder:
                 second = self.seed(Path(folder) / "skills", OLD if case == "legacy-inaccessible" else NEW)
@@ -61,6 +63,23 @@ class InstallTest(unittest.TestCase):
                 elif case == "manifest-fifo":
                     (second / "SKILL.md").unlink()
                     os.mkfifo(second / "SKILL.md")
+                elif case.startswith("rust-"):
+                    lock = second / "rust/ac-tools/Cargo.lock"
+                    lock.parent.mkdir(parents=True)
+                    if case == "rust-fifo":
+                        os.mkfifo(lock)
+                    elif case == "rust-loop":
+                        lock.symlink_to(lock)
+                    else:
+                        restricted = Path(folder) / "private"
+                        restricted.write_bytes(b"keep")
+                        lock.symlink_to(restricted)
+                elif case == "deep-target":
+                    restricted = second / "rust/ac-tools/src/nested/target"
+                    restricted.mkdir(parents=True)
+                elif case == "pycache-file":
+                    restricted = second / "__pycache__"
+                    restricted.write_bytes(b"keep")
                 elif case == "legacy-inaccessible":
                     restricted = second
                 elif case == "unreadable-file":
@@ -81,6 +100,56 @@ class InstallTest(unittest.TestCase):
                 finally:
                     if restricted:
                         restricted.chmod(0o755)
+
+    def test_rejects_source_fifo_before_sync(self):
+        current = self.seed(self.codex, NEW)
+        repo = self.home / "repo"
+        source = repo / "skills" / NEW
+        (source / "rust/ac-tools").mkdir(parents=True)
+        shutil.copy2(ROOT / "install.sh", repo / "install.sh")
+        shutil.copy2(ROOT / "skills" / NEW / "SKILL.md", source / "SKILL.md")
+        os.mkfifo(source / "rust/ac-tools/Cargo.lock")
+        self.install("--client", "codex", code=1, repo=repo)
+        self.assertIn("local ", (current / "SKILL.md").read_text())
+        self.assertFalse((self.home / "state").exists())
+
+    def test_sync_handles_newline_in_rust_source_and_preserves_unrelated_links(self):
+        first = self.seed(self.codex, NEW)
+        second = self.seed(self.profile / "skills", NEW)
+        crate = second / "rust/ac-tools"
+        (crate / "src").mkdir(parents=True)
+        (crate / "Cargo.toml").write_text("old")
+        (crate / "src/test\n.rs").write_text("old source")
+        shared = self.home / "shared lock"
+        shared.write_text("shared contents")
+        (crate / "Cargo.lock").symlink_to(shared)
+        (crate / "obsolete").symlink_to(self.home / "missing")
+        os.mkfifo(second / RUNTIME.parent / "keep")
+        self.install("--client", "codex", "--client", "hermes")
+        for skill in (first, second):
+            self.assertEqual((skill / "SKILL.md").read_bytes(), (ROOT / "skills" / NEW / "SKILL.md").read_bytes())
+        self.assertTrue((second / RUNTIME.parent / "keep").is_fifo())
+        self.assertFalse((crate / "Cargo.lock").is_symlink())
+        self.assertEqual(shared.read_text(), "shared contents")
+        backup, = (self.home / "state").glob(f"{NEW}/backups/*/hermes/{NEW}/rust/ac-tools")
+        self.assertEqual((backup / "src/test\n.rs").read_text(), "old source")
+        self.assertTrue((backup / "obsolete").is_symlink())
+
+    def test_fingerprints_do_not_follow_linked_directories(self):
+        current = self.seed(self.codex, NEW)
+        for rel, leaf in (("rust/ac-tools", "src/main.rs"), ("mcp/autocad", "requirements.txt")):
+            external = self.home / "external" / rel
+            private = external / leaf
+            private.parent.mkdir(parents=True)
+            (external / "Cargo.toml").write_text("old")
+            private.write_text("keep")
+            private.chmod(0)
+            self.addCleanup(private.chmod, 0o600)
+            (current / rel).parent.mkdir(exist_ok=True)
+            (current / rel).symlink_to(external)
+        self.install("--client", "codex")
+        self.assertFalse((current / "rust/ac-tools").is_symlink())
+        self.assertFalse((current / "mcp/autocad").is_symlink())
 
     def test_migrates_old_skill_but_keeps_configured_mcp_path(self):
         old = self.seed(self.codex)
@@ -341,8 +410,14 @@ STUB
         all_script = self.home / 'rust/build_all.sh'
         shutil.copyfile(ROOT / 'skills' / NEW / 'rust/build_all.sh', all_script)
         fresh.write_text("#!/bin/sh\necho combined\n")
-        subprocess.run(['bash', str(all_script)], env=dict(env, TEST_OUTPUT='combined'),
-                       check=True, capture_output=True, timeout=15)
+        local_bin = self.home / '.local/bin'
+        with_newline = self.home / 'installed\n'
+        local_bin.rename(with_newline)
+        local_bin.symlink_to(with_newline, target_is_directory=True)
+        result = subprocess.run(['bash', str(all_script)], env=dict(env, TEST_OUTPUT='combined'),
+                                check=True, capture_output=True, text=True, timeout=15)
+        checksums = [line.split('sha256=')[-1] for line in result.stdout.splitlines() if 'sha256=' in line]
+        self.assertEqual(checksums, [hashlib.sha256(fresh.read_bytes()).hexdigest()] * len(crates))
         for crate, name in crates:
             for installed in (self.home / crate / 'dist' / name, self.home / '.local/bin' / name):
                 self.assertEqual(installed.read_bytes(), fresh.read_bytes())

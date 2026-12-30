@@ -79,46 +79,76 @@ excludes=(
 lock=mcp/photoshop/package-lock.json
 autocad_req=mcp/autocad/requirements.txt
 
+# rsync -a copies links themselves. Don't fingerprint external trees through
+# a linked parent, or mistake their contents for incoming regular files.
+sync_file() {
+  local base="$1" rel="$2"
+  while [[ "$rel" == */* ]]; do
+    base="$base/${rel%%/*}"
+    [ ! -L "$base" ] || return 1
+    rel="${rel#*/}"
+  done
+  [ ! -L "$base/$rel" ] && [ -f "$base/$rel" ]
+}
+
+sync_checksum() {
+  if sync_file "$1" "$2"; then cksum < "$1/$2"; fi
+}
+
 # Check the paths rsync will back up and replace. A dry run alone does
 # not read the contents of destination-only files or try to remove them.
 check_sync_tree() (
   cd -- "$1" >/dev/null || exit 1
   local pattern item
   local -a skip
-  skip=( -name "$pending" -o -name '.DS_Store' -o -name '__pycache__' )
+  skip=( -name "$pending" -o -name '.DS_Store' -o -type d -name '__pycache__' )
   for pattern in "${excludes[@]}"; do
     case "$pattern" in
+      # Unlike rsync, find -path lets '*' match slashes.
+      /rust/\*/*) skip+=( -o -regex "./rust/[^/]*/${pattern##*/}" ) ;;
       /*) skip+=( -o -path ".$pattern" ) ;;
     esac
   done
   find . \( "${skip[@]}" \) -prune -o -print0 |
     while IFS= read -r -d '' item; do
-      [ ! -L "$item" ] || continue
-      if [ ! -r "$item" ] || { [ -d "$item" ] && { [ ! -w "$item" ] || [ ! -x "$item" ]; }; }; then
-        echo "无法备份或更新：$1/${item#./}" >&2
-        exit 1
+      if [ -L "$item" ]; then
+        # openrsync can open the old path before replacing it with a regular
+        # file. Links only being backed up or deleted need no readable target.
+        sync_file "$src" "${item#./}" || continue
+        [ -r "$item" ] && { [ -f "$item" ] || [ -d "$item" ]; } && continue
+      elif [ -d "$item" ]; then
+        [ -r "$item" ] && [ -x "$item" ] && { [ "$1" = "$src" ] || [ -w "$item" ]; } && continue
+      elif [ -f "$item" ]; then
+        [ -r "$item" ] && continue
+      elif [ "$1" != "$src" ] && ! sync_file "$src" "${item#./}"; then
+        # Never let a FIFO be installed or opened in place of a regular file.
+        continue
       fi
+      echo "无法备份或更新：$1/${item#./}" >&2
+      exit 1
     done
 )
 
 rust_crate_fingerprint() {
   local base="$1/$2"
-  [ -f "$base/Cargo.toml" ] || { echo ""; return; }
+  sync_file "$1" "$2/Cargo.toml" || return 0
   (
     cd -- "$base" >/dev/null
-    if [ "$2" != "rust/photoshop-mcp-rs" ] && [ -f "$1/rust/paths.rs" ]; then
-      cksum < "$1/rust/paths.rs"
+    if [ "$2" != "rust/photoshop-mcp-rs" ]; then
+      sync_checksum "$1" rust/paths.rs
     fi
-    if [ "$2" != "rust/ac-tools" ] && [ -f "$1/rust/pipe_io.rs" ]; then
-      cksum < "$1/rust/pipe_io.rs"
+    if [ "$2" != "rust/ac-tools" ]; then
+      sync_checksum "$1" rust/pipe_io.rs
     fi
-    if { [ "$2" = "rust/ac-tools" ] || [ "$2" = "rust/cad-dxf-rs" ]; } && [ -f "$1/rust/console_io.rs" ]; then
-      cksum < "$1/rust/console_io.rs"
+    if [ "$2" = "rust/ac-tools" ] || [ "$2" = "rust/cad-dxf-rs" ]; then
+      sync_checksum "$1" rust/console_io.rs
     fi
     for p in Cargo.toml Cargo.lock build.rs build_and_install.sh src assets native_data; do
-      if [ -e "$p" ]; then find "$p" -type f; fi
-    done | LC_ALL=C sort | while IFS= read -r f; do
-      printf '%s\n' "$f"
+      if [ -e "$p" ]; then
+        find "$p" \( -name "$pending" -o -name '.DS_Store' -o -type d -name '__pycache__' \) -prune -o -type f -print0
+      fi
+    done | LC_ALL=C sort -z | while IFS= read -r -d '' f; do
+      printf '%s\0' "$f"
       cksum < "$f"
     done
   ) | cksum
@@ -482,6 +512,11 @@ for client in ${requested:-$all_clients}; do
   plan_count=$((plan_count + 1))
 done
 
+if [ "$dry_run" = 0 ] && [ "$plan_count" -gt 0 ] && ! check_sync_tree "$src"; then
+  echo "无法完整检查源目录，未覆盖：$src" >&2
+  exit 1
+fi
+
 if [ "$dry_run" = 0 ] && [ "$need_backup" = 1 ]; then
   if ! backup_root="$(canonicalize_prefix "$raw_backup_base/$skill/backups/$backup_stamp")"; then
     echo "无法解析备份目录（权限不足或路径无效）：$raw_backup_base" >&2
@@ -555,8 +590,8 @@ while [ "$i" -lt "$plan_count" ]; do
     backup="$backup_root/$client/$(basename -- "$previous")"
     mkdir -p -- "$backup"
     rsync -a "${excludes[@]}" "$previous/" "$backup/"
-    if [ -f "$previous/$lock" ]; then old_lock="$(cksum < "$previous/$lock")"; fi
-    if [ -f "$previous/$autocad_req" ]; then old_ac_req="$(cksum < "$previous/$autocad_req")"; fi
+    old_lock="$(sync_checksum "$previous" "$lock")"
+    old_ac_req="$(sync_checksum "$previous" "$autocad_req")"
     old_fp_sketchup="$(rust_crate_fingerprint "$previous" "mcp/sketchup")"
     old_fp_ac_tools="$(rust_crate_fingerprint "$previous" "rust/ac-tools")"
     old_fp_cad_dxf="$(rust_crate_fingerprint "$previous" "rust/cad-dxf-rs")"
@@ -593,11 +628,11 @@ while [ "$i" -lt "$plan_count" ]; do
     rmdir -- "$dst/$pending"
   fi
   echo "[$client] 已同步到 $dst"
-  if [ -d "$dst/mcp/photoshop/node_modules" ] && [ "$old_lock" != "$(cksum < "$dst/$lock")" ]; then
+  if [ -d "$dst/mcp/photoshop/node_modules" ] && [ "$old_lock" != "$(sync_checksum "$dst" "$lock")" ]; then
     echo "  Photoshop MCP 依赖清单有变化，请在 $dst/mcp/photoshop 运行:"
     echo "  npm ci --omit=dev --omit=optional --ignore-scripts"
   fi
-  if [ -d "$dst/mcp/autocad/.venv" ] && [ "$old_ac_req" != "$(cksum < "$dst/$autocad_req")" ]; then
+  if [ -d "$dst/mcp/autocad/.venv" ] && [ "$old_ac_req" != "$(sync_checksum "$dst" "$autocad_req")" ]; then
     echo "  AutoCAD MCP 依赖清单有变化，请在 $dst/mcp/autocad 运行:"
     echo "  uv pip install --python .venv/bin/python -r requirements.txt"
   fi

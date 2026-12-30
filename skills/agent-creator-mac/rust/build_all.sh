@@ -41,6 +41,6 @@ for b in "${bins[@]}"; do
   p="$local_bin/$b"
   [ -x "$p" ] || { echo "Expected executable at $p" >&2; exit 1; }
   ver="$("$p" --version)"
-  sha="$(shasum -a 256 "$p" | awk '{print $1}')"
+  sha="$(shasum -a 256 < "$p" | awk '{print $1}')"
   printf "  %-18s %-30s sha256=%s\n" "$b" "$ver" "$sha"
 done

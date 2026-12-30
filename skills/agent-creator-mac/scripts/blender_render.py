@@ -513,8 +513,14 @@ def _check_outputs(args, src, live_project):
         if math.dist(eye, target) <= 1e-9:
             raise ValueError("Camera --eye and --target must be distinct points")
         _validate_f32_camera_pose(eye, target)
-    if args.output and args.save_blend and _same_file(args.output, args.save_blend):
-        raise ValueError("Render and scene outputs must be separate files")
+    if args.output and args.save_blend:
+        # Each output must be a file, so neither may need the other as a
+        # directory. Check before opening an input or replacing a live scene.
+        png = _check_no_nondir_parent_traversal(args.output)
+        scene = _check_no_nondir_parent_traversal(args.save_blend)
+        if (_same_file(png, scene) or any(_same_file(png, parent) for parent in scene.parents)
+                or any(_same_file(scene, parent) for parent in png.parents)):
+            raise ValueError("Render and scene outputs must be separate files, not nested paths")
     for dest, suffix in [(args.output, ".png"), (args.save_blend, ".blend")]:
         if not dest:
             continue
@@ -722,13 +728,40 @@ def _check_external_images(bpy, scene, output):
         pending.update(users.get(block, set()) - seen)
 
 
-def _render_png(bpy, sc, path: Path, *, camera_view=False):
+def _watch_output(path: Path):
+    """Do not replace an external revision that arrived during a long render."""
+    def version():
+        target = _check_no_nondir_parent_traversal(path)
+        if target.is_symlink():
+            raise ValueError(f"Output path must not be a symlink: {path}")
+        try:
+            stat = target.stat()
+        except FileNotFoundError:
+            return target, None
+        if target.is_dir():
+            raise IsADirectoryError(str(path))
+        if not target.is_file():
+            raise ValueError(f"Output is not a regular file: {path}")
+        return target, (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+    initial = version()
+
+    def check():
+        if version() != initial:
+            raise RuntimeError(f"Output changed during rendering, not replacing it: {path}")
+        _check_writable_parent(path)
+
+    return check
+
+
+def _render_png(bpy, sc, path: Path, *, camera_view=False, save_scene=None):
     path = _check_no_nondir_parent_traversal(path)
     if path.is_symlink():
         raise ValueError(f"Output path must not be a symlink: {path}")
     parent = path.parent.resolve()
     parent.mkdir(parents=True, exist_ok=True)
     path = parent / path.name
+    check_output = _watch_output(path)
     render = sc.render
     image = render.image_settings
     expected = (render.resolution_x, render.resolution_y)
@@ -738,7 +771,7 @@ def _render_png(bpy, sc, path: Path, *, camera_view=False):
               for key in ("media_type", "file_format", "color_mode", "color_depth", "views_format")
               if hasattr(image, key)}
     original_path, multiview = render.filepath, render.use_multiview
-    with tempfile.TemporaryDirectory(dir=path.parent) as temp, ExitStack() as restore:
+    with tempfile.TemporaryDirectory(dir=path.parent, ignore_cleanup_errors=True) as temp, ExitStack() as restore:
         staged = Path(temp) / "render.png"
         if camera_view:
             # A video strip replaces the still entirely, and a timeline marker
@@ -770,13 +803,22 @@ def _render_png(bpy, sc, path: Path, *, camera_view=False):
             actual = struct.unpack(">II", header[16:24])
             if actual != expected:
                 raise RuntimeError(f"Rendered PNG dimensions {actual} differ from requested {expected}")
-            staged.replace(path)
-            return list(actual)
         finally:
             render.filepath = original_path
             render.use_multiview = multiview
             for key, value in before.items():
                 setattr(image, key, value)
+
+        # Finish rendering and restore camera cuts, movie settings and the
+        # original scene output path before saving the .blend. Keep the
+        # previous preview intact if that save fails.
+        restore.close()
+        check_output()
+        if save_scene is not None:
+            save_scene()
+            check_output()
+        staged.replace(path)
+        return list(actual)
 
 
 _LIVE_ROLLBACK_COLLECTIONS = (
@@ -1094,10 +1136,20 @@ def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False
         # Render BEFORE saving --save-blend so a render failure never leaves a
         # mutated .blend on disk or overwrites the artist's open file.
         camera_view = bool(args.eye or args.camera.strip().lower() != "auto" or imported or need_bird)
-        rendered_size = _render_png(bpy, sc, args.output, camera_view=camera_view) if args.output else None
-        if args.save_blend:
+        check_blend = _watch_output(args.save_blend) if args.save_blend and args.output else None
+
+        def save_configured_scene():
+            if check_blend:
+                check_blend()
             save_copy = bool(live and not replace_scene and not (active and _same_file(args.save_blend, active)))
             _save_scene(bpy, args.save_blend, copy=save_copy)
+
+        rendered_size = None
+        if args.output:
+            rendered_size = _render_png(bpy, sc, args.output, camera_view=camera_view,
+                                        save_scene=save_configured_scene if args.save_blend else None)
+        elif args.save_blend:
+            save_configured_scene()
         return _scene_summary(bpy, sc, src, args, bounds, device_used, rendered_size)
     except Exception:
         if live_append_snap is not None:

@@ -534,6 +534,26 @@ pub struct DxfDocument {
     pub parse_warnings: Vec<String>,
 }
 
+fn paperspace_block_rank(name: &str) -> Option<(u8, u64)> {
+    const PREFIX: &[u8] = b"*Paper_Space";
+    let bytes = name.as_bytes();
+    if bytes.len() < PREFIX.len() || !bytes[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+        return None;
+    }
+    let suffix = &bytes[PREFIX.len()..];
+    if suffix.is_empty() {
+        Some((0, 0))
+    } else if suffix.iter().all(u8::is_ascii_digit) {
+        std::str::from_utf8(suffix)
+            .ok()?
+            .parse::<u64>()
+            .ok()
+            .map(|n| (1, n))
+    } else {
+        None
+    }
+}
+
 impl DxfDocument {
     /// Look up a layer case-insensitively (DXF layer names are case-insensitive).
     pub fn find_layer(&self, name: &str) -> Option<&Layer> {
@@ -561,6 +581,34 @@ impl DxfDocument {
             .iter()
             .find(|br| !br.handle.is_empty() && br.name.eq_ignore_ascii_case(name))
             .map(|br| br.handle.clone())
+    }
+
+    // An explicit ordinary BLOCK_RECORD owner overrides the group 67 fallback.
+    // Keep these records in ENTITIES for audit, but never draw them as loose
+    // geometry. Missing and unknown owners retain the legacy layout fallback.
+    fn layout_candidates(&self) -> impl Iterator<Item = &Entity> {
+        let mut ordinary: std::collections::HashSet<String> = self
+            .block_records
+            .iter()
+            .filter(|br| {
+                !br.handle.is_empty()
+                    && br.handle != "0"
+                    && !br.name.is_empty()
+                    && !br.name.eq_ignore_ascii_case("*Model_Space")
+                    && paperspace_block_rank(&br.name).is_none()
+                    && (br.layout_handle.is_empty() || br.layout_handle == "0")
+            })
+            .map(|br| br.handle.to_ascii_uppercase())
+            .collect();
+        // A LAYOUT may directly reference a nonstandard block name.
+        for layout in &self.layouts {
+            ordinary.remove(&layout.block_record_handle.to_ascii_uppercase());
+        }
+        self.entities.iter().filter(move |e| {
+            ordinary.is_empty()
+                || e.common.owner_handle.is_empty()
+                || !ordinary.contains(&e.common.owner_handle.to_ascii_uppercase())
+        })
     }
 
     /// Resolve all layouts in the document: returns `(layout_name, block_record_handle, block_name, paper_size)`.
@@ -599,7 +647,7 @@ impl DxfDocument {
                 })
                 .is_some_and(|b| !b.entities.is_empty());
             let has_paperspace = has_ps_block
-                || self.entities.iter().any(|e| {
+                || self.layout_candidates().any(|e| {
                     if !model_handle.is_empty()
                         && !e.common.owner_handle.is_empty()
                         && e.common.owner_handle.eq_ignore_ascii_case(&model_handle)
@@ -664,26 +712,6 @@ impl DxfDocument {
 
         // Second pass: pair remaining unresolved PaperSpace layouts with unclaimed `*Paper_Space*`
         // BLOCK_RECORDs or BLOCKS in canonical order (`*Paper_Space`, then `*Paper_Space0`, ...).
-        fn paperspace_block_rank(name: &str) -> Option<(u8, u64)> {
-            const PREFIX: &[u8] = b"*Paper_Space";
-            let bytes = name.as_bytes();
-            if bytes.len() < PREFIX.len() || !bytes[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
-                return None;
-            }
-            let suffix = &bytes[PREFIX.len()..];
-            if suffix.is_empty() {
-                Some((0, 0))
-            } else if suffix.iter().all(u8::is_ascii_digit) {
-                std::str::from_utf8(suffix)
-                    .ok()?
-                    .parse::<u64>()
-                    .ok()
-                    .map(|n| (1, n))
-            } else {
-                None
-            }
-        }
-
         let mut seen_ps_names: std::collections::HashSet<String> = claimed
             .iter()
             .filter_map(|h| br_by_handle.get(h))
@@ -813,7 +841,7 @@ impl DxfDocument {
         }
 
         // 2. Entities in the ENTITIES section belonging to ModelSpace.
-        for e in &self.entities {
+        for e in self.layout_candidates() {
             let belongs =
                 if !model_br.is_empty() && e.common.owner_handle.eq_ignore_ascii_case(&model_br) {
                     true
@@ -897,7 +925,7 @@ impl DxfDocument {
             other_handles.push(model_br.as_str());
         }
 
-        for e in &self.entities {
+        for e in self.layout_candidates() {
             let matches_br = !br_handle.is_empty()
                 && !e.common.owner_handle.is_empty()
                 && e.common.owner_handle.eq_ignore_ascii_case(br_handle);
@@ -924,6 +952,34 @@ impl DxfDocument {
 #[cfg(test)]
 mod tests {
     use crate::dxf::parser::parse_bytes;
+
+    #[test]
+    fn block_owned_entities_do_not_fall_back_to_a_layout() {
+        let drawing = concat!(
+            "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n",
+            "0\nBLOCK_RECORD\n5\nAF\n2\n*Model_Space\n",
+            "0\nBLOCK_RECORD\n5\nBF\n2\n*Paper_Space\n",
+            "0\nBLOCK_RECORD\n5\nCF\n2\nDoor\n",
+            "0\nBLOCK_RECORD\n5\nDF\n2\n*U27\n",
+            "0\nBLOCK_RECORD\n5\nEF\n2\n*D35\n",
+            "0\nENDTAB\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n",
+            "0\nLINE\n5\nA1\n330\n cf \n10\n0\n20\n0\n11\n100\n21\n0\n",
+            "0\nLINE\n5\nA2\n330\nCF\n67\n1\n10\n0\n20\n0\n11\n200\n21\n0\n",
+            "0\nLINE\n5\nA3\n10\n0\n20\n0\n11\n3\n21\n0\n",
+            "0\nLINE\n5\nA4\n330\nFF\n67\n1\n10\n0\n20\n0\n11\n4\n21\n0\n",
+            "0\nLINE\n5\nA5\n330\nDF\n10\n0\n20\n0\n11\n100\n21\n0\n",
+            "0\nLINE\n5\nA6\n330\nEF\n67\n1\n10\n0\n20\n0\n11\n200\n21\n0\n",
+            "0\nENDSEC\n0\nEOF\n",
+        );
+        let doc = parse_bytes(drawing.as_bytes(), "block-owner.dxf").unwrap();
+        for (name, handle, max_x) in [("Model", "A3", 3.), ("Layout1", "A4", 4.)] {
+            let (_, entities) = doc.layout_entities(name).unwrap();
+            assert_eq!(entities.len(), 1);
+            assert_eq!(entities[0].common.handle, handle);
+            let scene = crate::render::scene::build_scene(&doc, name, false).unwrap();
+            assert_eq!(scene.bbox.max_x, max_x);
+        }
+    }
 
     #[test]
     fn duplicate_block_records_use_first_available_handle() {
