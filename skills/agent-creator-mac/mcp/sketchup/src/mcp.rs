@@ -720,12 +720,25 @@ impl Drop for UpstreamClient {
 
 // ---- Server State ----
 
+fn parse_sketchup_app_year(raw: &str) -> Option<i64> {
+    let head = raw.trim().split('.').next()?.trim();
+    let n = head.parse::<i64>().ok()?;
+    if (13..=99).contains(&n) {
+        Some(2000 + n)
+    } else if (2013..=2099).contains(&n) || (3..=8).contains(&n) {
+        Some(n)
+    } else {
+        None
+    }
+}
+
 struct McpServer {
     cfg: McpConfig,
     init_params: Value,
     upstream: Option<UpstreamClient>,
     native: Option<crate::native::Desktop>,
     upstream_has_run_ruby: Option<bool>,
+    upstream_sketchup_year: Option<i64>,
 }
 
 impl McpServer {
@@ -743,12 +756,14 @@ impl McpServer {
             }),
             upstream: None,
             upstream_has_run_ruby: None,
+            upstream_sketchup_year: None,
         }
     }
 
     fn reset_upstream(&mut self) {
         self.upstream = None;
         self.upstream_has_run_ruby = None;
+        self.upstream_sketchup_year = None;
     }
 
     fn ensure_upstream(&mut self, method: &str) -> Result<&mut UpstreamClient, String> {
@@ -1288,6 +1303,13 @@ impl McpServer {
             if let Some(rr) = parsed.get("run_ruby").and_then(|v| v.as_bool()) {
                 self.upstream_has_run_ruby = Some(rr);
             }
+            if let Some(year) = parsed
+                .get("sketchup")
+                .and_then(|v| v.as_str())
+                .and_then(parse_sketchup_app_year)
+            {
+                self.upstream_sketchup_year = Some(year);
+            }
             parsed.insert(
                 "engine".into(),
                 json!(format!("sketchup-mcp-rs/{SERVER_VERSION}")),
@@ -1386,6 +1408,41 @@ impl McpServer {
                 "Saving to a legacy SKP format requires run_ruby, which is disabled".into(),
             );
         }
+        // SketchUp 2021+ is versionless and Desktop save_model only writes the
+        // running SketchUp application's own build year. Reject mismatched
+        // 2022+ targets BEFORE creating directories or overwriting files.
+        if let Some(SkpVersionSpec::VersionlessYear { year: want_year }) = spec {
+            if self.upstream_sketchup_year.is_none() {
+                let ping_res = self.handle_ping(json!({}))?;
+                if ping_res.get("isError").and_then(|v| v.as_bool()) == Some(true) {
+                    return Err(format!(
+                        "Cannot verify running SketchUp version before saving as {want_year}: {}",
+                        extract_tool_text(&ping_res)
+                    ));
+                }
+            }
+            if let Some(running_year) = self.upstream_sketchup_year {
+                if running_year != want_year {
+                    return Err(format!(
+                        "Cannot save SketchUp {want_year} versionless format from running SketchUp {running_year}; SketchUp 2021+ only writes its own build year (use version='2021+'/'current' or a legacy year <= 2020)"
+                    ));
+                }
+            }
+        }
+        let backup_guard = if before.is_some() {
+            let dir = tempfile::TempDir::new()
+                .map_err(|e| format!("Cannot prepare pre-save backup dir: {e}"))?;
+            let backup_path = dir.path().join("original.skp");
+            fs::copy(&target, &backup_path).map_err(|e| {
+                format!(
+                    "Cannot back up existing '{}' before saving: {e}",
+                    target.display()
+                )
+            })?;
+            Some((dir, backup_path))
+        } else {
+            None
+        };
         let mut created_dirs: Vec<PathBuf> = Vec::new();
         if let Some(parent) = target.parent() {
             let mut cur = parent;
@@ -1467,6 +1524,13 @@ impl McpServer {
                 .as_ref()
                 .is_ok_and(|v| v.get("isError").and_then(|b| b.as_bool()) == Some(true))
         {
+            if let Some((_dir, backup_path)) = &backup_guard {
+                if FileIdentity::from_path(&target).ok() != before {
+                    let _ = fs::copy(backup_path, &target);
+                }
+            } else if fs::symlink_metadata(&target).is_ok() {
+                let _ = fs::remove_file(&target);
+            }
             for dir in &created_dirs {
                 let _ = fs::remove_dir(dir);
             }

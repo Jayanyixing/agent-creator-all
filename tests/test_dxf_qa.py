@@ -826,6 +826,26 @@ class NativeDxfQaTest(unittest.TestCase):
                 self.cli("pending", "check", empty_ds_dxf, "--rules", dim_rules)
                 self.cli("pending", "check", sur_dxf, "--rules", sur_json_rules)
 
+        # R26 (C1 & C2 P1):
+        # 1. Deeply nested JSON rules (depth 997) must return valid JSON pending (rc=2), never RecursionError rc=1.
+        deep_rules = self.root / "r26_deep_rules.json"
+        deep_rules.write_bytes(b'{"units": 4, "checks": ' + b"[" * 997 + b"1" + b"]" * 997 + b"}")
+        # 2. Lowercase hex handle (`5\n2f`) must pass handle-targeted checks in BOTH Rust & Python.
+        lc_dxf = self.root / "r26_lowercase_handle.dxf"
+        lc_dxf.write_text(
+            "  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1027\n  9\n$INSUNITS\n 70\n4\n  0\nENDSEC\n"
+            "  0\nSECTION\n  2\nENTITIES\n"
+            "  0\nLINE\n  5\n2f\n100\nAcDbEntity\n  8\n0\n100\nAcDbLine\n 10\n0\n 20\n0\n 11\n1000\n 21\n0\n"
+            "  0\nENDSEC\n  0\nEOF\n",
+            encoding="utf-8",
+        )
+        lc_rules = self.root / "r26_lc_rules.json"
+        lc_rules.write_text(json.dumps({"units": 4, "checks": [{"kind": "length", "handle": "2f", "expected": 1000, "tolerance": 0.1}]}), encoding="utf-8")
+        for disable in ("0", "1"):
+            with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                self.cli("pending", "check", lc_dxf, "--rules", deep_rules)
+                self.cli("passed", "check", lc_dxf, "--rules", lc_rules)
+
         for disable in ("0", "1"):
             with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
                 self.cli("pending", "check", f"{gb_dxf}/", "--rules", gb_rules)

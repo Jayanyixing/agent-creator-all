@@ -428,6 +428,8 @@ class NativeBridgeTest(unittest.TestCase):
         v26_target = self.home / "r23_v26_noruby" / "new.skp"
 
         def write_v26(q):
+            if q["cmd"] == "ping":
+                return success({"bridge": "1.10.0", "sketchup": "26.0.428", "model": "m"})
             p = Path(q["params"]["path"])
             import io, zipfile
             header = "\ufeffSketchUp Model\ufeff{26.0.428}\ufeff".encode("utf-16-le")
@@ -449,4 +451,58 @@ class NativeBridgeTest(unittest.TestCase):
         self.assertFalse(legacy_root.exists())
         saved = self.ok(results[1])
         self.assertTrue(saved["version_verified"])
-        self.assertEqual([q["cmd"] for q in calls], ["save_model"])
+        self.assertEqual([q["cmd"] for q in calls], ["ping", "save_model"])
+
+        # 3. R26 (M4 P1): VersionlessYear mismatch (e.g. version='2025' on SketchUp 2026) must
+        #    reject BEFORE overwriting active/existing .skp or creating orphan subdirs/files, AND
+        #    even a lying bridge that passes ping but writes wrong bytes restores existing files
+        #    and removes newly created unverified files & dirs.
+        active_skp = self.home / "r26_active.skp"
+        precious_skp = self.home / "r26_precious.skp"
+        orig_active = b"ACTIVE_ORIG_" + b"A" * 2048
+        orig_precious = b"PRECIOUS_ORIG_" + b"B" * 2048
+        active_skp.write_bytes(orig_active)
+        precious_skp.write_bytes(orig_precious)
+        new_sub_2025 = self.home / "r26_new_2025" / "nested" / "brand_new.skp"
+
+        def mock_su26(q):
+            if q["cmd"] == "ping":
+                return success({"bridge": "1.10.0", "sketchup": "26.0.428", "model": "r26_active"})
+            if q["cmd"] == "model_info":
+                return success({"path": str(active_skp), "title": "r26_active"})
+            return write_v26(q)
+
+        res_mism, calls_mism = self.call(
+            [
+                ("save_model", {"version": "2025"}),
+                ("save_model", {"path": str(precious_skp), "version": "2025", "overwrite": True}),
+                ("save_model", {"path": str(new_sub_2025), "version": "2025"}),
+            ],
+            mock_su26,
+        )
+        for r in res_mism:
+            self.error(r, "Cannot save SketchUp 2025")
+        self.assertNotIn("save_model", [q["cmd"] for q in calls_mism])
+        self.assertEqual(active_skp.read_bytes(), orig_active)
+        self.assertEqual(precious_skp.read_bytes(), orig_precious)
+        self.assertFalse((self.home / "r26_new_2025").exists())
+
+        # Lying bridge claims SketchUp 25.0.0 in ping, then writes a 26.0.428 file:
+        # existing file must be restored byte-for-byte, and new file + parent dirs must be cleaned up.
+        lying_new = self.home / "r26_lying_dir" / "nested" / "out.skp"
+        def mock_lying(q):
+            if q["cmd"] == "ping":
+                return success({"bridge": "1.10.0", "sketchup": "25.0.0", "model": "r26_active"})
+            return write_v26(q)
+
+        res_lie, _ = self.call(
+            [
+                ("save_model", {"path": str(precious_skp), "version": "2025", "overwrite": True}),
+                ("save_model", {"path": str(lying_new), "version": "2025"}),
+            ],
+            mock_lying,
+        )
+        for r in res_lie:
+            self.error(r, "failed readback verification")
+        self.assertEqual(precious_skp.read_bytes(), orig_precious)
+        self.assertFalse((self.home / "r26_lying_dir").exists())

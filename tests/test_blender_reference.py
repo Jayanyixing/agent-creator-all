@@ -519,6 +519,65 @@ def _in_blender(root):
         rep_ad_eevee = probe["run"](dict(out=root / "r25_ad_eevee", render=False, objects=["R25AdaptBox"]))
         check.assertFalse(rep_ad_eevee["objects"][0]["render_geometry_may_differ"], rep_ad_eevee)
 
+    # 15. R26 (M2 & M3 P1): Geometry Nodes Is Viewport (direct & nested group) and Cycles true
+    #     material displacement (DISPLACEMENT & BOTH, including GN Set Material) must set
+    #     render_geometry_may_differ=True and withhold section_probe pass.
+    sc_r23.render.engine = "CYCLES"
+    bpy.ops.mesh.primitive_grid_add(size=2.0, x_subdivisions=4, y_subdivisions=4, location=(0, 0, 0))
+    gn_obj = bpy.context.active_object
+    gn_obj.name = "R26GNIsViewport"
+    gn_mod = gn_obj.modifiers.new("GN", "NODES")
+    sub_ng = bpy.data.node_groups.new("R26SubIV", "GeometryNodeTree")
+    sub_ng.interface.new_socket(name="IsVP", in_out="OUTPUT", socket_type="NodeSocketBool")
+    sub_out = sub_ng.nodes.new("NodeGroupOutput")
+    sub_iv = sub_ng.nodes.new("GeometryNodeIsViewport")
+    sub_ng.links.new(sub_iv.outputs["Is Viewport"], sub_out.inputs["IsVP"])
+    ng = bpy.data.node_groups.new("R26GNTree", "GeometryNodeTree")
+    ng.interface.new_socket(name="Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    ng.interface.new_socket(name="Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    ni, no = ng.nodes.new("NodeGroupInput"), ng.nodes.new("NodeGroupOutput")
+    grp = ng.nodes.new("GeometryNodeGroup")
+    grp.node_tree = sub_ng
+    sw = ng.nodes.new("GeometryNodeSwitch")
+    sw.input_type = "GEOMETRY"
+    cone = ng.nodes.new("GeometryNodeMeshCone")
+    ng.links.new(grp.outputs["IsVP"], sw.inputs["Switch"])
+    ng.links.new(ni.outputs["Geometry"], sw.inputs["True"])
+    ng.links.new(cone.outputs["Mesh"], sw.inputs["False"])
+    ng.links.new(sw.outputs["Output"], no.inputs["Geometry"])
+    gn_mod.node_group = ng
+    bpy.context.view_layer.update()
+    rep_gn = probe["run"](dict(out=root / "r26_gn", render=False, objects=["R26GNIsViewport"]))
+    check.assertTrue(rep_gn["objects"][0]["render_geometry_may_differ"], rep_gn)
+    sec_gn = sec_mod["measure"](sec_mod["parse"](["--object", "R26GNIsViewport", "--center", "0", "0", "--radii", "0.1", "0.4", "0.8", "--samples", "8", "--max-rise", "0.05"]))
+    check.assertTrue(sec_gn["render_geometry_may_differ"], sec_gn)
+    check.assertFalse(sec_gn["pass"], sec_gn)
+
+    bpy.ops.mesh.primitive_grid_add(size=2.0, x_subdivisions=4, y_subdivisions=4, location=(0, 0, 0))
+    disp_obj = bpy.context.active_object
+    disp_obj.name = "R26MatDisp"
+    disp_mat = bpy.data.materials.new("R26DispMat")
+    disp_mat.displacement_method = "DISPLACEMENT"
+    nt_d = disp_mat.node_tree
+    out_d = next(n for n in nt_d.nodes if n.type == "OUTPUT_MATERIAL")
+    dn = nt_d.nodes.new("ShaderNodeDisplacement")
+    nt_d.links.new(dn.outputs["Displacement"], out_d.inputs["Displacement"])
+    disp_obj.data.materials.append(disp_mat)
+    for method in ("DISPLACEMENT", "BOTH"):
+        disp_mat.displacement_method = method
+        rep_d = probe["run"](dict(out=root / f"r26_d_{method}", render=False, objects=["R26MatDisp"]))
+        check.assertTrue(rep_d["objects"][0]["render_geometry_may_differ"], (method, rep_d))
+        sec_d = sec_mod["measure"](sec_mod["parse"](["--object", "R26MatDisp", "--center", "0", "0", "--radii", "0.1", "0.4", "0.8", "--samples", "8", "--max-rise", "0.05"]))
+        check.assertTrue(sec_d["render_geometry_may_differ"], (method, sec_d))
+        check.assertFalse(sec_d["pass"], (method, sec_d))
+    disp_mat.displacement_method = "BUMP"
+    rep_bump = probe["run"](dict(out=root / "r26_d_bump", render=False, objects=["R26MatDisp"]))
+    check.assertFalse(rep_bump["objects"][0]["render_geometry_may_differ"], rep_bump)
+    disp_mat.displacement_method = "DISPLACEMENT"
+    sc_r23.render.engine = "BLENDER_EEVEE"
+    rep_eevee = probe["run"](dict(out=root / "r26_d_eevee", render=False, objects=["R26MatDisp"]))
+    check.assertFalse(rep_eevee["objects"][0]["render_geometry_may_differ"], rep_eevee)
+
     print("PROBE_OK")
 
 

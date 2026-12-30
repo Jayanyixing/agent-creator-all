@@ -143,7 +143,31 @@ canonicalize_prefix() {
         ;;
     esac
   done
+  if [ -L "$cur" ] || { [ -e "$cur" ] && [ ! -d "$cur" ]; }; then
+    return 1
+  fi
   printf '%s\n' "$cur"
+}
+
+deepest_existing_dir() {
+  local cur="$1" next=""
+  while :; do
+    if [ -d "$cur" ]; then
+      printf '%s\n' "$cur"
+      return 0
+    fi
+    [ "$cur" != "/" ] || break
+    case "$cur" in
+      */*)
+        next="${cur%/*}"
+        [ -n "$next" ] || next="/"
+        [ "$next" != "$cur" ] || break
+        cur="$next"
+        ;;
+      *) break ;;
+    esac
+  done
+  return 1
 }
 
 inode_key() {
@@ -151,16 +175,21 @@ inode_key() {
 }
 
 normalize_tail() {
-  local s="$1"
+  local s="$1" conv=""
   if command -v iconv >/dev/null 2>&1; then
-    s="$(printf '%s' "$s" | iconv -f UTF-8-MAC -t UTF-8 2>/dev/null || printf '%s' "$s")"
+    if conv="$(printf '%s' "$s" | iconv -f UTF-8-MAC -t UTF-8 2>/dev/null)"; then
+      s="$conv"
+    fi
   fi
-  printf '%s' "$s" | LC_ALL=en_US.UTF-8 tr '[:upper:]' '[:lower:]' 2>/dev/null \
-    || printf '%s' "$s" | LC_ALL=C tr 'A-Z' 'a-z'
+  if conv="$(printf '%s' "$s" | LC_ALL=en_US.UTF-8 tr '[:upper:]' '[:lower:]' 2>/dev/null)"; then
+    printf '%s' "$conv"
+  else
+    printf '%s' "$s" | LC_ALL=C tr 'A-Z' 'a-z'
+  fi
 }
 
 target_identity_key() {
-  local cur="$1" tail="" key=""
+  local cur="$1" tail="" key="" next=""
   while :; do
     key="$(inode_key "$cur" || true)"
     if [ -n "$key" ]; then
@@ -168,15 +197,22 @@ target_identity_key() {
       return 0
     fi
     [ "$cur" != "/" ] || break
-    tail="/${cur##*/}${tail}"
-    cur="${cur%/*}"
-    [ -n "$cur" ] || cur="/"
+    case "$cur" in
+      */*)
+        tail="/${cur##*/}${tail}"
+        next="${cur%/*}"
+        [ -n "$next" ] || next="/"
+        [ "$next" != "$cur" ] || break
+        cur="$next"
+        ;;
+      *) break ;;
+    esac
   done
   printf 'path|%s\n' "$(normalize_tail "$1")"
 }
 
 paths_overlap() {
-  local a="$1" b="$2" id_a="" id_b="" key_a="" tail_a="" key_b="" tail_b="" cur="" cur_key=""
+  local a="$1" b="$2" id_a="" id_b="" key_a="" tail_a="" key_b="" tail_b="" cur="" cur_key="" next=""
   case "$a/" in "$b/"*) return 0 ;; esac
   case "$b/" in "$a/"*) return 0 ;; esac
   # Compare deepest existing physical ancestor + normalized tail to catch APFS
@@ -198,8 +234,15 @@ paths_overlap() {
       cur_key="$(inode_key "$cur" || true)"
       if [ -n "$cur_key" ] && [ "$cur_key" = "$key_b" ]; then return 0; fi
       [ "$cur" != "/" ] || break
-      cur="${cur%/*}"
-      [ -n "$cur" ] || cur="/"
+      case "$cur" in
+        */*)
+          next="${cur%/*}"
+          [ -n "$next" ] || next="/"
+          [ "$next" != "$cur" ] || break
+          cur="$next"
+          ;;
+        *) break ;;
+      esac
     done
   fi
   if [ -n "$key_a" ]; then
@@ -208,8 +251,15 @@ paths_overlap() {
       cur_key="$(inode_key "$cur" || true)"
       if [ -n "$cur_key" ] && [ "$cur_key" = "$key_a" ]; then return 0; fi
       [ "$cur" != "/" ] || break
-      cur="${cur%/*}"
-      [ -n "$cur" ] || cur="/"
+      case "$cur" in
+        */*)
+          next="${cur%/*}"
+          [ -n "$next" ] || next="/"
+          [ "$next" != "$cur" ] || break
+          cur="$next"
+          ;;
+        *) break ;;
+      esac
     done
   fi
   return 1
@@ -218,32 +268,30 @@ paths_overlap() {
 # Phase 1: Preflight and deduplicate all selected clients before modifying any files.
 plan_count=0
 need_backup=0
-seen_dsts=""
+seen_root_count=0
 for client in ${requested:-$all_clients}; do
   raw_root="$(skills_root "$client")"
   if ! root="$(canonicalize_prefix "$raw_root")"; then
     echo "[$client] 无法解析安装目录（权限不足或路径无效）：$raw_root" >&2
     exit 1
   fi
-  dst="$root/$skill"
-  dst_key="$(target_identity_key "$dst")"
+  root_key="$(target_identity_key "$root")"
   dup=0
-  if [ -n "$seen_dsts" ]; then
-    while IFS= read -r prev_dst; do
-      [ -n "$prev_dst" ] || continue
-      if paths_overlap "$dst" "$prev_dst" || [ "$dst_key" = "$(target_identity_key "$prev_dst")" ]; then
-        dup=1
-        break
-      fi
-    done <<EOF
-$seen_dsts
-EOF
-  fi
+  j=0
+  while [ "$j" -lt "$seen_root_count" ]; do
+    if [ "$root_key" = "${seen_root_keys[$j]}" ]; then
+      dup=1
+      break
+    fi
+    j=$((j + 1))
+  done
   if [ "$dup" = 1 ]; then
     continue
   fi
-  seen_dsts="${seen_dsts}
-${dst}"
+  seen_root_keys[$seen_root_count]="$root_key"
+  seen_root_count=$((seen_root_count + 1))
+
+  dst="$root/$skill"
   legacy="$root/$legacy_skill"
   previous="$dst"
   if [ -f "$legacy/SKILL.md" ]; then
@@ -259,7 +307,7 @@ ${dst}"
     fi
     continue
   fi
-  for target in "$dst" "$previous"; do
+  for target in "$dst" "$previous" "$legacy"; do
     if paths_overlap "$src" "$target"; then
       echo "[$client] 源目录与目标重叠，未覆盖：$target" >&2
       exit 1
@@ -279,6 +327,59 @@ ${dst}"
     if [ "$dry_run" = 0 ]; then echo "[$client] 未安装，跳过"; fi
     continue
   fi
+
+  # Verify interrupted-migration compatibility links in Phase 1 before mutating any client.
+  if [ "$previous" = "$dst" ] && [ -d "$dst/$pending" ] && [ ! -L "$dst/$pending" ]; then
+    link="$legacy/mcp/photoshop"
+    target="../../$skill/mcp/photoshop"
+    if [ -L "$legacy" ] || [ -L "$legacy/mcp" ] || { [ -e "$legacy" ] && [ ! -d "$legacy" ]; } || { [ -e "$legacy/mcp" ] && [ ! -d "$legacy/mcp" ]; }; then
+      echo "[$client] 兼容目录指向其他位置，未覆盖：$legacy/mcp" >&2
+      exit 1
+    fi
+    if [ -L "$link" ] && [ "$(readlink "$link")" = "$target" ]; then
+      :
+    elif [ -e "$link" ] || [ -L "$link" ]; then
+      echo "[$client] 旧 MCP 路径已有其他内容，未覆盖：$link" >&2
+      exit 1
+    fi
+  fi
+
+  # Fail closed if two distinct planned clients have strictly nested destinations.
+  j=0
+  while [ "$j" -lt "$plan_count" ]; do
+    p_client="${plan_clients[$j]}"
+    if paths_overlap "$dst" "${plan_dsts[$j]}" || paths_overlap "$dst" "${plan_legacies[$j]}" || paths_overlap "$legacy" "${plan_dsts[$j]}" || paths_overlap "$legacy" "${plan_legacies[$j]}"; then
+      echo "[$client] 与 [$p_client] 的安装目录存在嵌套重叠，未覆盖：$dst" >&2
+      exit 1
+    fi
+    j=$((j + 1))
+  done
+
+  if [ "$dry_run" = 0 ]; then
+    dst_parent="$(deepest_existing_dir "$dst")" || {
+      echo "[$client] 无法访问安装目录：$dst" >&2
+      exit 1
+    }
+    if [ ! -w "$dst_parent" ] || [ ! -x "$dst_parent" ]; then
+      echo "[$client] 安装目录不可写：$dst_parent" >&2
+      exit 1
+    fi
+    if [ "$previous" = "$legacy" ] || { [ "$previous" = "$dst" ] && [ -d "$dst/$pending" ] && [ ! -L "$dst/$pending" ]; }; then
+      if [ ! -w "$root" ] || [ ! -x "$root" ]; then
+        echo "[$client] 迁移所需目录不可写：$root" >&2
+        exit 1
+      fi
+      compat_parent="$(deepest_existing_dir "$legacy/mcp/photoshop")" || {
+        echo "[$client] 无法访问兼容目录：$legacy/mcp" >&2
+        exit 1
+      }
+      if [ ! -w "$compat_parent" ] || [ ! -x "$compat_parent" ]; then
+        echo "[$client] 兼容目录不可写：$compat_parent" >&2
+        exit 1
+      fi
+    fi
+  fi
+
   if [ -d "$previous" ]; then
     need_backup=1
   fi
@@ -290,11 +391,18 @@ ${dst}"
 done
 
 if [ "$dry_run" = 0 ] && [ "$need_backup" = 1 ]; then
-  if ! backup_base="$(canonicalize_prefix "$raw_backup_base")"; then
+  if ! backup_root="$(canonicalize_prefix "$raw_backup_base/$skill/backups/$backup_stamp")"; then
     echo "无法解析备份目录（权限不足或路径无效）：$raw_backup_base" >&2
     exit 1
   fi
-  backup_root="$backup_base/$skill/backups/$backup_stamp"
+  backup_parent="$(deepest_existing_dir "$backup_root")" || {
+    echo "无法访问备份目录：$backup_root" >&2
+    exit 1
+  }
+  if [ ! -w "$backup_parent" ] || [ ! -x "$backup_parent" ]; then
+    echo "备份目录不可写：$backup_parent" >&2
+    exit 1
+  fi
   if paths_overlap "$backup_root" "$src"; then
     echo "备份目录与源目录或目标目录重叠，未覆盖：$backup_root" >&2
     exit 1
@@ -302,7 +410,7 @@ if [ "$dry_run" = 0 ] && [ "$need_backup" = 1 ]; then
   i=0
   while [ "$i" -lt "$plan_count" ]; do
     p_client="${plan_clients[$i]}"
-    for protected in "${plan_dsts[$i]}" "${plan_previous[$i]}"; do
+    for protected in "${plan_dsts[$i]}" "${plan_previous[$i]}" "${plan_legacies[$i]}"; do
       if paths_overlap "$backup_root" "$protected"; then
         echo "[$p_client] 备份目录与源目录或目标目录重叠，未覆盖：$backup_root" >&2
         exit 1
@@ -325,7 +433,7 @@ while [ "$i" -lt "$plan_count" ]; do
   if [ "$dry_run" = 1 ]; then
     if [ "$previous" != "$dst" ]; then
       echo "[$client] 将迁移 $previous → ${dst}，保留旧 Photoshop MCP 路径"
-    elif [ -d "$dst/$pending" ]; then
+    elif [ -d "$dst/$pending" ] && [ ! -L "$dst/$pending" ]; then
       echo "[$client] 将完成未结束的迁移：$dst"
     fi
     if [ -d "$previous" ]; then
@@ -364,7 +472,7 @@ while [ "$i" -lt "$plan_count" ]; do
     mkdir -p -- "$legacy/$pending"
     mv -- "$legacy" "$dst"
   fi
-  if [ -d "$dst/$pending" ]; then
+  if [ -d "$dst/$pending" ] && [ ! -L "$dst/$pending" ]; then
     # Resume after an interrupted move without registering a duplicate SKILL.md.
     link="$legacy/mcp/photoshop"
     target="../../$skill/mcp/photoshop"
@@ -384,7 +492,7 @@ while [ "$i" -lt "$plan_count" ]; do
   fi
   mkdir -p -- "$dst"
   rsync -a --checksum --delete "${excludes[@]}" "$src/" "$dst/"
-  if [ -d "$dst/$pending" ]; then rmdir -- "$dst/$pending"; fi
+  if [ -d "$dst/$pending" ] && [ ! -L "$dst/$pending" ]; then rmdir -- "$dst/$pending"; fi
   echo "[$client] 已同步到 $dst"
   if [ -d "$dst/mcp/photoshop/node_modules" ] && [ "$old_lock" != "$(cksum < "$dst/$lock")" ]; then
     echo "  Photoshop MCP 依赖清单有变化，请在 $dst/mcp/photoshop 运行:"

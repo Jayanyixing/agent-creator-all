@@ -1023,6 +1023,54 @@ def _in_blender(root):
         br.run(tile, replace_scene=False, output=live_tex, engine="BLENDER_EEVEE", samples=1, width=32)
     check.assertEqual([o.name for o in bpy.context.scene.objects], ["R25Artist"])
 
+    # R26 (M1 P1): Live append mode (`replace_scene=False`) rolls back ALL newly created
+    # objects/collections/materials/images when validation fails (lights/cameras before empty birdseye,
+    # imported OBJ texture collision, wire-only empty birdseye, or GLB missing requested camera).
+    r26_lights = root / "r26_lights.json"
+    r26_lights.write_text(json.dumps([{"tag": "LT_1", "plan_size": [600, 600], "center": [0, 0, 2800], "bottom": 2700, "yaw": 0}]), encoding="utf-8")
+    r26_cams = root / "r26_cams.json"
+    r26_cams.write_text(json.dumps([{"name": "SuCam", "eye": [0, -5000, 2000], "target": [0, 0, 0], "up": [0, 0, 1], "fov": 38}]), encoding="utf-8")
+    r26_wire = root / "r26_wire.obj"
+    r26_wire.write_text("v 0 0 0\nv 1 0 0\nl 1 2\n", encoding="utf-8")
+
+    # Case A & B: src=None + lights / cameras + birdseye on empty scene leaves zero objects/collections.
+    bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
+    with check.assertRaisesRegex(ValueError, "geometry bounds"):
+        br.run(None, replace_scene=False, lights=r26_lights, output=root / "r26_a.png", engine="BLENDER_EEVEE", samples=1, width=32)
+    check.assertEqual(list(bpy.context.scene.objects), [])
+    check.assertEqual(list(bpy.context.scene.collection.children), [])
+    with check.assertRaisesRegex(ValueError, "geometry bounds"):
+        br.run(None, replace_scene=False, cameras=r26_cams, camera="birdseye", output=root / "r26_b.png", engine="BLENDER_EEVEE", samples=1, width=32)
+    check.assertEqual(list(bpy.context.scene.objects), [])
+
+    # Case C: importing tile.obj whose output collides with tile's own texture rolls back mesh & material.
+    bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
+    bpy.ops.mesh.primitive_cube_add(size=1)
+    bpy.context.active_object.name = "R26ArtistCube"
+    mats_before = set(m.name for m in bpy.data.materials)
+    with check.assertRaisesRegex(ValueError, "external image"):
+        br.run(tile, replace_scene=False, output=texture, engine="BLENDER_EEVEE", samples=1, width=32)
+    check.assertEqual([o.name for o in bpy.context.scene.objects], ["R26ArtistCube"])
+    check.assertEqual(set(m.name for m in bpy.data.materials), mats_before)
+
+    # Case D: importing wire-only OBJ into empty scene with birdseye rolls back wire mesh.
+    bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
+    with check.assertRaisesRegex(ValueError, "geometry bounds"):
+        br.run(r26_wire, replace_scene=False, output=root / "r26_d.png", engine="BLENDER_EEVEE", samples=1, width=32)
+    check.assertEqual(list(bpy.context.scene.objects), [])
+
+    # Case E: importing GLB with nonexistent camera name rolls back GLB mesh.
+    bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
+    bpy.ops.mesh.primitive_cube_add(size=1)
+    r26_glb = root / "r26_mini.glb"
+    bpy.ops.export_scene.gltf(filepath=str(r26_glb), export_format="GLB")
+    bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
+    bpy.ops.mesh.primitive_cube_add(size=1)
+    bpy.context.active_object.name = "R26ArtistOnly"
+    with check.assertRaisesRegex(ValueError, "not found"):
+        br.run(r26_glb, replace_scene=False, camera="NoSuchCam", output=root / "r26_e.png", engine="BLENDER_EEVEE", samples=1, width=32)
+    check.assertEqual([o.name for o in bpy.context.scene.objects], ["R26ArtistOnly"])
+
     print("HANDOFF_OK")
 
 

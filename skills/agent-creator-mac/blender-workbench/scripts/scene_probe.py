@@ -167,6 +167,73 @@ def object_world_matrix(obj, depsgraph):
     )
 
 
+def _nodes_tree_uses_is_viewport(node_tree, visited=None) -> bool:
+    if node_tree is None:
+        return False
+    if visited is None:
+        visited = set()
+    if node_tree in visited:
+        return False
+    visited.add(node_tree)
+    for node in getattr(node_tree, "nodes", ()):
+        if getattr(node, "mute", False):
+            continue
+        if getattr(node, "bl_idname", "") == "GeometryNodeIsViewport" or getattr(node, "type", "") == "IS_VIEWPORT":
+            if any(getattr(out, "is_linked", False) for out in getattr(node, "outputs", ())):
+                return True
+        if getattr(node, "bl_idname", "") == "GeometryNodeGroup" or getattr(node, "type", "") == "GROUP":
+            if _nodes_tree_uses_is_viewport(getattr(node, "node_tree", None), visited):
+                return True
+    return False
+
+
+def _material_has_true_displacement(mat) -> bool:
+    if mat is None:
+        return False
+    if getattr(mat, "displacement_method", None) not in ("DISPLACEMENT", "BOTH"):
+        return False
+    nt = getattr(mat, "node_tree", None)
+    if nt is None:
+        return False
+    outputs = []
+    if hasattr(nt, "get_output_node"):
+        out_node = nt.get_output_node("CYCLES")
+        if out_node is not None:
+            outputs.append(out_node)
+    if not outputs:
+        outputs = [
+            n for n in getattr(nt, "nodes", ())
+            if getattr(n, "type", "") == "OUTPUT_MATERIAL"
+            and getattr(n, "target", "ALL") in ("ALL", "CYCLES")
+        ]
+    for out_node in outputs:
+        if getattr(out_node, "mute", False):
+            continue
+        disp = out_node.inputs.get("Displacement") if hasattr(out_node, "inputs") else None
+        if disp and getattr(disp, "is_linked", False):
+            links = getattr(disp, "links", ())
+            if not links or any(not getattr(lk, "is_muted", False) and getattr(lk, "is_valid", True) for lk in links):
+                return True
+    return False
+
+
+def _cycles_displacement_materials(obj, evaluated) -> list[str]:
+    seen = set()
+    names = []
+    candidates = [slot.material for slot in getattr(obj, "material_slots", ()) if slot.material is not None]
+    eval_data = getattr(evaluated, "data", None)
+    if eval_data is not None:
+        candidates.extend(m for m in getattr(eval_data, "materials", ()) if m is not None)
+    for mat in candidates:
+        key = getattr(mat, "name_full", mat.name)
+        if key in seen:
+            continue
+        seen.add(key)
+        if _material_has_true_displacement(mat):
+            names.append(key)
+    return names
+
+
 def audit_object(obj, depsgraph):
     evaluated = obj.evaluated_get(depsgraph)
     matrix = object_world_matrix(obj, depsgraph)
@@ -209,10 +276,23 @@ def audit_object(obj, depsgraph):
         )
         if adaptive:
             item["use_adaptive_subdivision"] = True
+        gn_is_viewport = (
+            both_active
+            and modifier.type == "NODES"
+            and _nodes_tree_uses_is_viewport(getattr(modifier, "node_group", None))
+        )
+        if gn_is_viewport:
+            item["uses_is_viewport"] = True
         item["viewport_render_divergence"] = (
-            modifier.show_viewport != modifier.show_render or diff_levels or diff_steps or diff_ocean or adaptive
+            modifier.show_viewport != modifier.show_render
+            or diff_levels
+            or diff_steps
+            or diff_ocean
+            or adaptive
+            or gn_is_viewport
         )
         modifiers.append(item)
+    displacement_materials = _cycles_displacement_materials(obj, evaluated) if is_cycles else []
     data = getattr(obj, "data", None)
     data_divergence = {}
     if data is not None:
@@ -246,10 +326,16 @@ def audit_object(obj, depsgraph):
         "world_determinant": matrix.to_3x3().determinant(),
         "hide_render": obj.hide_render, "hide_viewport": obj.hide_viewport,
         "visible_in_view_layer": obj.visible_get(), "modifiers": modifiers,
-        "render_geometry_may_differ": any(m["viewport_render_divergence"] for m in modifiers) or bool(data_divergence),
+        "render_geometry_may_differ": (
+            any(m["viewport_render_divergence"] for m in modifiers)
+            or bool(data_divergence)
+            or bool(displacement_materials)
+        ),
     }
     if data_divergence:
         result["data_resolution_divergence"] = data_divergence
+    if displacement_materials:
+        result["displacement_materials"] = displacement_materials
     if obj.type not in MESH_TYPES:
         result["geometry"] = {"status": "not_audited", "reason": "Object type is not supported for mesh conversion."}
         return result

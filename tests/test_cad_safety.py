@@ -1690,3 +1690,87 @@ raise ValueError('drawing failed')
         sum_ups = json.loads(subprocess.run([str(CAD_DXF_BIN), "summary", str(unlinked_ps)], capture_output=True, text=True, check=True).stdout)
         self.assertEqual(sum_ups["total_entities"], 1, sum_ups)
         self.assertEqual(sum_ups["layouts"][0]["entity_count"], 1, sum_ups)
+
+        # R26 (C3/C4/C5/C6 P2):
+        # 1. C3: Secondary PaperSpace layout with 330=0 and missing 340 binds to unclaimed *Paper_Space0.
+        ps0_dxf = self.root / "r26_ps0_fallback.dxf"
+        ps0_dxf.write_text(
+            "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n"
+            "0\nBLOCK_RECORD\n5\n1F\n2\n*Model_Space\n340\n20\n"
+            "0\nBLOCK_RECORD\n5\n1B\n2\n*Paper_Space\n340\n21\n"
+            "0\nBLOCK_RECORD\n5\n1C\n2\n*Paper_Space0\n"
+            "0\nBLOCK_RECORD\n5\n1D\n2\n*Paper_Space1\n340\n23\n0\nENDTAB\n0\nENDSEC\n"
+            "0\nSECTION\n2\nBLOCKS\n"
+            "0\nBLOCK\n5\n30\n2\n*Paper_Space0\n10\n0\n20\n0\n30\n0\n"
+            "0\nLINE\n5\n201\n8\n0\n10\n0\n20\n0\n11\n80\n21\n0\n"
+            "0\nLINE\n5\n202\n8\n0\n10\n0\n20\n10\n11\n80\n21\n10\n"
+            "0\nENDBLK\n5\n31\n"
+            "0\nBLOCK\n5\n32\n2\n*Paper_Space1\n10\n0\n20\n0\n30\n0\n"
+            "0\nLINE\n5\n203\n8\n0\n10\n0\n20\n0\n11\n40\n21\n0\n"
+            "0\nENDBLK\n5\n33\n0\nENDSEC\n"
+            "0\nSECTION\n2\nENTITIES\n"
+            "0\nLINE\n5\n100\n330\n1F\n8\n0\n10\n0\n20\n0\n11\n100\n21\n0\n"
+            "0\nLINE\n5\n101\n330\n1B\n67\n1\n8\n0\n10\n0\n20\n0\n11\n50\n21\n50\n"
+            "0\nENDSEC\n0\nSECTION\n2\nOBJECTS\n"
+            "0\nLAYOUT\n5\n20\n100\nAcDbLayout\n1\nModel\n71\n0\n330\n1F\n"
+            "0\nLAYOUT\n5\n21\n100\nAcDbLayout\n1\nLayout1\n71\n1\n330\n1B\n"
+            "0\nLAYOUT\n5\n22\n100\nAcDbLayout\n1\nSheet2\n71\n2\n330\n0\n"
+            "0\nLAYOUT\n5\n23\n100\nAcDbLayout\n1\nSheet3\n71\n3\n330\n1D\n"
+            "0\nENDSEC\n0\nEOF\n",
+            encoding="utf-8",
+        )
+        sum_ps0 = json.loads(subprocess.run([str(CAD_DXF_BIN), "summary", str(ps0_dxf)], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual([(l["name"], l["entity_count"]) for l in sum_ps0["layouts"]], [("Layout1", 1), ("Sheet2", 2), ("Sheet3", 1)], sum_ps0)
+        ps0_svg = self.root / "r26_sheet2.svg"
+        subprocess.run([str(CAD_DXF_BIN), "preview", str(ps0_dxf), str(ps0_svg), "--layout", "Sheet2"], capture_output=True, text=True, check=True)
+        self.assertIn("<path ", ps0_svg.read_text(encoding="utf-8"))
+
+        # 2. C4: Entities placed inside BLOCK *Model_Space are merged into modelspace_entities().
+        blk_ms = self.root / "r26_block_modelspace.dxf"
+        blk_ms.write_text(
+            "0\nSECTION\n2\nBLOCKS\n"
+            "0\nBLOCK\n5\n30\n2\n*Model_Space\n10\n0\n20\n0\n30\n0\n"
+            "0\nLINE\n5\nFFF1\n8\n0\n10\n0\n20\n0\n11\n999\n21\n0\n"
+            "0\nENDBLK\n5\n31\n0\nENDSEC\n"
+            "0\nSECTION\n2\nENTITIES\n"
+            "0\nLINE\n5\n100\n8\n0\n10\n0\n20\n0\n11\n100\n21\n0\n"
+            "0\nENDSEC\n0\nEOF\n",
+            encoding="utf-8",
+        )
+        sum_bms = json.loads(subprocess.run([str(CAD_DXF_BIN), "summary", str(blk_ms)], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(sum_bms["total_entities"], 2, sum_bms)
+        self.assertAlmostEqual(sum_bms["extents"]["max"][0], 999.0, places=3)
+
+        # 3. C5: Missing Model LAYOUT in OBJECTS still excludes *Model_Space owner from active *Paper_Space.
+        no_model_ly = self.root / "r26_no_model_layout.dxf"
+        no_model_ly.write_text(
+            "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n"
+            "0\nBLOCK_RECORD\n5\n1F\n2\n*Model_Space\n"
+            "0\nBLOCK_RECORD\n5\n1B\n2\n*Paper_Space\n340\n1E\n0\nENDTAB\n0\nENDSEC\n"
+            "0\nSECTION\n2\nENTITIES\n"
+            "0\nLINE\n5\nA1\n330\n1F\n67\n0\n8\n0\n10\n0\n20\n0\n11\n10\n21\n0\n"
+            "0\nLINE\n5\nA2\n330\n1F\n67\n1\n8\n0\n10\n0\n20\n10\n11\n10\n21\n10\n"
+            "0\nLINE\n5\nA3\n330\n1B\n67\n1\n8\n0\n10\n0\n20\n0\n11\n20\n21\n0\n"
+            "0\nENDSEC\n0\nSECTION\n2\nOBJECTS\n"
+            "0\nLAYOUT\n5\n1E\n100\nAcDbLayout\n1\nLayout1\n71\n1\n330\n1B\n"
+            "0\nENDSEC\n0\nEOF\n",
+            encoding="utf-8",
+        )
+        sum_nml = json.loads(subprocess.run([str(CAD_DXF_BIN), "summary", str(no_model_ly)], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(sum_nml["total_entities"], 2, sum_nml)
+        self.assertEqual(sum_nml["layouts"][0]["entity_count"], 1, sum_nml)
+
+        # 4. C6: Python render.py render_svg succeeds on empty DXF & viewport-only PaperSpace layout.
+        import ezdxf
+        empty_dxf = self.root / "r26_empty.dxf"
+        ezdxf.new("R2018", setup=True).saveas(str(empty_dxf))
+        empty_svg = self.root / "r26_empty.svg"
+        py_render.render_svg(str(empty_dxf), str(empty_svg))
+        self.assertIn("<svg", empty_svg.read_text(encoding="utf-8"))
+        vp_only_dxf = self.root / "r26_vp_only.dxf"
+        doc_vp = ezdxf.new("R2018", setup=True)
+        doc_vp.paperspace().add_viewport(center=(100, 100), size=(80, 60), view_center_point=(0, 0), view_height=50)
+        doc_vp.saveas(str(vp_only_dxf))
+        vp_svg = self.root / "r26_vp_only.svg"
+        py_render.render_svg(str(vp_only_dxf), str(vp_svg), layout_name="Layout1")
+        self.assertIn("<svg", vp_svg.read_text(encoding="utf-8"))

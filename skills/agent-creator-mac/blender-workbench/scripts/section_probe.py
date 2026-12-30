@@ -58,6 +58,73 @@ def resolve_view_layer_object(view_layer, name):
     return None
 
 
+def _nodes_tree_uses_is_viewport(node_tree, visited=None):
+    if node_tree is None:
+        return False
+    if visited is None:
+        visited = set()
+    if node_tree in visited:
+        return False
+    visited.add(node_tree)
+    for node in getattr(node_tree, "nodes", ()):
+        if getattr(node, "mute", False):
+            continue
+        if getattr(node, "bl_idname", "") == "GeometryNodeIsViewport" or getattr(node, "type", "") == "IS_VIEWPORT":
+            if any(getattr(out, "is_linked", False) for out in getattr(node, "outputs", ())):
+                return True
+        if getattr(node, "bl_idname", "") == "GeometryNodeGroup" or getattr(node, "type", "") == "GROUP":
+            if _nodes_tree_uses_is_viewport(getattr(node, "node_tree", None), visited):
+                return True
+    return False
+
+
+def _material_has_true_displacement(mat):
+    if mat is None:
+        return False
+    if getattr(mat, "displacement_method", None) not in ("DISPLACEMENT", "BOTH"):
+        return False
+    nt = getattr(mat, "node_tree", None)
+    if nt is None:
+        return False
+    outputs = []
+    if hasattr(nt, "get_output_node"):
+        out_node = nt.get_output_node("CYCLES")
+        if out_node is not None:
+            outputs.append(out_node)
+    if not outputs:
+        outputs = [
+            n for n in getattr(nt, "nodes", ())
+            if getattr(n, "type", "") == "OUTPUT_MATERIAL"
+            and getattr(n, "target", "ALL") in ("ALL", "CYCLES")
+        ]
+    for out_node in outputs:
+        if getattr(out_node, "mute", False):
+            continue
+        disp = out_node.inputs.get("Displacement") if hasattr(out_node, "inputs") else None
+        if disp and getattr(disp, "is_linked", False):
+            links = getattr(disp, "links", ())
+            if not links or any(not getattr(lk, "is_muted", False) and getattr(lk, "is_valid", True) for lk in links):
+                return True
+    return False
+
+
+def _cycles_displacement_materials(obj, evaluated):
+    seen = set()
+    names = []
+    candidates = [slot.material for slot in getattr(obj, "material_slots", ()) if slot.material is not None]
+    eval_data = getattr(evaluated, "data", None)
+    if eval_data is not None:
+        candidates.extend(m for m in getattr(eval_data, "materials", ()) if m is not None)
+    for mat in candidates:
+        key = getattr(mat, "name_full", mat.name)
+        if key in seen:
+            continue
+        seen.add(key)
+        if _material_has_true_displacement(mat):
+            names.append(key)
+    return names
+
+
 def measure(opts):
     import bpy
     if not bpy.app.background:
@@ -95,7 +162,12 @@ def measure(opts):
             and bool(getattr(modifier, "use_adaptive_subdivision", False))
             and modifier == last_render_mod
         )
-        if diff_vis or diff_levels or diff_steps or diff_ocean or adaptive:
+        gn_is_viewport = (
+            both_active
+            and modifier.type == "NODES"
+            and _nodes_tree_uses_is_viewport(getattr(modifier, "node_group", None))
+        )
+        if diff_vis or diff_levels or diff_steps or diff_ocean or adaptive or gn_is_viewport:
             item = {
                 "name": modifier.name,
                 "type": modifier.type,
@@ -119,9 +191,12 @@ def measure(opts):
                 item["resolution"] = modifier.resolution
             if adaptive:
                 item["use_adaptive_subdivision"] = True
+            if gn_is_viewport:
+                item["uses_is_viewport"] = True
             divergent_modifiers.append(item)
-    render_geometry_may_differ = bool(divergent_modifiers)
     evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    displacement_materials = _cycles_displacement_materials(obj, evaluated) if is_cycles else []
+    render_geometry_may_differ = bool(divergent_modifiers or displacement_materials)
     if not evaluated.data.polygons:
         raise ValueError("Empty evaluated mesh")
     top = max(p[2] for p in evaluated.bound_box)
@@ -168,8 +243,11 @@ def measure(opts):
     }
     if divergent_modifiers:
         out["divergent_modifiers"] = divergent_modifiers
+    if displacement_materials:
+        out["displacement_materials"] = displacement_materials
+    if render_geometry_may_differ:
         out["warning"] = (
-            "Viewport and render modifier settings differ; section pass withheld "
+            "Viewport and render geometry settings differ; section pass withheld "
             "because viewport evaluation may not match rendered geometry."
         )
     return out

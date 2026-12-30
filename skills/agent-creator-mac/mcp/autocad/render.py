@@ -172,6 +172,7 @@ def _atomic_write_text(out: Path, text: str) -> None:
 def render_svg(dxf_path, out_path, stroke_px=1.4, display_px=800, mono=False,
                layout_name="Model"):
     from ezdxf.addons.drawing import Frontend, layout, svg
+    from ezdxf.math import BoundingBox2d
 
     out_raw = os.fspath(out_path)
     if not out_raw or out_raw.endswith(("/", os.sep, "/.", "/..")) or out_raw in (".", ".."):
@@ -180,8 +181,15 @@ def render_svg(dxf_path, out_path, stroke_px=1.4, display_px=800, mono=False,
         dxf_path, mono=mono, layout_name=layout_name)
     backend = svg.SVGBackend()
     Frontend(ctx, backend, config=cfg).draw_layout(target_layout, finalize=True)
-    data = backend.get_string(_page(target_layout),
-                              settings=layout.Settings(fit_page=True))
+    page = _page(target_layout)
+    render_box = (
+        None
+        if backend.player().bbox().has_data
+        else BoundingBox2d([(0.0, 0.0), (page.width, page.height)])
+    )
+    data = backend.get_string(page,
+                              settings=layout.Settings(fit_page=True),
+                              render_box=render_box)
     if stroke_px:
         data = _display_stroke(data, stroke_px, display_px)
     out = Path(out_path).expanduser()

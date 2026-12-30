@@ -445,17 +445,19 @@ I64_MAX = (1 << 63) - 1
 
 
 def _reject_surrogates(value):
-    if isinstance(value, str):
-        for ch in value:
-            if 0xD800 <= ord(ch) <= 0xDFFF:
-                raise ValueError("Invalid lone UTF-16 surrogate in JSON")
-    elif isinstance(value, list):
-        for item in value:
-            _reject_surrogates(item)
-    elif isinstance(value, dict):
-        for k, v in value.items():
-            _reject_surrogates(k)
-            _reject_surrogates(v)
+    stack = [value]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            for ch in cur:
+                if 0xD800 <= ord(ch) <= 0xDFFF:
+                    raise ValueError("Invalid lone UTF-16 surrogate in JSON")
+        elif isinstance(cur, list):
+            stack.extend(cur)
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                stack.append(k)
+                stack.append(v)
     return value
 
 
@@ -480,7 +482,7 @@ def run_rules(doc, contract, findings):
     if not isinstance(rules, list) or not rules:
         raise ValueError("checks must be a non-empty list")
     model = list(doc.modelspace())
-    by_handle = {entity.dxf.handle: entity for entity in model}
+    by_handle = {str(entity.dxf.handle).upper(): entity for entity in model if entity.dxf.get("handle")}
     for i, rule in enumerate(rules, 1):
         checked_fields(rule, ("kind", "expected"), ("handle", "type", "layer", "tolerance"))
         kind, expected = rule["kind"], rule["expected"]
@@ -630,7 +632,7 @@ def main(argv=None):
             policy_bytes = regular_bytes(args.policy)
             inputs["policy_sha256"] = hashlib.sha256(policy_bytes).hexdigest()
             run_diff(before, after, unique_json_loads(policy_bytes), findings)
-    except (OSError, ValueError, TypeError, AttributeError, KeyError, NotImplementedError, *((ezdxf.DXFError,) if ezdxf is not None else ())) as exc:
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, NotImplementedError, RecursionError, *((ezdxf.DXFError,) if ezdxf is not None else ())) as exc:
         findings.append({"check": "input_or_coverage", "status": "pending", "reason": str(exc)})
     statuses = {item["status"] for item in findings}
     status = "failed" if "failed" in statuses else "pending" if "pending" in statuses else "passed"

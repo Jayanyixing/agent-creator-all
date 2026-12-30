@@ -644,27 +644,64 @@ impl DxfDocument {
             resolved_handles.push(resolved);
         }
 
-        // Second pass: if a PaperSpace layout still has no linked BLOCK_RECORD and `*Paper_Space`
-        // is unclaimed, bind the first unresolved PaperSpace layout to `*Paper_Space`.
-        let active_ps_br = self
+        // Second pass: pair remaining unresolved PaperSpace layouts with unclaimed `*Paper_Space*`
+        // BLOCK_RECORDs in canonical order (`*Paper_Space`, then `*Paper_Space0`, `*Paper_Space1`, ...),
+        // falling back to unclaimed `*Paper_Space*` block names when BLOCK_RECORD omits them.
+        fn paperspace_block_rank(name: &str) -> Option<(u8, u64)> {
+            let prefix = "*Paper_Space";
+            if name.len() < prefix.len() || !name[..prefix.len()].eq_ignore_ascii_case(prefix) {
+                return None;
+            }
+            let suffix = &name[prefix.len()..];
+            if suffix.is_empty() {
+                Some((0, 0))
+            } else if suffix.bytes().all(|b| b.is_ascii_digit()) {
+                suffix.parse::<u64>().ok().map(|n| (1, n))
+            } else {
+                None
+            }
+        }
+
+        let mut unclaimed_ps_brs: Vec<&BlockRecord> = self
             .block_records
             .iter()
-            .find(|br| br.name.eq_ignore_ascii_case("*Paper_Space"));
-        let mut ps_fallback_used =
-            active_ps_br.is_some_and(|br| claimed.contains(&br.handle.to_ascii_uppercase()));
+            .filter(|br| {
+                paperspace_block_rank(&br.name).is_some()
+                    && !claimed.contains(&br.handle.to_ascii_uppercase())
+            })
+            .collect();
+        unclaimed_ps_brs.sort_by_key(|br| paperspace_block_rank(&br.name).unwrap_or((2, u64::MAX)));
+        let mut unclaimed_ps_br_iter = unclaimed_ps_brs.into_iter();
+
+        let has_any_ps_br = self
+            .block_records
+            .iter()
+            .any(|br| paperspace_block_rank(&br.name).is_some());
+        let mut unclaimed_ps_block_names: Vec<String> = if has_any_ps_br {
+            Vec::new()
+        } else {
+            let mut names: Vec<String> = self
+                .blocks
+                .values()
+                .filter(|b| paperspace_block_rank(&b.name).is_some())
+                .map(|b| b.name.clone())
+                .collect();
+            names.sort_by_key(|n| paperspace_block_rank(n).unwrap_or((2, u64::MAX)));
+            if names.is_empty() {
+                names.push("*Paper_Space".to_string());
+            }
+            names
+        };
+        let mut unclaimed_ps_name_iter = unclaimed_ps_block_names.drain(..);
 
         let mut out = Vec::with_capacity(sorted.len());
         for (ly, mut resolved_br_handle) in sorted.into_iter().zip(resolved_handles) {
             let mut fallback_block_name: Option<String> = None;
-            if resolved_br_handle.is_empty()
-                && !ly.name.eq_ignore_ascii_case("Model")
-                && !ps_fallback_used
-            {
-                ps_fallback_used = true;
-                if let Some(br) = active_ps_br {
+            if resolved_br_handle.is_empty() && !ly.name.eq_ignore_ascii_case("Model") {
+                if let Some(br) = unclaimed_ps_br_iter.next() {
                     resolved_br_handle = br.handle.clone();
-                } else {
-                    fallback_block_name = Some("*Paper_Space".to_string());
+                } else if let Some(bname) = unclaimed_ps_name_iter.next() {
+                    fallback_block_name = Some(bname);
                 }
             }
             let br_key = resolved_br_handle.to_ascii_uppercase();
@@ -701,10 +738,11 @@ impl DxfDocument {
         out
     }
 
-    /// Return references to all entities belonging to ModelSpace.
-    pub fn modelspace_entities(&self) -> Vec<&Entity> {
-        let layouts = self.resolved_layouts();
-        let model_br = layouts
+    fn modelspace_block_record_handle(
+        &self,
+        layouts: &[(String, String, String, Option<[f64; 2]>)],
+    ) -> String {
+        layouts
             .iter()
             .find(|(n, _, _, _)| n.eq_ignore_ascii_case("Model"))
             .map(|(_, br, _, _)| br.clone())
@@ -715,7 +753,13 @@ impl DxfDocument {
                     .find(|br| br.name.eq_ignore_ascii_case("*Model_Space"))
                     .map(|br| br.handle.clone())
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    /// Return references to all entities belonging to ModelSpace.
+    pub fn modelspace_entities(&self) -> Vec<&Entity> {
+        let layouts = self.resolved_layouts();
+        let model_br = self.modelspace_block_record_handle(&layouts);
         let paperspace_brs: std::collections::HashSet<String> = layouts
             .iter()
             .filter(|(n, br, _, _)| !n.eq_ignore_ascii_case("Model") && !br.is_empty())
@@ -723,14 +767,45 @@ impl DxfDocument {
             .collect();
 
         let mut out = Vec::new();
-        for e in &self.entities {
-            if !model_br.is_empty() && e.common.owner_handle.eq_ignore_ascii_case(&model_br) {
+        let mut seen_handles: HashMap<String, ()> = HashMap::new();
+
+        // 1. Entities stored inside `BLOCK *Model_Space` in the BLOCKS section.
+        let model_block = self.find_block("*Model_Space").or_else(|| {
+            (!model_br.is_empty())
+                .then(|| {
+                    self.blocks
+                        .values()
+                        .find(|b| b.owner_handle.eq_ignore_ascii_case(&model_br))
+                })
+                .flatten()
+        });
+        if let Some(blk) = model_block {
+            for e in &blk.entities {
+                if !e.common.handle.is_empty() {
+                    seen_handles.insert(e.common.handle.to_ascii_uppercase(), ());
+                }
                 out.push(e);
-            } else if !e.common.owner_handle.is_empty()
-                && paperspace_brs.contains(&e.common.owner_handle.to_ascii_uppercase())
-            {
-                continue;
-            } else if !e.common.paperspace {
+            }
+        }
+
+        // 2. Entities in the ENTITIES section belonging to ModelSpace.
+        for e in &self.entities {
+            let belongs =
+                if !model_br.is_empty() && e.common.owner_handle.eq_ignore_ascii_case(&model_br) {
+                    true
+                } else if !e.common.owner_handle.is_empty()
+                    && paperspace_brs.contains(&e.common.owner_handle.to_ascii_uppercase())
+                {
+                    false
+                } else {
+                    !e.common.paperspace
+                };
+            if belongs {
+                if !e.common.handle.is_empty()
+                    && seen_handles.contains_key(&e.common.handle.to_ascii_uppercase())
+                {
+                    continue;
+                }
                 out.push(e);
             }
         }
@@ -779,13 +854,21 @@ impl DxfDocument {
 
         // 2. Entities in ENTITIES section matching this layout's block_record handle (or active *Paper_Space)
         let is_active_ps = block_name.eq_ignore_ascii_case("*Paper_Space");
-        // Collect other layout block_record handles (including Model!) so we don't steal their entities
-        let other_handles: Vec<&str> = layouts
+        // Collect other layout block_record handles (including *Model_Space even when OBJECTS omits Model LAYOUT!)
+        let model_br = self.modelspace_block_record_handle(&layouts);
+        let mut other_handles: Vec<&str> = layouts
             .iter()
             .filter(|(n, _, _, _)| n != resolved_name)
             .map(|(_, h, _, _)| h.as_str())
             .filter(|h| !h.is_empty())
             .collect();
+        if !model_br.is_empty()
+            && !other_handles
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(&model_br))
+        {
+            other_handles.push(model_br.as_str());
+        }
 
         for e in &self.entities {
             let matches_br = !br_handle.is_empty()

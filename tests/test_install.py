@@ -569,3 +569,133 @@ STUB
             self.assertNotEqual(p_mc.returncode, 0, p_mc.stdout + p_mc.stderr)
             self.assertIn("CODEX_OLD", (mc_codex / "SKILL.md").read_text(encoding="utf-8"))
             self.assertFalse((mc_claude / "backups").exists())
+
+            # R26 (O1/O2/O3/O4):
+            # 1. Symlink at $XDG_STATE_HOME/agent-creator-mac -> $dst/sub or $src/sub must fail closed in Phase 1.
+            for kind in ("dst_sub", "src_sub"):
+                w = real_td / f"r26_sym_{kind}"
+                r = w / "repo"
+                (r / "skills" / "agent-creator-mac" / "sub").mkdir(parents=True)
+                shutil.copy2(ROOT / "install.sh", r / "install.sh")
+                (r / "skills" / "agent-creator-mac" / "SKILL.md").write_text("---\nname: agent-creator-mac\n---\nNEW\n", encoding="utf-8")
+                h = w / "home"
+                d_sub = h / ".claude" / "skills" / "agent-creator-mac" / "sub"
+                d_sub.mkdir(parents=True)
+                (h / ".claude" / "skills" / "agent-creator-mac" / "SKILL.md").write_text("---\nname: agent-creator-mac\n---\nOLD\n", encoding="utf-8")
+                st = w / "state"
+                st.mkdir()
+                (st / "agent-creator-mac").symlink_to(d_sub if kind == "dst_sub" else (r / "skills" / "agent-creator-mac" / "sub"))
+                p = subprocess.run(
+                    ["/bin/bash", str(r / "install.sh"), "--client", "claude"],
+                    env={**os.environ, "HOME": str(h), "XDG_STATE_HOME": str(st)},
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertNotEqual(p.returncode, 0, (kind, p.stdout, p.stderr))
+                self.assertIn("备份目录与源目录或目标目录重叠", p.stderr, (kind, p.stderr))
+                self.assertFalse((r / "skills" / "agent-creator-mac" / "sub" / "backups").exists(), kind)
+                self.assertIn("OLD", (h / ".claude" / "skills" / "agent-creator-mac" / "SKILL.md").read_text(encoding="utf-8"))
+
+            # 2. Path containing an embedded newline must NOT hang install.sh (even with multiple clients).
+            nl_home = real_td / "r26_nl" / "dir\nnewline"
+            (nl_home / "skills" / "agent-creator-mac").mkdir(parents=True)
+            (nl_home / "skills" / "agent-creator-mac" / "SKILL.md").write_text("---\nname: agent-creator-mac\n---\nOLD\n", encoding="utf-8")
+            env_nl = {k: v for k, v in os.environ.items() if k not in ("CODEX_HOME", "HERMES_HOME", "XDG_STATE_HOME")}
+            env_nl.update(HOME=str(real_td / "r26_nl_h"), CODEX_HOME=str(nl_home))
+            p_nl = subprocess.run(
+                ["/bin/bash", str(ROOT / "install.sh"), "--dry-run", "--client", "codex", "--client", "claude"],
+                env=env_nl, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(p_nl.returncode, 0, p_nl.stdout + p_nl.stderr)
+
+            # 3. Phase 1 preflight rejects non-dir client #2 root, .migration-pending legacy conflict,
+            #    non-dir XDG_STATE_HOME, read-only client #2 root, and backup_root overlapping legacy BEFORE touching client #1.
+            r26_repo = real_td / "r26_repo"
+            (r26_repo / "skills" / "agent-creator-mac").mkdir(parents=True)
+            shutil.copy2(ROOT / "install.sh", r26_repo / "install.sh")
+            (r26_repo / "skills" / "agent-creator-mac" / "SKILL.md").write_text("---\nname: agent-creator-mac\n---\nNEW\n", encoding="utf-8")
+            base_clean = {k: v for k, v in os.environ.items() if k not in ("CODEX_HOME", "HERMES_HOME", "XDG_STATE_HOME")}
+
+            # 3a: client #2 skills root is a regular file
+            ha = real_td / "r26_pref_a"
+            c1a = ha / ".codex" / "skills" / "agent-creator-mac"; c1a.mkdir(parents=True)
+            (c1a / "SKILL.md").write_text("---\nname: agent-creator-mac\n---\nOLD_C1\n", encoding="utf-8")
+            (ha / ".claude").mkdir(parents=True)
+            (ha / ".claude" / "skills").write_text("file\n", encoding="utf-8")
+            pa = subprocess.run(["/bin/bash", str(r26_repo / "install.sh"), "--client", "codex", "--client", "claude"],
+                                env={**base_clean, "HOME": str(ha), "XDG_STATE_HOME": str(real_td / "r26_st_a")},
+                                capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(pa.returncode, 0)
+            self.assertIn("OLD_C1", (c1a / "SKILL.md").read_text(encoding="utf-8"))
+
+            # 3b: client #2 has .migration-pending + conflicting legacy/mcp/photoshop
+            hb = real_td / "r26_pref_b"
+            c1b = hb / ".codex" / "skills" / "agent-creator-mac"; c1b.mkdir(parents=True)
+            (c1b / "SKILL.md").write_text("---\nname: agent-creator-mac\n---\nOLD_C1\n", encoding="utf-8")
+            c2b = hb / ".claude" / "skills" / "agent-creator-mac"; (c2b / ".migration-pending").mkdir(parents=True)
+            (c2b / "SKILL.md").write_text("---\nname: cad-creator-mac\n---\nOLD_C2\n", encoding="utf-8")
+            (hb / ".claude" / "skills" / "cad-creator-mac" / "mcp" / "photoshop").mkdir(parents=True)
+            pb = subprocess.run(["/bin/bash", str(r26_repo / "install.sh")],
+                                env={**base_clean, "HOME": str(hb), "XDG_STATE_HOME": str(real_td / "r26_st_b")},
+                                capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(pb.returncode, 0)
+            self.assertIn("OLD_C1", (c1b / "SKILL.md").read_text(encoding="utf-8"))
+
+            # 3c: fresh client #1 + existing client #2 with XDG_STATE_HOME as regular file
+            hc = real_td / "r26_pref_c"
+            c2c = hc / ".claude" / "skills" / "agent-creator-mac"; c2c.mkdir(parents=True)
+            (c2c / "SKILL.md").write_text("---\nname: agent-creator-mac\n---\nOLD_C2\n", encoding="utf-8")
+            st_file = real_td / "r26_st_file"; st_file.write_text("not dir\n", encoding="utf-8")
+            pc = subprocess.run(["/bin/bash", str(r26_repo / "install.sh"), "--client", "codex", "--client", "claude"],
+                                env={**base_clean, "HOME": str(hc), "XDG_STATE_HOME": str(st_file)},
+                                capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(pc.returncode, 0)
+            self.assertFalse((hc / ".codex" / "skills" / "agent-creator-mac").exists())
+
+            # 3d: backup_root inside client #2 legacy path during .migration-pending
+            hd = real_td / "r26_pref_d"
+            c1d = hd / ".codex" / "skills" / "agent-creator-mac"; c1d.mkdir(parents=True)
+            (c1d / "SKILL.md").write_text("---\nname: agent-creator-mac\n---\nOLD_C1\n", encoding="utf-8")
+            c2d = hd / ".claude" / "skills" / "agent-creator-mac"; (c2d / ".migration-pending").mkdir(parents=True)
+            (c2d / "SKILL.md").write_text("---\nname: cad-creator-mac\n---\nOLD_C2\n", encoding="utf-8")
+            pd = subprocess.run(["/bin/bash", str(r26_repo / "install.sh")],
+                                env={**base_clean, "HOME": str(hd), "XDG_STATE_HOME": str(hd / ".claude" / "skills" / "cad-creator-mac" / "mcp" / "photoshop")},
+                                capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(pd.returncode, 0)
+            self.assertIn("OLD_C1", (c1d / "SKILL.md").read_text(encoding="utf-8"))
+
+            # 3e: read-only (chmod 555) client #2 skills root fails in Phase 1 before touching client #1
+            he = real_td / "r26_pref_e"
+            c1e = he / ".codex" / "skills" / "agent-creator-mac"; c1e.mkdir(parents=True)
+            (c1e / "SKILL.md").write_text("---\nname: agent-creator-mac\n---\nOLD_C1\n", encoding="utf-8")
+            ro_root = he / ".claude" / "skills"; ro_root.mkdir(parents=True)
+            ro_root.chmod(0o555)
+            try:
+                pe = subprocess.run(["/bin/bash", str(r26_repo / "install.sh"), "--client", "codex", "--client", "claude"],
+                                    env={**base_clean, "HOME": str(he), "XDG_STATE_HOME": str(real_td / "r26_st_e")},
+                                    capture_output=True, text=True, timeout=10)
+                if os.geteuid() != 0:
+                    self.assertNotEqual(pe.returncode, 0)
+                    self.assertIn("OLD_C1", (c1e / "SKILL.md").read_text(encoding="utf-8"))
+            finally:
+                ro_root.chmod(0o755)
+
+            # 4. Strictly nested client targets fail closed in BOTH orders without wiping or skipping.
+            for order in (["--client", "claude", "--client", "codex"], ["--client", "codex", "--client", "claude"]):
+                wn = real_td / ("r26_nest_" + "_".join(order))
+                hn = wn / "home"
+                cdst = hn / ".claude" / "skills" / "agent-creator-mac"; cdst.mkdir(parents=True)
+                (cdst / "SKILL.md").write_text("---\nname: agent-creator-mac\n---\nOLD_CLAUDE\n", encoding="utf-8")
+                nhome = cdst / "nested_codex"
+                ndst = nhome / "skills" / "agent-creator-mac"
+                (ndst / "mcp" / "photoshop" / "node_modules" / "pkg").mkdir(parents=True)
+                (ndst / "SKILL.md").write_text("---\nname: agent-creator-mac\n---\nOLD_CODEX\n", encoding="utf-8")
+                (ndst / "mcp" / "photoshop" / "node_modules" / "pkg" / "index.js").write_text("keep\n", encoding="utf-8")
+                pn = subprocess.run(
+                    ["/bin/bash", str(r26_repo / "install.sh"), *order],
+                    env={**base_clean, "HOME": str(hn), "CODEX_HOME": str(nhome), "XDG_STATE_HOME": str(wn / "state")},
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertNotEqual(pn.returncode, 0, (order, pn.stdout, pn.stderr))
+                self.assertIn("嵌套重叠", pn.stderr, (order, pn.stderr))
+                self.assertIn("OLD_CLAUDE", (cdst / "SKILL.md").read_text(encoding="utf-8"))
+                self.assertTrue((ndst / "mcp" / "photoshop" / "node_modules" / "pkg" / "index.js").is_file())

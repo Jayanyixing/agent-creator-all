@@ -775,6 +775,118 @@ def _render_png(bpy, sc, path: Path, *, camera_view=False):
                 setattr(image, key, value)
 
 
+_LIVE_ROLLBACK_COLLECTIONS = (
+    "objects",
+    "collections",
+    "meshes",
+    "curves",
+    "lights",
+    "cameras",
+    "materials",
+    "images",
+    "textures",
+    "worlds",
+    "node_groups",
+    "armatures",
+    "actions",
+    "libraries",
+    "palettes",
+    "linestyles",
+    "metaballs",
+    "lattices",
+    "volumes",
+    "grease_pencils",
+    "grease_pencils_v3",
+    "pointclouds",
+    "hair_curves",
+    "fonts",
+    "speakers",
+    "lightprobes",
+    "cache_files",
+    "movieclips",
+    "masks",
+    "paint_curves",
+    "particles",
+    "texts",
+)
+
+
+def _snapshot_live_append_state(bpy):
+    sc = bpy.context.scene
+    vl = bpy.context.view_layer
+    before_ids = {}
+    for attr in _LIVE_ROLLBACK_COLLECTIONS:
+        coll = getattr(bpy.data, attr, None)
+        if coll is not None and hasattr(coll, "remove"):
+            before_ids[attr] = set(coll)
+    selected = []
+    for obj in sc.objects:
+        try:
+            if obj.select_get():
+                selected.append(obj)
+        except Exception:
+            pass
+    return {
+        "scene": sc,
+        "camera": sc.camera,
+        "world": sc.world,
+        "active": getattr(vl.objects, "active", None),
+        "selected": selected,
+        "ids": before_ids,
+    }
+
+
+def _restore_live_append_state(bpy, snap) -> None:
+    sc = snap["scene"]
+    try:
+        sc.camera = snap["camera"]
+    except Exception:
+        pass
+    try:
+        sc.world = snap["world"]
+    except Exception:
+        pass
+    added_ids = []
+    for attr, before_set in snap["ids"].items():
+        coll = getattr(bpy.data, attr, None)
+        if coll is None:
+            continue
+        for item in list(coll):
+            if item not in before_set:
+                added_ids.append((attr, item))
+    if added_ids:
+        if hasattr(bpy.data, "batch_remove"):
+            try:
+                bpy.data.batch_remove(ids=[item for _, item in added_ids])
+                added_ids = []
+            except Exception:
+                pass
+        for attr, item in added_ids:
+            coll = getattr(bpy.data, attr, None)
+            if coll is None:
+                continue
+            try:
+                coll.remove(item, do_unlink=True)
+            except TypeError:
+                try:
+                    coll.remove(item)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+    try:
+        vl = bpy.context.view_layer
+        for obj in sc.objects:
+            try:
+                obj.select_set(obj in snap["selected"])
+            except Exception:
+                pass
+        if snap["active"] is None or snap["active"].name in bpy.data.objects:
+            vl.objects.active = snap["active"]
+    except Exception:
+        pass
+
+
 def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False, replace_scene=False) -> dict:
     import bpy
     from mathutils import Matrix, Vector
@@ -826,76 +938,83 @@ def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False
             if line.startswith("BLENDER_OK: "):
                 return json.loads(line.removeprefix("BLENDER_OK: "))
         raise RuntimeError("Blender inspection returned no scene summary")
-    if is_blend:
-        if live and not replace_scene:
-            raise ValueError("Opening a .blend replaces the session; use replace_scene=True to open it")
-        _require_finished(bpy.ops.wm.open_mainfile(filepath=str(src)), f"open {src}")
-    elif src is not None:
-        kind = IMPORT_HANDLERS.get(ext)
-        if not kind:
-            raise ValueError(f"Unsupported format {ext!r}; use .blend or {sorted(IMPORT_HANDLERS)}")
-        if not live or replace_scene:
-            _start_empty_file(bpy)
-        existing_materials = set(bpy.data.materials)
-        if kind == "obj":
-            status = bpy.ops.wm.obj_import(filepath=str(src))
-        elif kind == "gltf":
-            status = bpy.ops.import_scene.gltf(filepath=str(src))
-        elif kind == "fbx":
-            status = bpy.ops.import_scene.fbx(filepath=str(src))
-        elif kind == "usd":
-            status = bpy.ops.wm.usd_import(filepath=str(src))
-        _require_finished(status, f"import {src}")
 
-    sc = bpy.context.scene
-    if args.info:
-        bounds = _scene_bounds(bpy, sc, Vector, include_hidden=True)
-        return _scene_summary(bpy, sc, src, args, bounds)
-    _check_external_images(bpy, sc, args.output)
-    _check_save_blend_libraries(bpy, args.save_blend)
-    _reject_symlink_outputs(args)
-    if ext == ".obj":
-        _tune_obj_materials(set(bpy.data.materials) - existing_materials)
+    live_append_snap = _snapshot_live_append_state(bpy) if (live and not replace_scene and not args.info) else None
+    try:
+        if is_blend:
+            if live and not replace_scene:
+                raise ValueError("Opening a .blend replaces the session; use replace_scene=True to open it")
+            _require_finished(bpy.ops.wm.open_mainfile(filepath=str(src)), f"open {src}")
+        elif src is not None:
+            kind = IMPORT_HANDLERS.get(ext)
+            if not kind:
+                raise ValueError(f"Unsupported format {ext!r}; use .blend or {sorted(IMPORT_HANDLERS)}")
+            if not live or replace_scene:
+                _start_empty_file(bpy)
+            existing_materials = set(bpy.data.materials)
+            if kind == "obj":
+                status = bpy.ops.wm.obj_import(filepath=str(src))
+            elif kind == "gltf":
+                status = bpy.ops.import_scene.gltf(filepath=str(src))
+            elif kind == "fbx":
+                status = bpy.ops.import_scene.fbx(filepath=str(src))
+            elif kind == "usd":
+                status = bpy.ops.wm.usd_import(filepath=str(src))
+            _require_finished(status, f"import {src}")
 
-    cams_path = args.cameras or (src.with_name(f"{src.stem}_cameras.json") if (src and ext == ".obj") else None)
-    lights_path = args.lights or (src.with_name(f"{src.stem}_lights.json") if (src and ext == ".obj") else None)
-    sun_path = args.sun or (src.with_name(f"{src.stem}_sun.json") if (src and ext == ".obj") else None)
+        sc = bpy.context.scene
+        if args.info:
+            bounds = _scene_bounds(bpy, sc, Vector, include_hidden=True)
+            return _scene_summary(bpy, sc, src, args, bounds)
+        _check_external_images(bpy, sc, args.output)
+        _check_save_blend_libraries(bpy, args.save_blend)
+        _reject_symlink_outputs(args)
+        if ext == ".obj":
+            _tune_obj_materials(set(bpy.data.materials) - existing_materials)
 
-    flags = {opt.partition("=")[0] for opt in raw_argv if opt.startswith("--")}
-    sky_flags = {"--sky-strength", "--sun-elevation", "--sun-rotation", "--sun"}
-    angles = _load_sun_angles(sun_path, explicit=bool(args.sun)) if sun_path and sun_path.is_file() and not args.no_sky else None
-    fallback_elev, fallback_rot = angles or (35.0, 35.0)
-    elevation = args.sun_elevation if args.sun_elevation is not None else fallback_elev
-    rotation = args.sun_rotation if args.sun_rotation is not None else fallback_rot
+        cams_path = args.cameras or (src.with_name(f"{src.stem}_cameras.json") if (src and ext == ".obj") else None)
+        lights_path = args.lights or (src.with_name(f"{src.stem}_lights.json") if (src and ext == ".obj") else None)
+        sun_path = args.sun or (src.with_name(f"{src.stem}_sun.json") if (src and ext == ".obj") else None)
 
-    imported = []
-    if cams_path and cams_path.is_file():
-        imported = _load_cameras(bpy, sc, cams_path, Matrix, Vector)
-    if lights_path and lights_path.is_file():
-        _load_lights(bpy, sc, lights_path)
+        flags = {opt.partition("=")[0] for opt in raw_argv if opt.startswith("--")}
+        sky_flags = {"--sky-strength", "--sun-elevation", "--sun-rotation", "--sun"}
+        angles = _load_sun_angles(sun_path, explicit=bool(args.sun)) if sun_path and sun_path.is_file() and not args.no_sky else None
+        fallback_elev, fallback_rot = angles or (35.0, 35.0)
+        elevation = args.sun_elevation if args.sun_elevation is not None else fallback_elev
+        rotation = args.sun_rotation if args.sun_rotation is not None else fallback_rot
 
-    # A plain append keeps the artist's settings. Explicit sun options also
-    # work here without switching cameras or changing render preferences.
-    if live and not replace_scene and flags <= {"--save-blend", "--allow-in-place", "--cameras", "--lights", "--no-sky"} | sky_flags:
-        bounds = _scene_bounds(bpy, sc, Vector, include_hidden=False)
-        if not args.no_sky and flags & sky_flags:
-            _setup_sky_world(bpy, sc, elevation, rotation, args.sky_strength)
-        if args.save_blend:
-            _save_scene(bpy, args.save_blend)
-        return _scene_summary(bpy, sc, src, args, bounds)
+        imported = []
+        if cams_path and cams_path.is_file():
+            imported = _load_cameras(bpy, sc, cams_path, Matrix, Vector)
+        if lights_path and lights_path.is_file():
+            _load_lights(bpy, sc, lights_path)
 
-    if args.eye and args.target:
-        aspect = _set_custom_camera(bpy, sc, parse_vec3(args.eye), parse_vec3(args.target), args.fov, Matrix, Vector)
-    else:
-        aspect = _select_camera(sc, args.camera, imported)
-    need_bird = not args.eye and (args.camera.strip().lower() == "birdseye" or sc.camera is None)
-    bounds = _scene_bounds(bpy, sc, Vector, include_hidden=False, framing=True, birdseye=need_bird)
-    # Keep wire-only models usable for editing without promising a visible PNG.
-    if need_bird and bounds[0] is None and not args.output:
-        bounds = _scene_bounds(bpy, sc, Vector, include_hidden=False, framing=True)
-    bounds_min, bounds_max = bounds
-    if need_bird and bounds_min is None:
-        raise ValueError("Bird's-eye framing requires geometry bounds")
+        # A plain append keeps the artist's settings. Explicit sun options also
+        # work here without switching cameras or changing render preferences.
+        if live and not replace_scene and flags <= {"--save-blend", "--allow-in-place", "--cameras", "--lights", "--no-sky"} | sky_flags:
+            bounds = _scene_bounds(bpy, sc, Vector, include_hidden=False)
+            if not args.no_sky and flags & sky_flags:
+                _setup_sky_world(bpy, sc, elevation, rotation, args.sky_strength)
+            if args.save_blend:
+                _save_scene(bpy, args.save_blend)
+            return _scene_summary(bpy, sc, src, args, bounds)
+
+        if args.eye and args.target:
+            aspect = _set_custom_camera(bpy, sc, parse_vec3(args.eye), parse_vec3(args.target), args.fov, Matrix, Vector)
+        else:
+            aspect = _select_camera(sc, args.camera, imported)
+        need_bird = not args.eye and (args.camera.strip().lower() == "birdseye" or sc.camera is None)
+        bounds = _scene_bounds(bpy, sc, Vector, include_hidden=False, framing=True, birdseye=need_bird)
+        # Keep wire-only models usable for editing without promising a visible PNG.
+        if need_bird and bounds[0] is None and not args.output:
+            bounds = _scene_bounds(bpy, sc, Vector, include_hidden=False, framing=True)
+        bounds_min, bounds_max = bounds
+        if need_bird and bounds_min is None:
+            raise ValueError("Bird's-eye framing requires geometry bounds")
+    except Exception:
+        if live_append_snap is not None:
+            _restore_live_append_state(bpy, live_append_snap)
+        raise
     # Auto-detected OBJ sunlight belongs to a fresh import. Picking a camera
     # or rendering an append must not replace the artist's existing world.
     preserve_world = is_blend or (live and not replace_scene)
