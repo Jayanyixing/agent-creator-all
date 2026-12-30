@@ -101,6 +101,35 @@ class InstallTest(unittest.TestCase):
                     if restricted:
                         restricted.chmod(0o755)
 
+    def test_preflights_directory_to_file_with_protected_contents(self):
+        first = self.seed(self.codex, NEW)
+        for keep in (".DS_Store", "nested/__pycache__/module.pyc", ".migration-pending/note"):
+            with self.subTest(keep=keep), tempfile.TemporaryDirectory(dir=self.home) as folder:
+                self.env["HERMES_HOME"] = folder
+                second = self.seed(Path(folder) / "skills", NEW)
+                protected = second / "rust/ac-tools/Cargo.lock" / keep
+                protected.parent.mkdir(parents=True)
+                protected.write_bytes(b"keep")
+                self.install("--client", "codex", "--client", "hermes", code=1)
+                self.assertEqual(protected.read_bytes(), b"keep")
+                for client in first, second:
+                    self.assertIn("local ", (client / "SKILL.md").read_text())
+                self.assertFalse((self.home / "state").exists())
+
+    def test_sync_backs_up_and_replaces_unprotected_files_and_directories(self):
+        current = self.seed(self.codex, NEW)
+        crate = current / "rust/ac-tools"
+        (crate / "Cargo.lock").mkdir(parents=True)
+        (crate / "Cargo.lock/old").write_bytes(b"old lock")
+        (crate / "src").write_bytes(b"old source")
+        self.install("--client", "codex")
+        source = ROOT / "skills" / NEW / "rust/ac-tools"
+        for rel in ("Cargo.lock", "src/main.rs"):
+            self.assertEqual((crate / rel).read_bytes(), (source / rel).read_bytes())
+        backup, = (self.home / "state").glob(f"{NEW}/backups/*/codex/{NEW}/rust/ac-tools")
+        self.assertEqual((backup / "Cargo.lock/old").read_bytes(), b"old lock")
+        self.assertEqual((backup / "src").read_bytes(), b"old source")
+
     def test_rejects_source_fifo_before_sync(self):
         current = self.seed(self.codex, NEW)
         repo = self.home / "repo"

@@ -99,7 +99,7 @@ sync_checksum() {
 # not read the contents of destination-only files or try to remove them.
 check_sync_tree() (
   cd -- "$1" >/dev/null || exit 1
-  local pattern item
+  local pattern item protected
   local -a skip
   skip=( -name "$pending" -o -name '.DS_Store' -o -type d -name '__pycache__' )
   for pattern in "${excludes[@]}"; do
@@ -117,6 +117,14 @@ check_sync_tree() (
         sync_file "$src" "${item#./}" || continue
         [ -r "$item" ] && { [ -f "$item" ] || [ -d "$item" ]; } && continue
       elif [ -d "$item" ]; then
+        # rsync cannot replace a directory with a file while excluded
+        # descendants remain. Leave those entries in place, even on upgrade.
+        if [ "$1" != "$src" ] && sync_file "$src" "${item#./}"; then
+          if ! protected="$(find "$item" \( "${skip[@]}" \) -prune -print)" || [ -n "$protected" ]; then
+            echo "无法将含保留项的目录替换为文件：$1/${item#./}" >&2
+            exit 1
+          fi
+        fi
         [ -r "$item" ] && [ -x "$item" ] && { [ "$1" = "$src" ] || [ -w "$item" ]; } && continue
       elif [ -f "$item" ]; then
         [ -r "$item" ] && continue

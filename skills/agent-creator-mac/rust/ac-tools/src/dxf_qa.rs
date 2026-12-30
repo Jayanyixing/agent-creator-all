@@ -1104,7 +1104,7 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
                         if table_name == "DIMSTYLE" {
                             let entries = split_into_entities(&body[j..tend])?;
                             for ent in entries {
-                                validate_entity_handles(&ent)?;
+                                validate_entity_handles(&ent, None)?;
                                 if ent.dxftype == "DIMSTYLE" {
                                     if let Some(name) = ent.str_group(2) {
                                         let ds = DimStyle {
@@ -1119,7 +1119,7 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
                         } else if table_name == "BLOCK_RECORD" {
                             let entries = split_into_entities(&body[j..tend])?;
                             for ent in entries {
-                                validate_entity_handles(&ent)?;
+                                validate_entity_handles(&ent, None)?;
                                 if ent.dxftype == "BLOCK_RECORD" {
                                     if let (Some(h), Some(name)) =
                                         (ent.handle_raw(), ent.str_group(2))
@@ -1134,7 +1134,7 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
                         } else {
                             let entries = split_into_entities(&body[j..tend])?;
                             for ent in &entries {
-                                validate_entity_handles(ent)?;
+                                validate_entity_handles(ent, None)?;
                             }
                         }
                         j = tend + 1;
@@ -1222,7 +1222,7 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
             "OBJECTS" => {
                 let objs = split_into_entities(body)?;
                 for ent in &objs {
-                    validate_entity_handles(ent)?;
+                    validate_entity_handles(ent, None)?;
                 }
             }
             _ => {}
@@ -1238,6 +1238,24 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
         return Err(format!(
             "Truncated DXF: missing required (0, EOF) marker at end of file (line {total_lines})"
         ));
+    }
+
+    // Some exporters mirror a layout record in both BLOCKS and ENTITIES.
+    // Match at most one complete copy in that same layout. Any other reuse
+    // of a geometry handle is ambiguous, including across parent sequences.
+    let mut layout_records = HashMap::new();
+    for (idx, block) in blocks.iter().enumerate() {
+        let name = block.name.to_ascii_uppercase();
+        let paper = name
+            .strip_prefix("*PAPER_SPACE")
+            .is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit()));
+        if name == "*MODEL_SPACE" || paper {
+            for (pos, ent) in block.entities.iter().enumerate() {
+                if let Some(handle) = entity_top_level_handle(ent, 5) {
+                    layout_records.insert(handle, (idx, pos));
+                }
+            }
+        }
     }
 
     // Place ENTITIES into their owning layout block (*Model_Space / *Paper_Space*).
@@ -1256,6 +1274,17 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
             });
         let upper = owner_block.to_uppercase();
         if let Some(&idx) = block_index_by_upper.get(&upper) {
+            if !layout_records.is_empty() {
+                if let Some((blk, pos)) =
+                    entity_top_level_handle(&ent, 5).and_then(|key| layout_records.remove(&key))
+                {
+                    if idx == blk
+                        && blocks[blk].entities[pos].normalized_tags() == ent.normalized_tags()
+                    {
+                        continue;
+                    }
+                }
+            }
             blocks[idx].entities.push(ent);
         } else {
             let idx = blocks.len();
@@ -1269,6 +1298,7 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
         }
     }
 
+    let mut geometry_handles = HashSet::new();
     for blk in &blocks {
         for ent in blk
             .block_entity
@@ -1276,7 +1306,7 @@ fn read_dxf(path: &Path) -> Result<(DxfDoc, String), String> {
             .chain(blk.entities.iter())
             .chain(blk.endblk_entity.iter())
         {
-            validate_entity_handles(ent)?;
+            validate_entity_handles(ent, Some(&mut geometry_handles))?;
         }
     }
 
@@ -1302,14 +1332,30 @@ fn validate_handle(val: &Value) -> Result<String, String> {
     Ok(s.to_ascii_uppercase())
 }
 
-fn validate_entity_handles(ent: &DxfEntity) -> Result<(), String> {
+fn validate_entity_handles(
+    ent: &DxfEntity,
+    mut seen: Option<&mut HashSet<String>>,
+) -> Result<(), String> {
     // Group 5 is an arrow block name on DIMSTYLE. Its handle uses group 105.
     let code = if ent.dxftype == "DIMSTYLE" { 105 } else { 5 };
-    for tag in ent.body_tags().into_iter().filter(|tag| tag.code == code) {
-        validate_handle_str(&tag.value)?;
+    for (i, tag) in ent
+        .body_tags()
+        .into_iter()
+        .filter(|tag| tag.code == code)
+        .enumerate()
+    {
+        let handle = validate_handle_str(&tag.value)?;
+        if let Some(handles) = seen.as_deref_mut() {
+            if i != 0 || !handles.insert(handle.clone()) {
+                return Err(format!(
+                    "Duplicate DXF handle {handle} at line {}",
+                    tag.value_line
+                ));
+            }
+        }
     }
     for sub in &ent.sub_entities {
-        validate_entity_handles(sub)?;
+        validate_entity_handles(sub, seen.as_deref_mut())?;
     }
     Ok(())
 }

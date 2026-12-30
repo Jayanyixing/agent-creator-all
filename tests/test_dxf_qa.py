@@ -148,6 +148,67 @@ class DxfQaTest(unittest.TestCase):
                         self.assertEqual([(f["handle"], f["operation"]) for f in report["findings"]],
                                          [(parent.dxf.handle, "modified")])
 
+    def test_ambiguous_geometry_handles_do_not_depend_on_record_order(self):
+        raw = self.before.read_text(encoding="utf-8")
+        start = raw.index(f"  0\nLINE\n  5\n{self.wall}\n")
+        line = raw[start:raw.index("\n  0\n", start) + 1]
+        alias = line.replace(f"  5\n{self.wall}\n", "  5\n  ffa  \n")
+        wall = alias.replace("  ffa  ", "FFA")
+        other = alias.replace("3000.0", "1500.0")
+        self.assertNotEqual(alias, other)
+        self.rules["checks"] = [{"kind": "length", "handle": "FFA", "expected": 3000, "tolerance": 0.1}]
+        rules = self.rules_file()
+        model = self.doc.modelspace().block_record_handle
+        paper = self.doc.layout().block_record_handle
+        across = alias.replace(f"330\n{model}\n", f"330\n{paper}\n")
+        policy = self.root / "forbid.json"
+        policy.write_text('{"allow":[]}', encoding="utf-8")
+        for disable in (("0", "1") if AC_NATIVE else ("1",)):
+            with patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                for section in (wall + other, other + wall, wall + across, wall + alias):
+                    with self.subTest(disable=disable, section=section):
+                        self.after.write_text(raw.replace(line, section), encoding="utf-8")
+                        report = self.cli("pending", "check", self.after, "--rules", rules)
+                        self.assertIn("Duplicate DXF handle FFA", report["findings"][0]["reason"])
+                        self.cli("pending", "diff", self.after, self.after, "--policy", policy)
+                self.after.write_text(raw.replace(line, alias), encoding="utf-8")
+                self.cli("passed", "check", self.after, "--rules", rules)
+
+    def test_mirrored_layout_sequences_only_collapse_same_complete_record(self):
+        model, paper = self.doc.modelspace(), self.doc.layout()
+        poly = model.add_polyline2d([(0, 0), (10, 20), (200, 200)])
+        circle = paper.add_circle((20, 20), 5)
+        poly.set_reactors([circle.dxf.handle])
+        poly.set_xdata("ACAD", [(1005, circle.dxf.handle)])
+        self.doc.saveas(self.before)
+        raw = self.before.read_text(encoding="utf-8")
+        policy = self.root / "forbid.json"
+        policy.write_text('{"allow":[]}', encoding="utf-8")
+        self.rules["checks"] = [{"kind": "count", "type": "POLYLINE", "layer": "0", "expected": 1}]
+        rules = self.rules_file()
+        mirrored = raw
+        for space, entity, last in ((model, poly, poly.seqend), (paper, circle, circle)):
+            begin = raw.index(f"  0\n{entity.dxftype()}\n  5\n{entity.dxf.handle}\n")
+            end = raw.index(f"  0\n{last.dxftype()}\n  5\n{last.dxf.handle}\n", begin)
+            chunk = raw[begin:raw.index("\n  0\n", end) + 1]
+            marker = f"  0\nENDBLK\n  5\n{space.block_record.endblk.dxf.handle}\n"
+            self.assertIn(marker, raw)
+            mirrored = mirrored.replace(marker, chunk + marker)
+        child = f"  0\nVERTEX\n  5\n{poly.vertices[0].dxf.handle}\n"
+        self.assertIn(child, raw)
+        conflict = raw.replace(child, child.replace(poly.vertices[0].dxf.handle, self.wall))
+        for disable in (("0", "1") if AC_NATIVE else ("1",)):
+            with self.subTest(disable=disable), patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                self.after.write_text(mirrored, encoding="utf-8")
+                self.cli("passed", "check", self.after, "--rules", rules)
+                self.cli("passed", "diff", self.before, self.after, "--policy", policy)
+                changed = mirrored.replace(" 10\n200.0\n", " 10\n201.0\n", 1)
+                self.assertNotEqual(mirrored, changed)
+                for content in (changed, conflict):
+                    self.after.write_text(content, encoding="utf-8")
+                    self.cli("pending", "check", self.after, "--rules", rules)
+                    self.cli("pending", "diff", self.before, self.after, "--policy", policy)
+
     def test_rule_pass_and_inputs_unchanged(self):
         content = self.before.read_bytes()
         report = self.cli("passed", "check", self.before, "--rules", self.rules_file())
