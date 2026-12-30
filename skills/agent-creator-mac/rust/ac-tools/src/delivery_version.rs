@@ -205,7 +205,7 @@ fn same_stat(a: &fs::Metadata, b: &fs::Metadata) -> bool {
         && a.ctime_nsec() == b.ctime_nsec()
 }
 
-// Resolve directory aliases (including /tmp -> /private/tmp) before computing
+// Resolve directory aliases (including the macOS temporary directory) before computing
 // relative names, while preserving the reviewed leaf if it is a symlink.
 fn physical_parent_path(path: &Path) -> Result<PathBuf, String> {
     let leaf = path

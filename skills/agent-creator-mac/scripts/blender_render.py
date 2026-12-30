@@ -465,13 +465,17 @@ def _check_no_nondir_parent_traversal(path: Path) -> Path:
     return cur
 
 
-def _reject_symlink_outputs(args) -> None:
+def _preflight_output_paths(args) -> None:
+    paths = []
     for dest in (args.output, args.save_blend):
         if not dest:
             continue
         norm = _check_no_nondir_parent_traversal(dest)
         if norm.is_symlink():
             raise ValueError(f"Output path must not be a symlink: {dest}")
+        paths.append(norm)
+    for path in paths:
+        _check_writable_parent(path)
 
 
 def _check_outputs(args, src, live_project):
@@ -960,12 +964,12 @@ def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False
         raise ValueError("Specify both --eye and --target together")
     if src is not None and not live and not args.info and not args.output and not args.save_blend:
         raise ValueError("Specify at least one of --output, --save-blend, or --info")
-    # Reject symlink output targets BEFORE opening/importing a new file so a live
+    # Check symlinks and writable parents BEFORE opening/importing a new file so a live
     # Blender session is never mutated or wiped on invalid output paths.
     # When src is None (rendering the already-open live scene), defer until after
     # _check_external_images/_check_save_blend_libraries (zero mutation occurs in between).
     if src is not None and not args.info:
-        _reject_symlink_outputs(args)
+        _preflight_output_paths(args)
 
     ext = src.suffix.lower() if src else ""
     is_blend = ext == ".blend"
@@ -991,6 +995,7 @@ def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False
         raise RuntimeError("Blender inspection returned no scene summary")
 
     live_append_snap = _snapshot_live_append_state(bpy) if (live and not replace_scene and not args.info) else None
+    restore_prefs = ExitStack() if live else None
     try:
         if is_blend:
             if live and not replace_scene:
@@ -1019,7 +1024,7 @@ def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False
             return _scene_summary(bpy, sc, src, args, bounds)
         _check_external_images(bpy, sc, args.output)
         _check_save_blend_libraries(bpy, args.save_blend)
-        _reject_symlink_outputs(args)
+        _preflight_output_paths(args)
         if ext == ".obj":
             _tune_obj_materials(set(bpy.data.materials) - existing_materials)
 
@@ -1077,13 +1082,12 @@ def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False
             background.inputs["Strength"].default_value = 0.3
             sc.world = w
 
-        device_used = _configure_render(bpy, sc, args.engine, args.samples, args.width, args.height, aspect, args.exposure)
+        device_used = _configure_render(bpy, sc, args.engine, args.samples, args.width, args.height,
+                                        aspect, args.exposure, restore_prefs=restore_prefs)
 
         if need_bird:
             _ensure_birdseye_camera(bpy, sc, bounds_min, bounds_max, Matrix, Vector)
         _apply_camera_clipping(sc, bounds_min, bounds_max, Vector)
-        if args.save_blend:
-            _check_writable_parent(args.save_blend)
 
         # Default .blend renders retain the original edit. An explicit camera or
         # freshly synthesized Auto_Birdseye requests that 3D view for the still only.
@@ -1099,6 +1103,9 @@ def _run_in_blender(args: argparse.Namespace, raw_argv: list[str], *, live=False
         if live_append_snap is not None:
             _restore_live_append_state(bpy, live_append_snap)
         raise
+    finally:
+        if restore_prefs is not None:
+            restore_prefs.close()
 
 
 def _start_empty_file(bpy):
@@ -1114,7 +1121,7 @@ def _require_finished(status, operation):
 
 
 def _check_writable_parent(path: Path) -> None:
-    cur = _check_no_nondir_parent_traversal(path).parent
+    cur = path.parent
     while not cur.exists():
         parent = cur.parent
         if parent == cur:
@@ -1605,7 +1612,8 @@ def _setup_sky_world(bpy, sc, elev_deg: float, rot_deg: float, strength: float) 
     sc.world = w
 
 
-def _configure_render(bpy, sc, engine: str, samples: int, width: int, height: int | None, aspect, exposure: float) -> str:
+def _configure_render(bpy, sc, engine: str, samples: int, width: int, height: int | None, aspect,
+                      exposure: float, *, restore_prefs: ExitStack | None = None) -> str:
     sc.render.engine = engine
     device_used = "CPU"
     if engine == "CYCLES":
@@ -1615,8 +1623,23 @@ def _configure_render(bpy, sc, engine: str, samples: int, width: int, height: in
         sc.cycles.use_denoising = True
         try:
             prefs = bpy.context.preferences.addons["cycles"].preferences
+            if restore_prefs is not None:
+                # Live renders may choose Metal for this scene, but the backend
+                # and device switches belong to the whole Blender session.
+                restore_prefs.callback(setattr, prefs, "compute_device_type", prefs.compute_device_type)
             prefs.compute_device_type = "METAL"
             prefs.refresh_devices()
+            if restore_prefs is not None:
+                # Device discovery can reallocate the RNA collection.
+                enabled = {(d.type, d.id): d.use for d in prefs.devices}
+
+                @restore_prefs.callback
+                def restore_devices():
+                    for device in prefs.devices:
+                        key = (device.type, device.id)
+                        if key in enabled:
+                            device.use = enabled[key]
+
             metal_devs = [d for d in prefs.devices if d.type == "METAL"]
             for d in prefs.devices:
                 d.use = d.type == "METAL"

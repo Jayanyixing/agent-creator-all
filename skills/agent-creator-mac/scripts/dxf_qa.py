@@ -102,7 +102,7 @@ def _validate_dxf_record_handle(raw: str, record: str, line: int) -> None:
         raise ValueError(f"Invalid handle 0. ({record} at line {line})")
 
 
-def validate_pairs(stream):
+def validate_pairs(stream, *, handle_updates=None, raw_owners=None):
     """Preserve raw line/handle diagnostics before ezdxf normalizes numeric tags."""
     record = owner = ""
     in_section = False
@@ -116,7 +116,7 @@ def validate_pairs(stream):
     record_start_line = 0
     appdata_depth = 0
     in_xdata = False
-    record_has_handle = False
+    record_handle = record_owner = None
     has_handleless_entity = False
     line = 0
 
@@ -126,9 +126,11 @@ def validate_pairs(stream):
             in_record
             and section in ("BLOCKS", "ENTITIES")
             and record not in ("VERTEX", "ATTRIB", "SEQEND")
-            and not record_has_handle
         ):
-            has_handleless_entity = True
+            if record_handle is None:
+                has_handleless_entity = True
+            elif raw_owners is not None and record_owner is not None:
+                raw_owners[record_handle] = (record_owner, section == "ENTITIES")
 
     for code_line in stream:
         line += 2
@@ -139,7 +141,7 @@ def validate_pairs(stream):
         value = raw.strip()
         if code == 0:
             _finish_record()
-            record_has_handle = False
+            record_handle = record_owner = None
             appdata_depth = 0
             in_xdata = False
             if expect_seqend is not None:
@@ -246,11 +248,20 @@ def validate_pairs(stream):
             and not in_xdata
             and in_record
             and section in ("TABLES", "BLOCKS", "ENTITIES", "OBJECTS")
-            and ((record == "DIMSTYLE" and code == 105) or (record != "DIMSTYLE" and code == 5))
+            and code in (330, 105 if record == "DIMSTYLE" else 5)
         ):
-            _validate_dxf_record_handle(value, record, line)
-            owner = value
-            record_has_handle = True
+            if code != 330:
+                _validate_dxf_record_handle(value, record, line)
+                owner = value
+                if record_handle is None:
+                    record_handle = value.upper()
+            elif record_owner is None:
+                record_owner = value.upper()
+            # ezdxf resolves layout owners during loading, before snapshot() can normalize tags.
+            if handle_updates is not None and re.fullmatch(r"[0-9A-Fa-f]+", value):
+                canonical = value.upper()
+                if canonical != raw.rstrip("\r\n"):
+                    handle_updates[line - 1] = canonical
         elif code in (5, 105):
             owner = value
         else:
@@ -320,9 +331,11 @@ def _sniff_dxf_header_meta(payload: bytes) -> tuple[str, str]:
     return acadver, codepage
 
 
-def _normalize_header_casing(text: str) -> str:
-    """Normalize lowercase section names and `$var` names inside HEADER for ezdxf parity with Rust."""
-    lines = text.splitlines(keepends=True)
+def _normalize_for_ezdxf(text: str, handle_updates: dict[int, str]) -> str:
+    """Apply handle edits by physical line and normalize section and header names."""
+    lines = io.StringIO(text, newline=None).readlines()
+    for index, canonical in handle_updates.items():
+        lines[index] = canonical + "\n"
     out = list(lines)
     in_header = False
     i = 0
@@ -352,7 +365,7 @@ def _normalize_header_casing(text: str) -> str:
     return "".join(out)
 
 
-def read_dxf(path, *, require_handles: bool = False):
+def read_dxf(path, *, require_handles: bool = False, raw_owners=None):
     # Hash the same bytes the parser receives. Never save a drawing.
     data = regular_bytes(path)
     if data.startswith(b"AutoCAD Binary DXF"):
@@ -379,10 +392,11 @@ def read_dxf(path, *, require_handles: bool = False):
             encoding = "gb18030"
     text = payload.decode(encoding)
     stream = io.StringIO(text, newline=None)
-    has_handleless = validate_pairs(stream)
+    handle_updates = {}
+    has_handleless = validate_pairs(stream, handle_updates=handle_updates, raw_owners=raw_owners)
     if require_handles and has_handleless:
         raise ValueError("Expected a hexadecimal DXF entity handle")
-    doc = ezdxf.read(io.StringIO(_normalize_header_casing(text), newline=None))
+    doc = ezdxf.read(io.StringIO(_normalize_for_ezdxf(text, handle_updates), newline=None))
     return doc, hashlib.sha256(data).hexdigest()
 
 
@@ -507,7 +521,19 @@ def unique_json_loads(raw_bytes):
     return _reject_surrogates(json.loads(raw_bytes, object_pairs_hook=_hook))
 
 
-def run_rules(doc, contract, findings):
+def _declared_spaces(doc, owners):
+    """Recover explicit ENTITIES block owners that ezdxf reassigned on read.
+
+    Keep R12 and missing/unknown handles on the normal layout fallback.
+    Records in BLOCKS stay in their enclosing block, as in the native reader.
+    """
+    if not owners:
+        return {}
+    spaces = {str(block.block_record_handle).upper(): block.name for block in doc.blocks}
+    return {key: spaces[owner] for key, (owner, loose) in owners.items() if loose and owner in spaces}
+
+
+def run_rules(doc, contract, findings, *, owners=None):
     checked_fields(contract, ("units", "checks"))
     if type(contract["units"]) is not int or not (0 < contract["units"] <= I64_MAX):
         raise ValueError("Specify explicit positive INSUNITS")
@@ -516,7 +542,9 @@ def run_rules(doc, contract, findings):
     rules = contract["checks"]
     if not isinstance(rules, list) or not rules:
         raise ValueError("checks must be a non-empty list")
-    model = list(doc.modelspace())
+    spaces = _declared_spaces(doc, owners)
+    model = [entity for entity in doc.modelspace()
+             if spaces.get(str(entity.dxf.handle).upper(), "*Model_Space").upper() == "*MODEL_SPACE"]
     by_handle = {str(entity.dxf.handle).strip().upper(): entity for entity in model if entity.dxf.get("handle")}
     for i, rule in enumerate(rules, 1):
         checked_fields(rule, ("kind", "expected"), ("handle", "type", "layer", "tolerance"))
@@ -594,8 +622,9 @@ def _norm_diff_tag(tag):
     return tag
 
 
-def snapshot(doc):
+def snapshot(doc, owners=None):
     entities = {}
+    spaces = _declared_spaces(doc, owners)
     # Layouts are represented by block records, alongside reusable block definitions.
     for block in doc.blocks:
         for entity in (block.block, *block, block.endblk):
@@ -606,11 +635,11 @@ def snapshot(doc):
             tags = TagCollector.dxftags(entity, dxfversion=doc.dxfversion)
             if not tags or entity.dxftype() == "ACAD_PROXY_ENTITY":
                 raise NotImplementedError(f"Uncomparable record {key}: {entity.dxftype()}")
-            entities[key] = (block.name, entity.dxftype(), tuple(_norm_diff_tag(t) for t in tags))
+            entities[key] = (spaces.get(key, block.name), entity.dxftype(), tuple(_norm_diff_tag(t) for t in tags))
     return entities
 
 
-def run_diff(before, after, policy, findings):
+def run_diff(before, after, policy, findings, *, old_owners=None, new_owners=None):
     checked_fields(policy, ("allow",))
     allowed = policy["allow"]
     if not isinstance(allowed, list):
@@ -631,9 +660,13 @@ def run_diff(before, after, policy, findings):
         return
     if before.units != after.units:
         findings.append({"check": "INSUNITS", "status": "failed", "expected": before.units, "actual": after.units})
-    a, b = snapshot(before), snapshot(after)
+    a, b = snapshot(before, old_owners), snapshot(after, new_owners)
+    # Compare source handles when both records specify one. An absent
+    # optional owner may legitimately be filled in on the next export.
+    owner_changes = {k for k, (old, _) in (old_owners or {}).items()
+                     if k in (new_owners or {}) and new_owners[k][0] != old}
     for key in sorted(a.keys() | b.keys(), key=lambda x: int(x, 16)):
-        if key in a and key in b and a[key] == b[key]:
+        if key in a and key in b and a[key] == b[key] and key not in owner_changes:
             continue
         operation = "added" if key not in a else "removed" if key not in b else "modified"
         container, dtype, _ = b[key] if key in b else a[key]
@@ -664,16 +697,19 @@ def main(argv=None):
     findings, inputs = [], {}
     try:
         if args.mode == "check":
-            doc, inputs["drawing_sha256"] = read_dxf(args.drawing)
+            owners = {}
+            doc, inputs["drawing_sha256"] = read_dxf(args.drawing, raw_owners=owners)
             rule_bytes = regular_bytes(args.rules)
             inputs["rules_sha256"] = hashlib.sha256(rule_bytes).hexdigest()
-            run_rules(doc, unique_json_loads(rule_bytes), findings)
+            run_rules(doc, unique_json_loads(rule_bytes), findings, owners=owners)
         else:
-            before, inputs["before_sha256"] = read_dxf(args.before, require_handles=True)
-            after, inputs["after_sha256"] = read_dxf(args.after, require_handles=True)
+            old_owners, new_owners = {}, {}
+            before, inputs["before_sha256"] = read_dxf(args.before, require_handles=True, raw_owners=old_owners)
+            after, inputs["after_sha256"] = read_dxf(args.after, require_handles=True, raw_owners=new_owners)
             policy_bytes = regular_bytes(args.policy)
             inputs["policy_sha256"] = hashlib.sha256(policy_bytes).hexdigest()
-            run_diff(before, after, unique_json_loads(policy_bytes), findings)
+            run_diff(before, after, unique_json_loads(policy_bytes), findings,
+                     old_owners=old_owners, new_owners=new_owners)
     except (OSError, ValueError, TypeError, AttributeError, KeyError, NotImplementedError, RecursionError, *((ezdxf.DXFError,) if ezdxf is not None else ())) as exc:
         findings.append({"check": "input_or_coverage", "status": "pending", "reason": str(exc)})
     statuses = {item["status"] for item in findings}

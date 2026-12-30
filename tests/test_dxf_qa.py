@@ -55,6 +55,68 @@ class DxfQaTest(unittest.TestCase):
         self.assertEqual(result["status"], status)
         return result
 
+    def test_handle_preflight_and_layout_owner_normalization(self):
+        doc = ezdxf.new("R2013")
+        doc.units = 4
+        line = doc.modelspace().add_line((0, 0), (100, 0))
+        doc.modelspace().add_text("  abC  ")
+        doc.saveas(self.before)
+        raw = self.before.read_text(encoding="utf-8")
+        model = doc.modelspace().block_record_handle
+        paper = doc.layout().block_record_handle
+        head = f"  0\nLINE\n  5\n{line.dxf.handle}\n"
+        self.assertIn(head + f"330\n{model}\n", raw)
+        self.assertNotEqual(paper.lower(), paper)
+        policy = self.root / "empty.json"
+        policy.write_text('{"allow":[]}', encoding="utf-8")
+        self.rules = {"units": 4, "checks": [
+            {"kind": "count", "type": "LINE", "layer": "0", "expected": 0},
+        ]}
+        rules = self.rules_file()
+        # Without group 67, only the owner handle identifies the paper-space line.
+        original = raw.replace(head + f"330\n{model}\n", head + f"330\n{paper}\n")
+        self.before.write_text(original, encoding="utf-8")
+        for disable in (("0", "1") if AC_NATIVE else ("1",)):
+            with self.subTest(disable=disable), patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                self.after.write_text(original.replace(head, head + "  5\n000\n"), encoding="utf-8")
+                self.cli("pending", "check", self.after, "--rules", rules)
+                self.cli("pending", "diff", self.after, self.after, "--policy", policy)
+                altered = original.replace(head + f"330\n{paper}\n", head + f"330\n {paper.lower()} \n")
+                self.after.write_text(altered, encoding="utf-8")
+                self.cli("passed", "check", self.after, "--rules", rules)
+                self.cli("passed", "diff", self.before, self.after, "--policy", policy)
+                self.after.write_text(raw, encoding="utf-8")
+                self.cli("failed", "diff", self.before, self.after, "--policy", policy)
+                self.after.write_text(original.replace("  abC  ", "ABC"), encoding="utf-8")
+                self.cli("failed", "diff", self.before, self.after, "--policy", policy)
+
+    def test_diff_keeps_explicit_owner_before_ezdxf_reassigns_it(self):
+        policy = self.root / "empty.json"
+        policy.write_text('{"allow":[]}', encoding="utf-8")
+        permitted = self.root / "allowed.json"
+        permitted.write_text(json.dumps({"allow": [{"handle": self.wall, "operation": "modified"}]}),
+                             encoding="utf-8")
+        raw = self.before.read_text(encoding="utf-8")
+        owner = self.doc.modelspace().block_record_handle
+        ordinary_block = self.doc.blocks.get("窗块").block_record_handle
+        head = f"  0\nLINE\n  5\n{self.wall}\n"
+        prefix = head + f"330\n{owner}\n"
+        self.assertIn(prefix, raw)
+        for disable in (("0", "1") if AC_NATIVE else ("1",)):
+            with self.subTest(disable=disable), patch.dict(os.environ, AC_TOOLS_DISABLE=disable):
+                for changed in (ordinary_block, "FFFFAB"):
+                    self.after.write_text(raw.replace(prefix, head + f"330\n{changed}\n"), encoding="utf-8")
+                    report = self.cli("failed", "diff", self.before, self.after, "--policy", policy)
+                    self.assertEqual([(f["handle"], f["operation"]) for f in report["findings"]],
+                                     [(self.wall, "modified")])
+                    if changed == ordinary_block:
+                        self.assertEqual(report["findings"][0]["container"], "窗块")
+                        audit = self.cli("failed", "check", self.after, "--rules", self.rules_file())
+                        self.assertEqual(audit["findings"][0]["actual"], 0)
+                self.cli("passed", "diff", self.before, self.after, "--policy", permitted)
+                self.after.write_text(raw.replace(prefix, head), encoding="utf-8")
+                self.cli("passed", "diff", self.after, self.after, "--policy", policy)
+
     def test_rule_pass_and_inputs_unchanged(self):
         content = self.before.read_bytes()
         report = self.cli("passed", "check", self.before, "--rules", self.rules_file())

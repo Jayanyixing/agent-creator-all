@@ -1071,7 +1071,7 @@ def _in_blender(root):
         br.run(r26_glb, replace_scene=False, camera="NoSuchCam", output=root / "r26_e.png", engine="BLENDER_EEVEE", samples=1, width=32)
     check.assertEqual([o.name for o in bpy.context.scene.objects], ["R26ArtistOnly"])
 
-    # R27 (MOD-1 P1): Post-framing failure (e.g. unwritable output dir in _render_png) in live-append mode
+    # R27 (MOD-1 P1): Post-framing failure in _render_png in live-append mode
     # must roll back imported objects, Auto_Birdseye, SkyWorld, world.use_fake_user, camera clips, & render settings.
     bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
     bpy.ops.mesh.primitive_cube_add(size=1)
@@ -1084,12 +1084,46 @@ def _in_blender(root):
     sc27 = bpy.context.scene
     sc27.render.engine = "BLENDER_EEVEE"; sc27.render.resolution_x, sc27.render.resolution_y = 800, 600
     sc27.view_settings.exposure = 0.5
+    prefs = bpy.context.preferences.addons["cycles"].preferences
+    prefs.refresh_devices()
+    prefs.compute_device_type = "NONE"
+    for device in prefs.devices:
+        device.use = device.type == "CPU"
+
+    def device_state():
+        return prefs.compute_device_type, {(d.type, d.id): d.use for d in prefs.devices}
+
+    artist_devices = device_state()
+    cycles = dict(engine="CYCLES", samples=1, width=32, height=32)
     ro27 = root / "r27_ro"; ro27.mkdir(); os.chmod(ro27, 0o500)
     try:
         if os.geteuid() != 0:
-            with check.assertRaises(Exception):
-                br.run(tile, replace_scene=False, output=ro27 / "out.png", camera="birdseye", sun_elevation=45.0,
-                       engine="CYCLES", samples=4, width=320, exposure=-1.0)
+            # Reject both destinations before replacing the live model or writing a PNG.
+            unused = root / "unused.png"
+            for paths in (dict(output=ro27 / "out.png"),
+                          dict(save_blend=ro27 / "new" / "out.blend", output=unused)):
+                with check.assertRaises(PermissionError):
+                    br.run(tile, replace_scene=True, **paths, **cycles)
+                check.assertEqual(bpy.context.scene, sc27)
+                check.assertEqual(device_state(), artist_devices)
+                check.assertFalse(unused.exists())
+
+            # A directory appears at the final target only after preflight and device selection.
+            late_png = root / "late.png"
+
+            def block_publish(*_):
+                late_png.mkdir()
+
+            bpy.app.handlers.render_pre.append(block_publish)
+            try:
+                with check.assertRaises(IsADirectoryError):
+                    br.run(tile, output=late_png, camera="birdseye", sun_elevation=45.0,
+                           exposure=-1.0, save_blend=root / "failed.blend", **cycles)
+            finally:
+                bpy.app.handlers.render_pre.remove(block_publish)
+            check.assertTrue(late_png.is_dir())
+            check.assertFalse((root / "failed.blend").exists())
+            check.assertEqual(device_state(), artist_devices)
             check.assertEqual(sorted(o.name for o in sc27.objects), ["R27ArtistCam", "R27ArtistCube"])
             check.assertEqual(sc27.camera.name, "R27ArtistCam")
             check.assertEqual(sc27.world.name, "R27ArtistWorld")
@@ -1116,6 +1150,40 @@ def _in_blender(root):
             bpy.ops.wm.open_mainfile(filepath=str(artist28))
             check.assertEqual(sorted(o.name for o in bpy.context.scene.objects), ["R27ArtistCam", "R27ArtistCube"])
             check.assertEqual(bpy.context.scene.render.engine, "BLENDER_EEVEE")
+
+            # Inject a real late save error from Blender's save handler.
+            late_dir = root / "late"
+            late_dir.mkdir()
+
+            def block_save(*_):
+                late_dir.chmod(0o500)
+
+            bpy.app.handlers.save_pre.append(block_save)
+            try:
+                with check.assertRaises(RuntimeError):
+                    br.run(tile, save_blend=late_dir / "out.blend", **cycles)
+            finally:
+                bpy.app.handlers.save_pre.remove(block_save)
+                late_dir.chmod(0o700)
+            check.assertEqual(device_state(), artist_devices)
+            check.assertEqual(Path(bpy.data.filepath).resolve(), artist28.resolve())
+            check.assertEqual(sorted(o.name for o in bpy.context.scene.objects), ["R27ArtistCam", "R27ArtistCube"])
+
+            # Both the append-only and render branches must save a usable copy.
+            before = artist28.read_bytes()
+            for options in ({}, dict(output=root / "copy.png", **cycles)):
+                br.run(tile, save_blend=other28, **options)
+                check.assertEqual(Path(bpy.data.filepath).resolve(), artist28.resolve())
+                check.assertEqual(device_state(), artist_devices)
+                check.assertEqual(artist28.read_bytes(), before)
+                saved_names = sorted(o.name for o in bpy.context.scene.objects)
+                check.assertGreater(len(saved_names), 2)
+                bpy.ops.wm.open_mainfile(filepath=str(other28))
+                check.assertEqual(sorted(o.name for o in bpy.context.scene.objects), saved_names)
+                if options:
+                    check.assertEqual(bpy.context.scene.render.engine, "CYCLES")
+                    check.assertEqual(struct.unpack(">II", options["output"].read_bytes()[16:24]), (32, 32))
+                bpy.ops.wm.open_mainfile(filepath=str(artist28))
     finally:
         os.chmod(ro27, 0o700)
 

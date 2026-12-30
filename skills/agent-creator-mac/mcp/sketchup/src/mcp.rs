@@ -1311,13 +1311,11 @@ impl McpServer {
             if let Some(rr) = parsed.get("run_ruby").and_then(|v| v.as_bool()) {
                 self.upstream_has_run_ruby = Some(rr);
             }
-            if let Some(year) = parsed
+            self.upstream_sketchup_year = parsed
                 .get("sketchup")
-                .and_then(|v| v.as_str())
+                .and_then(Value::as_str)
                 .and_then(parse_sketchup_app_year)
-            {
-                self.upstream_sketchup_year = Some(year);
-            }
+                .filter(|_| parsed.get("welcome_screen").and_then(Value::as_bool) != Some(true));
             parsed.insert(
                 "engine".into(),
                 json!(format!("sketchup-mcp-rs/{SERVER_VERSION}")),
@@ -1430,12 +1428,15 @@ impl McpServer {
                     extract_tool_text(&ping_res)
                 ));
             }
-            if let Some(running_year) = self.upstream_sketchup_year {
-                if running_year != want_year {
-                    return Err(format!(
-                        "Cannot save SketchUp {want_year} versionless format from running SketchUp {running_year}; SketchUp 2021+ only writes its own build year (use version='2021+'/'current' or a legacy year <= 2020)"
-                    ));
-                }
+            let running_year = self.upstream_sketchup_year.ok_or_else(|| {
+                format!(
+                    "Cannot verify running SketchUp version before saving as {want_year}: open a model and check that ping reports the SketchUp version"
+                )
+            })?;
+            if running_year != want_year {
+                return Err(format!(
+                    "Cannot save SketchUp {want_year} versionless format from running SketchUp {running_year}; SketchUp 2021+ only writes its own build year (use version='2021+'/'current' or a legacy year <= 2020)"
+                ));
             }
         }
         let backup_guard = if before.is_some() {

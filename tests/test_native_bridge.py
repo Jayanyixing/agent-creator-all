@@ -561,3 +561,34 @@ class NativeBridgeTest(unittest.TestCase):
         self.error(res_rev[2], "Cannot save SketchUp 2026")
         self.assertNotIn(("25.0.0", "save_model"), rev_cmds)
         self.assertFalse((self.home / "r28_rev_dir").exists())
+
+    def test_year_specific_save_requires_a_usable_fresh_ping(self):
+        target = self.home / "new" / "model.skp"
+        initial = success({"bridge": "1.10.0", "sketchup": "26.0.428", "model": "m"})
+        for probe in (
+            success({}),
+            success({"sketchup": " "}),
+            success({"sketchup": "unknown"}),
+            success({"sketchup": "26.0.428", "welcome_screen": True}),
+            {"ok": False, "error": "undefined method 'title' for nil"},
+        ):
+            with self.subTest(probe=probe):
+                replies, calls = self.call(
+                    [("ping", {}), ("save_model", {"path": str(target), "version": "v2026"})],
+                    lambda q: initial if q["id"] == 1 else probe,
+                )
+                self.ok(replies[0])
+                self.assertEqual([q["cmd"] for q in calls], ["ping", "ping"])
+                self.error(replies[1], "Cannot verify running SketchUp version before saving as 2026")
+                self.assertFalse(target.parent.exists())
+
+        # Any versionless build is acceptable here, so no year probe is needed.
+        for alias in ("current", "2021+"):
+            with self.subTest(alias=alias):
+                replies, calls = self.call(
+                    [("save_model", {"path": str(target), "version": alias})],
+                    lambda q: {"ok": False, "error": "save reached"},
+                )
+                self.assertEqual([q["cmd"] for q in calls], ["save_model"])
+                self.error(replies[0], "save reached")
+                self.assertFalse(target.parent.exists())

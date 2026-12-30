@@ -1882,3 +1882,30 @@ raise ValueError('drawing failed')
         )
         s_dup = json.loads(subprocess.run([str(CAD_DXF_BIN), "summary", str(dup_br)], capture_output=True, text=True, check=True).stdout)
         self.assertEqual([(l["name"], l["entity_count"]) for l in s_dup["layouts"]], [("Layout1", 1), ("Sheet2", 1)], s_dup)
+
+    @unittest.skipUnless(CAD_DXF_BIN, "build cad-dxf-rs")
+    def test_duplicate_block_records_without_layout_objects(self):
+        path = self.root / "duplicates.dxf"
+        empty = "0\nBLOCK_RECORD\n2\n*paper_space\n0\nBLOCK_RECORD\n2\n*model_space\n"
+        handled = "0\nBLOCK_RECORD\n5\n1B\n2\n*Paper_Space\n0\nBLOCK_RECORD\n5\n1F\n2\n*Model_Space\n"
+        for records in (empty + handled, handled + empty):
+            with self.subTest(records=records):
+                path.write_text(
+                    "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n"
+                    + records + "0\nENDTAB\n0\nENDSEC\n0\nSECTION\n2\nBLOCKS\n"
+                    "0\nBLOCK\n5\n30\n330\n1b\n2\n*Paper_Alt\n10\n0\n20\n0\n"
+                    "0\nLINE\n5\n31\n8\n0\n10\n0\n20\n0\n11\n80\n21\n0\n"
+                    "0\nENDBLK\n5\n32\n"
+                    "0\nBLOCK\n5\n40\n330\n1f\n2\n*Model_Alt\n10\n0\n20\n0\n"
+                    "0\nCIRCLE\n5\n41\n8\n0\n10\n0\n20\n0\n40\n20\n"
+                    "0\nENDBLK\n5\n42\n0\nENDSEC\n0\nEOF\n",
+                    encoding="utf-8",
+                )
+                summary = json.loads(subprocess.check_output([str(CAD_DXF_BIN), "summary", str(path)]))
+                self.assertEqual(summary["entity_counts"], {"CIRCLE": 1})
+                self.assertEqual([(l["name"], l["entity_counts"]) for l in summary["layouts"]],
+                                 [("Layout1", {"LINE": 1})])
+                svg = self.root / "layout.svg"
+                subprocess.run([str(CAD_DXF_BIN), "preview", str(path), str(svg), "--layout", "Layout1"],
+                               capture_output=True, check=True)
+                self.assertIn("<path ", svg.read_text(encoding="utf-8"))

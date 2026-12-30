@@ -1303,13 +1303,10 @@ fn validate_handle(val: &Value) -> Result<String, String> {
 }
 
 fn validate_entity_handles(ent: &DxfEntity) -> Result<(), String> {
-    let raw = if ent.dxftype == "DIMSTYLE" {
-        ent.str_group(105)
-    } else {
-        ent.handle_raw()
-    };
-    if let Some(h) = raw {
-        validate_handle_str(h)?;
+    // Group 5 is an arrow block name on DIMSTYLE. Its handle uses group 105.
+    let code = if ent.dxftype == "DIMSTYLE" { 105 } else { 5 };
+    for tag in ent.body_tags().into_iter().filter(|tag| tag.code == code) {
+        validate_handle_str(&tag.value)?;
     }
     for sub in &ent.sub_entities {
         validate_entity_handles(sub)?;
@@ -2500,6 +2497,37 @@ mod tests {
   0\nDIMENSION\n  5\n35\n330\n1F\n  8\n0\n  3\nSTANDARD\n 70\n32\n  1\n{dim_text}\n 13\n0.0\n 23\n0.0\n 33\n0.0\n 14\n3000.0\n 24\n0.0\n 34\n0.0\n 50\n0.0\n{extra_xdata}\
   0\nENDSEC\n  0\nEOF\n"
         )
+    }
+
+    #[test]
+    fn validate_every_record_handle_outside_appdata_and_xdata() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("handles.dxf");
+        for (section, records) in [
+            ("ENTITIES", "0\nLINE\n5\nA\n5\n0\n"),
+            (
+                "ENTITIES",
+                "0\nPOLYLINE\n5\nA\n0\nVERTEX\n5\nB\n5\nxyz\n0\nSEQEND\n5\nC\n",
+            ),
+            (
+                "TABLES",
+                "0\nTABLE\n2\nDIMSTYLE\n0\nDIMSTYLE\n105\nA\n105\n000\n0\nENDTAB\n",
+            ),
+        ] {
+            let text = format!("0\nSECTION\n2\n{section}\n{records}0\nENDSEC\n0\nEOF\n");
+            fs::write(&path, text).unwrap();
+            let error = read_dxf(&path).unwrap_err();
+            assert!(error.contains("handle"), "{error}");
+        }
+
+        let valid = concat!(
+            "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nDIMSTYLE\n",
+            "0\nDIMSTYLE\n105\nAB\n2\nSTANDARD\n5\nArrowName\n0\nENDTAB\n0\nENDSEC\n",
+            "0\nSECTION\n2\nENTITIES\n0\nLINE\n5\nF\n102\n{APP\n5\nnote\n102\n}\n",
+            "1001\nAPP\n1005\n0\n0\nENDSEC\n0\nEOF\n",
+        );
+        fs::write(&path, valid).unwrap();
+        read_dxf(&path).unwrap();
     }
 
     #[test]

@@ -79,6 +79,28 @@ excludes=(
 lock=mcp/photoshop/package-lock.json
 autocad_req=mcp/autocad/requirements.txt
 
+# Check the paths rsync will back up and replace. A dry run alone does
+# not read the contents of destination-only files or try to remove them.
+check_sync_tree() (
+  cd -- "$1" >/dev/null || exit 1
+  local pattern item
+  local -a skip
+  skip=( -name "$pending" -o -name '.DS_Store' -o -name '__pycache__' )
+  for pattern in "${excludes[@]}"; do
+    case "$pattern" in
+      /*) skip+=( -o -path ".$pattern" ) ;;
+    esac
+  done
+  find . \( "${skip[@]}" \) -prune -o -print0 |
+    while IFS= read -r -d '' item; do
+      [ ! -L "$item" ] || continue
+      if [ ! -r "$item" ] || { [ -d "$item" ] && { [ ! -w "$item" ] || [ ! -x "$item" ]; }; }; then
+        echo "无法备份或更新：$1/${item#./}" >&2
+        exit 1
+      fi
+    done
+)
+
 rust_crate_fingerprint() {
   local base="$1/$2"
   [ -f "$base/Cargo.toml" ] || { echo ""; return; }
@@ -338,6 +360,12 @@ for client in ${requested:-$all_clients}; do
   dst="$root/$skill"
   legacy="$root/$legacy_skill"
   previous="$dst"
+  # A non-searchable legacy installation hides its manifest. Do not
+  # mistake it for a fresh installation and create a second skill.
+  if [ -d "$legacy" ] && [ ! -L "$legacy" ] && [ ! -x "$legacy" ]; then
+    echo "[$client] 旧技能目录无法访问，未覆盖：$legacy" >&2
+    exit 1
+  fi
   if [ -f "$legacy/SKILL.md" ]; then
     if [ -e "$dst" ] || [ -L "$dst" ]; then
       echo "[$client] 新旧技能同时存在，未覆盖：$legacy → $dst" >&2
@@ -367,7 +395,7 @@ for client in ${requested:-$all_clients}; do
     if [ "$previous" = "$dst" ] && [ -d "$dst/$pending" ] && [ ! -L "$dst/$pending" ]; then
       expected="$skill|$legacy_skill"
     fi
-    if ! grep -Eq "^name:[[:space:]]*($expected)[[:space:]]*$" "$previous/SKILL.md" 2>/dev/null; then
+    if [ ! -f "$previous/SKILL.md" ] || ! grep -Eq "^name:[[:space:]]*($expected)[[:space:]]*$" "$previous/SKILL.md" 2>/dev/null; then
       echo "[$client] 目标不是本技能的安装目录，未覆盖：$previous" >&2
       exit 1
     fi
@@ -377,10 +405,8 @@ for client in ${requested:-$all_clients}; do
   fi
 
   # Verify migration markers & compatibility links in Phase 1 before mutating any client.
-  if [ "$previous" = "$legacy" ]; then
-    check_pending_dir "$legacy/$pending" "$client" || exit 1
-  elif [ "$previous" = "$dst" ] && [ -d "$dst/$pending" ] && [ ! -L "$dst/$pending" ]; then
-    check_pending_dir "$dst/$pending" "$client" || exit 1
+  check_pending_dir "$previous/$pending" "$client" || exit 1
+  if [ "$previous" = "$dst" ] && [ -d "$dst/$pending" ]; then
     link="$legacy/mcp/photoshop"
     target="../../$skill/mcp/photoshop"
     if [ -L "$legacy" ] || [ -L "$legacy/mcp" ] || { [ -e "$legacy" ] && [ ! -d "$legacy" ]; } || { [ -e "$legacy/mcp" ] && [ ! -d "$legacy/mcp" ]; }; then
@@ -414,6 +440,10 @@ for client in ${requested:-$all_clients}; do
     dst_parent="${dst_parent%x}"
     if [ ! -w "$dst_parent" ] || [ ! -x "$dst_parent" ]; then
       echo "[$client] 安装目录不可写：$dst_parent" >&2
+      exit 1
+    fi
+    if [ -d "$previous" ] && ! check_sync_tree "$previous"; then
+      echo "[$client] 无法完整检查已有安装，未覆盖：$previous" >&2
       exit 1
     fi
     if [ "$previous" = "$legacy" ]; then

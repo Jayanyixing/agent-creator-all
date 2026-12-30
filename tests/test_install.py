@@ -43,6 +43,45 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return result.stdout
 
+    def test_invalid_second_client_leaves_first_unmodified(self):
+        first = self.seed(self.codex, NEW)
+        problems = ["marker-file", "marker-link", "manifest-fifo"]
+        if os.geteuid() != 0:
+            problems += ["legacy-inaccessible", "nested-unreadable", "nested-readonly", "unreadable-file"]
+        for case in problems:
+            with self.subTest(case=case), tempfile.TemporaryDirectory(dir=self.home) as folder:
+                second = self.seed(Path(folder) / "skills", OLD if case == "legacy-inaccessible" else NEW)
+                self.env["HERMES_HOME"] = folder
+                marker = second / ".migration-pending"
+                restricted = None
+                if case == "marker-file":
+                    marker.write_text("unexpected")
+                elif case == "marker-link":
+                    marker.symlink_to(second / "SKILL.md")
+                elif case == "manifest-fifo":
+                    (second / "SKILL.md").unlink()
+                    os.mkfifo(second / "SKILL.md")
+                elif case == "legacy-inaccessible":
+                    restricted = second
+                elif case == "unreadable-file":
+                    restricted = second / "local.txt"
+                    restricted.write_bytes(b"keep")
+                else:
+                    restricted = second / "scripts"
+                    restricted.mkdir()
+                    (restricted / "local.txt").write_bytes(b"keep")
+                if restricted:
+                    restricted.chmod(0o555 if case == "nested-readonly" else 0)
+                try:
+                    self.install("--client", "codex", "--client", "hermes", code=1)
+                    self.assertIn("local ", (first / "SKILL.md").read_text())
+                    self.assertFalse((self.home / "state").exists())
+                    if second.name == OLD:
+                        self.assertFalse((second.parent / NEW).exists())
+                finally:
+                    if restricted:
+                        restricted.chmod(0o755)
+
     def test_migrates_old_skill_but_keeps_configured_mcp_path(self):
         old = self.seed(self.codex)
         self.install('--client', 'codex')
@@ -331,7 +370,7 @@ STUB
         self.assertEqual(self.install('--dry-run'), '')
 
     def test_r20_overlap_guard_canonicalizes_missing_skills_dir_under_symlinked_parent(self):
-        # Simulate `/tmp` -> `/private/tmp` symlinked parent where `<repo>/skills` doesn't exist under client root yet.
+        # Simulate a temporary directory alias where `<repo>/skills` doesn't exist under client root yet.
         with tempfile.TemporaryDirectory() as td:
             real_td = Path(td).resolve()
             alias_parent = real_td / 'alias_parent'

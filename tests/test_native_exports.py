@@ -493,7 +493,7 @@ print("WEBWALK_BAKE done")
         self.assertEqual(existing_csv.read_text(encoding="utf-8"), "tag,area\n")
 
         # 2. In-place versioned save_model over a symlinked directory path must succeed
-        #    when SketchUp's active_model.path uses the symlink spelling (e.g. /tmp vs /private/tmp).
+        #    when SketchUp's active_model.path uses the symlink spelling of a temporary directory.
         real_dir = self.home / "real_models"
         real_dir.mkdir()
         sym_dir = self.home / "sym_models"

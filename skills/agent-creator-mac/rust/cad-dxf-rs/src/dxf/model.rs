@@ -555,6 +555,14 @@ impl DxfDocument {
             .find(|b| b.name.eq_ignore_ascii_case(name))
     }
 
+    // A handleless namesake must not hide the first usable owner handle.
+    fn named_block_record_handle(&self, name: &str) -> Option<String> {
+        self.block_records
+            .iter()
+            .find(|br| !br.handle.is_empty() && br.name.eq_ignore_ascii_case(name))
+            .map(|br| br.handle.clone())
+    }
+
     /// Resolve all layouts in the document: returns `(layout_name, block_record_handle, block_name, paper_size)`.
     pub fn resolved_layouts(&self) -> Vec<(String, String, String, Option<[f64; 2]>)> {
         let mut br_by_handle: HashMap<String, &BlockRecord> = HashMap::new();
@@ -566,15 +574,12 @@ impl DxfDocument {
 
         if self.layouts.is_empty() {
             // R12 or minimal DXF without OBJECTS/LAYOUT section
-            let find_br_handle = |target: &str| -> String {
-                self.block_records
-                    .iter()
-                    .find(|br| br.name.eq_ignore_ascii_case(target))
-                    .map(|br| br.handle.clone())
-                    .unwrap_or_default()
-            };
-            let model_handle = find_br_handle("*Model_Space");
-            let paper_handle = find_br_handle("*Paper_Space");
+            let model_handle = self
+                .named_block_record_handle("*Model_Space")
+                .unwrap_or_default();
+            let paper_handle = self
+                .named_block_record_handle("*Paper_Space")
+                .unwrap_or_default();
             let mut out = vec![(
                 "Model".to_string(),
                 model_handle.clone(),
@@ -635,17 +640,17 @@ impl DxfDocument {
                         .then(|| {
                             self.block_records
                                 .iter()
-                                .find(|br| br.layout_handle.eq_ignore_ascii_case(&ly.handle))
+                                .find(|br| {
+                                    !br.handle.is_empty()
+                                        && br.layout_handle.eq_ignore_ascii_case(&ly.handle)
+                                })
                                 .map(|br| br.handle.clone())
                         })
                         .flatten()
                 })
                 .or_else(|| {
                     if ly.name.eq_ignore_ascii_case("Model") {
-                        self.block_records
-                            .iter()
-                            .find(|br| br.name.eq_ignore_ascii_case("*Model_Space"))
-                            .map(|br| br.handle.clone())
+                        self.named_block_record_handle("*Model_Space")
                     } else {
                         None
                     }
@@ -771,12 +776,7 @@ impl DxfDocument {
             .find(|(n, _, _, _)| n.eq_ignore_ascii_case("Model"))
             .map(|(_, br, _, _)| br.clone())
             .filter(|h| !h.is_empty())
-            .or_else(|| {
-                self.block_records
-                    .iter()
-                    .find(|br| br.name.eq_ignore_ascii_case("*Model_Space"))
-                    .map(|br| br.handle.clone())
-            })
+            .or_else(|| self.named_block_record_handle("*Model_Space"))
             .unwrap_or_default()
     }
 
@@ -918,5 +918,37 @@ impl DxfDocument {
         }
 
         Ok((resolved_name.clone(), out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dxf::parser::parse_bytes;
+
+    #[test]
+    fn duplicate_block_records_use_first_available_handle() {
+        let drawing = concat!(
+            "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n",
+            "0\nBLOCK_RECORD\n2\n*model_space\n",
+            "0\nBLOCK_RECORD\n5\nAF\n2\n*Model_Space\n",
+            "0\nBLOCK_RECORD\n5\nA1\n2\n*Model_Space\n",
+            "0\nBLOCK_RECORD\n2\n*paper_space\n",
+            "0\nBLOCK_RECORD\n5\nBF\n2\n*Paper_Space\n",
+            "0\nBLOCK_RECORD\n5\nB1\n2\n*Paper_Space\n",
+            "0\nENDTAB\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n",
+            "0\nLINE\n5\nAA\n330\naf\n67\n1\n10\n0\n20\n0\n11\n10\n21\n0\n",
+            "0\nLINE\n5\nBB\n330\nbf\n10\n0\n20\n0\n11\n20\n21\n0\n",
+            "0\nENDSEC\n0\nEOF\n",
+        );
+        let doc = parse_bytes(drawing.as_bytes(), "duplicate.dxf").unwrap();
+        let layouts = doc.resolved_layouts();
+        assert_eq!(layouts[0].1, "AF");
+        assert_eq!(layouts[1].1, "BF");
+        let model = doc.modelspace_entities();
+        let (_, paper) = doc.layout_entities("Layout1").unwrap();
+        assert_eq!(model.len(), 1);
+        assert_eq!(model[0].common.handle, "AA");
+        assert_eq!(paper.len(), 1);
+        assert_eq!(paper[0].common.handle, "BB");
     }
 }
