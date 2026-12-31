@@ -1,0 +1,2 @@
+# Preserve upstream shader literals in the bundled three.js viewer byte for byte.
+webwalk/app.js -whitespace

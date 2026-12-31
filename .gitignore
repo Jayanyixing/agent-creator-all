@@ -8,3 +8,10 @@
 /skills/agent-creator-mac/rust/*/dist/
 __pycache__/
 *.pyc
+/skills/agent-creator-win/target/
+/skills/agent-creator-win/mcp/photoshop/node_modules/
+/skills/agent-creator-win/mcp/autocad/.venv/
+/skills/agent-creator-win/mcp/sketchup/target/
+/skills/agent-creator-win/mcp/sketchup/dist/
+/skills/agent-creator-win/rust/*/target/
+/skills/agent-creator-win/rust/*/dist/
