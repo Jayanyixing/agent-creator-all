@@ -1,0 +1,1 @@
+# Compatibility placeholder. PDF overlay is built into ac-tools. No Python packages required.

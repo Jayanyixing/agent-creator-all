@@ -1,0 +1,147 @@
+{
+  "TAG_STANDARD": {
+    "FL": {
+      "en": "Floor finishes",
+      "vi": "Sàn",
+      "measure": "plan_area",
+      "facing": "up",
+      "color": "#b5835a"
+    },
+    "SK": {
+      "en": "Skirting",
+      "vi": "Len chân tường",
+      "measure": "length",
+      "color": "#7a5230"
+    },
+    "WL": {
+      "en": "Wall finishes",
+      "vi": "Tường hoàn thiện",
+      "measure": "wall_area",
+      "reveals": true,
+      "color": "#d9c39a"
+    },
+    "PA": {
+      "en": "Partitions",
+      "vi": "Vách ngăn",
+      "measure": "wall_area",
+      "color": "#a6a6a6"
+    },
+    "CL": {
+      "en": "Ceilings",
+      "vi": "Trần",
+      "measure": "plan_area",
+      "facing": "down",
+      "color": "#9cc3e6"
+    },
+    "CO": {
+      "en": "Cornices and trims",
+      "vi": "Phào chỉ",
+      "measure": "length",
+      "color": "#5b8fc7"
+    },
+    "DR": {
+      "en": "Doors",
+      "vi": "Cửa đi",
+      "measure": "count",
+      "color": "#8e5ea2"
+    },
+    "WN": {
+      "en": "Windows",
+      "vi": "Cửa sổ",
+      "measure": "count",
+      "color": "#4f86c6"
+    },
+    "GL": {
+      "en": "Glass partitions",
+      "vi": "Vách kính",
+      "measure": "wall_area",
+      "color": "#7fd1d8"
+    },
+    "JN": {
+      "en": "Built-in joinery",
+      "vi": "Đồ gỗ đóng tại chỗ",
+      "measure": "count",
+      "color": "#d9822b"
+    },
+    "FN": {
+      "en": "Loose furniture",
+      "vi": "Nội thất rời",
+      "measure": "count",
+      "color": "#e3a857"
+    },
+    "LT": {
+      "en": "Lighting",
+      "vi": "Đèn",
+      "measure": "count",
+      "color": "#f2d43d"
+    },
+    "SN": {
+      "en": "Sanitary ware",
+      "vi": "Thiết bị vệ sinh",
+      "measure": "count",
+      "color": "#3fb6a8"
+    },
+    "EQ": {
+      "en": "Equipment and appliances",
+      "vi": "Thiết bị",
+      "measure": "count",
+      "color": "#7f8c8d"
+    },
+    "CU": {
+      "en": "Curtains and blinds",
+      "vi": "Rèm",
+      "measure": "elevation_area",
+      "color": "#c0504d"
+    },
+    "DE": {
+      "en": "Decor and accessories",
+      "vi": "Trang trí",
+      "measure": "count",
+      "color": "#5aa55a"
+    },
+    "EX": {
+      "en": "Existing structure",
+      "vi": "Kết cấu hiện trạng",
+      "measure": "volume",
+      "color": "#595959"
+    },
+    "RF": {
+      "en": "Reference (not measured)",
+      "vi": "Tham chiếu (không tính)",
+      "measure": null,
+      "color": "#c8c8c8"
+    }
+  },
+  "SCENE_CODES": {
+    "plan_hide": [
+      "CL",
+      "CO",
+      "RF"
+    ],
+    "floor_show": [
+      "FL",
+      "SK",
+      "WL",
+      "PA",
+      "GL",
+      "DR",
+      "WN",
+      "EX"
+    ],
+    "ceiling_show": [
+      "CL",
+      "CO",
+      "LT",
+      "EQ",
+      "WL",
+      "PA",
+      "GL",
+      "EX",
+      "DR",
+      "WN"
+    ],
+    "view_hide": [
+      "RF"
+    ]
+  }
+}

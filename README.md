@@ -6,7 +6,8 @@
 
 打通 **AutoCAD · SketchUp · Blender · 建筑分析图 · 方案 PPT · Photoshop 展板** 的一体化工程闭环，内置 GB/T 国标规范、L1–L4 分级验收与自动化交付校验。
 
-[![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon-000000?logo=apple)](https://github.com/Jayanyixing/agent-creator-mac)
+[![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon-000000?logo=apple)](https://github.com/Jayanyixing/agent-creator-all)
+[![Windows](https://img.shields.io/badge/Windows-x64%20Native-0078D6?logo=windows)](#windows-x64-支持skillsagent-creator-win)
 [![Rust](https://img.shields.io/badge/Core%20Engines-4%20Native%20Rust%20Binaries-DEA584?logo=rust)](#四大-mcp-引擎矩阵)
 [![Clients](https://img.shields.io/badge/Clients-Codex%20%7C%20Antigravity%20%7C%20Claude%20Code%20%7C%20Gemini%20CLI%20%7C%20Hermes-2563EB)](#快速安装与同步)
 [![License: MIT](https://img.shields.io/badge/License-MIT-16A34A)](LICENSE)
@@ -191,32 +192,57 @@ SketchUp 使用随机端口的模拟桥。从进程启动到首次工具 `ping` 
 
 ---
 
+## Windows x64 支持（`skills/agent-creator-win/`）
+
+本仓库现已并列提供原生 **Windows 10/11 x64** 适配版本 [`skills/agent-creator-win/`](skills/agent-creator-win/README.md)（零改动原 `skills/agent-creator-mac/` 目录），同样覆盖 4 个原生 Rust 引擎与多客户端一键安装：
+
+- **4 个原生 Windows `.exe` 引擎**：`ac-tools.exe`、`cad-dxf-rs.exe`、`photoshop-mcp-rs.exe`、`sketchup-mcp-rs.exe`（独立工作区 [`skills/agent-creator-win/Cargo.toml`](skills/agent-creator-win/Cargo.toml)，不干扰 macOS 构建）。
+- **Windows 原生桌面桥接**：
+  - **AutoCAD / ZWCAD**：`accoreconsole.exe`（UTF-16LE 自动解码）+ `mcp/autocad/win_com_bridge.py`（动态 COM 桥 + Win32 `PrintWindow` 免抢焦点窗口截屏 + 脱离进程自动拉起）。
+  - **SketchUp**：无头引擎运行期动态加载本机 `SketchUpAPI.dll`；桌面桥隔离安装为 `ac_su_mcp.rb` + `ac_su_mcp.rbz`（默认端口 `9879`，通过 `AC_SKETCHUP_MCP_PORT` 覆盖，与既有 `9876`/`9877` 插件零冲突）；Windows Node `vm` + Win32 Job Object 计算引擎。
+  - **Photoshop**：零 Node 原生 COM 后端 `mcp/photoshop/win_ps_com_mcp.py`（`Photoshop.Application.DoJavaScript`）+ Rust 视觉反馈闭环与离线 `photoshop_audit_psd`。
+  - **Blender**：`blender_render.py` 自动启用 NVIDIA **OptiX → CUDA → CPU** Cycles，兼容 Blender 4.5 LTS（`BLENDER_EEVEE_NEXT`）与 5.x。
+- **Windows 快速构建与多客户端同步**（PowerShell 5.1+）：
+  ```powershell
+  # 1. 运行全工作区 Rust 测试并编译安装 4 个 .exe 到 %USERPROFILE%\.local\bin\
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1
+
+  # 2. 预演并安装到 Antigravity / Codex / Claude Code / Gemini CLI / Hermes
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -DryRun -Client antigravity
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Client antigravity
+  ```
+  完整 Windows 配置与 MCP 注册指引见 [skills/agent-creator-win/README.md](skills/agent-creator-win/README.md) 与 [client-setup.md](skills/agent-creator-win/references/client-setup.md)。
+
+---
+
 ## 仓库结构
 
 ```text
-agent-creator-mac/
-├── install.sh                               # 多客户端安装/同步/迁移器（自动备份，保留运行依赖）
+agent-creator-all/
+├── install.sh                               # macOS 多客户端安装/同步/迁移器（自动备份，保留运行依赖）
+├── install.ps1                              # Windows 多客户端安装/同步器（PowerShell 5.1+，自动备份与二进制检查）
+├── build_all.ps1                            # Windows 一键测试、编译并安装全部 4 个原生 Rust .exe
 ├── README.md
 ├── LICENSE                                  # MIT
-├── skills/agent-creator-mac/
-│   ├── SKILL.md                             # 主入口：任务范围、工具选择、验收与汇报
-│   ├── agents/openai.yaml                   # 客户端元数据与默认提示
-│   ├── rust/
-│   │   ├── build_all.sh                     # 一键编译并安装全部 4 个原生 Rust 二进制到 ~/.local/bin
-│   │   ├── ac-tools/                        # 原生 Rust CLI 验收工具集（psd-audit / dxf-qa / dxf-to-dwg / delivery-version）
-│   │   ├── cad-dxf-rs/                      # 原生 Rust AutoCAD & DXF 三引擎 MCP（含纯 Rust DXF 预览渲染）
-│   │   └── photoshop-mcp-rs/                # 原生 Rust Photoshop 视觉反馈 MCP + 离线 PSD 审计
-│   ├── mcp/
-│   │   ├── autocad/                         # 宿主侧 drawings.py Worker + ARM64 CRX 桌面桥源码（AcMcpBridge.cpp）
-│   │   ├── sketchup/                        # 原生 Rust 无头 (SketchUpAPI.framework FFI) + 桌面双引擎 MCP 源码与构建脚本
-│   │   └── photoshop/                       # 上游 @alisaitteke/photoshop-mcp 依赖与遗留 JS 反馈对照测试
-│   ├── scripts/                             # skp_audit / dxf_qa / dxf_to_dwg / psd_audit / delivery_version（Rust 分发兼容层）与 blender_render（bpy）
-│   ├── architecture-ppt-design/             # 建筑方案汇报 PPTX 与客户水印 PDF 子技能
-│   ├── blender-skills/                      # 内置 EL4CTEO/blender-skills v2.0.0（32 项子技能 + 45 后台工具）
-│   ├── blender-workbench/                   # 实物照片复刻、特征点与局部径向剖面复核
-│   ├── blender-reference-scene/             # 建筑/室内照片空间复刻与净距核对
-│   ├── blender-library/                     # 12 篇建筑/室内 Blender 可视化指南
-│   └── references/                          # 14 份专项工程与验收参考手册（GB/T、CAD、SU、Blender、PS、交接、客户端）
+├── skills/
+│   ├── agent-creator-mac/                   # macOS Apple Silicon 原生技能套件（原目录保持不变）
+│   │   ├── SKILL.md                         # 主入口：任务范围、工具选择、验收与汇报
+│   │   ├── agents/openai.yaml               # 客户端元数据与默认提示
+│   │   ├── rust/                            # build_all.sh / ac-tools / cad-dxf-rs / photoshop-mcp-rs
+│   │   ├── mcp/                             # autocad (CRX) / sketchup (SketchUpAPI.framework) / photoshop
+│   │   ├── scripts/                         # Rust 分发兼容层与 blender_render（Metal Cycles）
+│   │   ├── architecture-ppt-design/         # 建筑方案汇报 PPTX 与客户水印 PDF 子技能
+│   │   ├── blender-skills/                  # 内置 EL4CTEO/blender-skills v2.0.0（32 项子技能 + 45 后台工具）
+│   │   ├── blender-workbench/               # 实物照片复刻、特征点与局部径向剖面复核
+│   │   ├── blender-reference-scene/         # 建筑/室内照片空间复刻与净距核对
+│   │   ├── blender-library/                 # 12 篇建筑/室内 Blender 可视化指南
+│   │   └── references/                      # 14 份专项工程与验收参考手册
+│   └── agent-creator-win/                   # Windows x64 原生技能套件（独立 Cargo.toml 工作区 + COM/Ruby/OptiX 桥接）
+│       ├── README.md / SKILL.md / Cargo.toml
+│       ├── rust/                            # win_fs.rs / pipe_io.rs / console_io.rs / ac-tools / cad-dxf-rs / photoshop-mcp-rs
+│       ├── mcp/                             # autocad (win_com_bridge.py) / sketchup (SketchUpAPI.dll + ac_su_mcp 9879) / photoshop (win_ps_com_mcp.py)
+│       ├── scripts/                         # Windows 兼容包装脚本与 blender_render.py (OptiX/CUDA Cycles)
+│       └── references/                      # Windows 多客户端安装、编译与零冲突 MCP 配置手册
 └── tests/                                   # 全套自动化单元与集成测试（AutoCAD / SketchUp / SKP / DXF / PSD / Blender / 安装器）
 ```
 
