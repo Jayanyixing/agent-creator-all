@@ -3,6 +3,7 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -91,6 +92,7 @@ pub const FULL_VERSION: &str = env!("PHOTOSHOP_MCP_FULL_VERSION");
 pub const GIT_SHA: &str = env!("PHOTOSHOP_MCP_GIT_SHA");
 
 const UPSTREAM_REL: &str = "mcp/photoshop/node_modules/@alisaitteke/photoshop-mcp/dist/index.js";
+#[cfg(windows)]
 const WIN_COM_UPSTREAM_REL: &str = "mcp/photoshop/win_ps_com_mcp.py";
 
 #[derive(Debug, Clone)]

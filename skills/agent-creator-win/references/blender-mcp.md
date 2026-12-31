@@ -30,32 +30,29 @@ uv run "$skill_dir/scripts/blender_mcp_addon.py" --version 5.3 --apply
 
 [Blender Lab](https://www.blender.org/lab/mcp-server/) 的[服务和插件源码](https://projects.blender.org/lab/blender_mcp)单独安装。以下示例使用独立目录与虚拟环境。已配置时复用现有安装，避免重复注册。
 
-```sh
-rev=dbbf836ad4b1025f14a2b3b504c43903f39e0b04
-lab="$HOME/.local/share/agent-creator-mac/blender-lab/dbbf836"
-blender="/Applications/Blender.app/Contents/MacOS/Blender"
-(
-  set -e
-  git clone https://projects.blender.org/lab/blender_mcp.git "$lab"
-  git -C "$lab" checkout --detach "$rev"
-  uv venv --python 3.12 "$lab/venv"
-  uv pip install --python "$lab/venv/bin/python" "$lab/mcp"
-)
+```powershell
+$rev = "dbbf836ad4b1025f14a2b3b504c43903f39e0b04"
+$lab = "$env:LOCALAPPDATA\agent-creator-win\blender-lab\dbbf836"
+$blender = "C:\Program Files\Blender Foundation\Blender 4.5\blender.exe"
+git clone https://projects.blender.org/lab/blender_mcp.git $lab
+git -C $lab checkout --detach $rev
+uv venv --python 3.12 "$lab\venv"
+uv pip install --python "$lab\venv\Scripts\python.exe" "$lab\mcp"
 ```
 
 确认安装成功后再注册。Codex 示例采用 stdio，`BLENDER_MCP_PORT` 控制到插件的连接。服务命令的 `--port` 选项控制 HTTP 监听，与插件连接是两个设置。
 
-```sh
-codex mcp add blender_lab --env BLENDER_MCP_HOST=127.0.0.1 \
-  --env BLENDER_MCP_PORT=9878 --env BLENDER_PATH="$blender" \
-  -- "$lab/venv/bin/blender-mcp"
+```powershell
+codex mcp add blender_lab --env BLENDER_MCP_HOST=127.0.0.1 `
+  --env BLENDER_MCP_PORT=9878 --env BLENDER_PATH="$blender" `
+  -- "$lab\venv\Scripts\blender-mcp.exe"
 ```
 
 重开客户端会话后可查文档。需要隔离场景时在另一进程按需启动下列命令。省略示例 `model.blend` 时得到默认场景。进程只为当前会话服务，结束后用 Ctrl+C 关闭，未保存的更改会丢失。后台模式没有交互式视口，不接管桌面窗口。
 
-```sh
-"$blender" -b --factory-startup --disable-autoexec model.blend --python-exit-code 1 \
-  --python "$skill_dir/scripts/blender_lab_session.py" -- --lab-root "$lab"
+```powershell
+& $blender -b --factory-startup --disable-autoexec model.blend --python-exit-code 1 `
+  --python "$skillDir\scripts\blender_lab_session.py" -- --lab-root $lab
 ```
 
 若单独安装 Lab 桌面扩展，先处理默认 9876 冲突，关闭自动启动并改为本地 9878。桌面扩展和独立会话不可同时占用该端口。使用前读取场景路径，避免误把默认场景当作用户文件。

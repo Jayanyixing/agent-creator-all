@@ -11,7 +11,13 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-SKILL = ROOT / "skills/agent-creator-mac"
+_DEFAULT_SKILL = "skills/agent-creator-win" if os.name == "nt" else "skills/agent-creator-mac"
+_SKILL_OVERRIDE = os.environ.get("AGENT_CREATOR_SKILL_DIR")
+SKILL = (
+    (ROOT / _SKILL_OVERRIDE).resolve()
+    if _SKILL_OVERRIDE
+    else ROOT / _DEFAULT_SKILL
+)
 CARGO = shutil.which("cargo")
 CRATES = {
     "ac-tools": SKILL / "rust/ac-tools",

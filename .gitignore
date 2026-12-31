@@ -1,4 +1,15 @@
+# OS & Python
 .DS_Store
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local prebuilt / generated artifacts
+/prebuilt/*.exe
+/mcp_config.generated.json
+/.mcp-trash/
+
+# macOS skill runtime & build artifacts
 /skills/agent-creator-mac/mcp/photoshop/node_modules/
 /skills/agent-creator-mac/mcp/autocad/.venv/
 /skills/agent-creator-mac/mcp/autocad/bridge/dist/
@@ -6,8 +17,8 @@
 /skills/agent-creator-mac/mcp/sketchup/dist/
 /skills/agent-creator-mac/rust/*/target/
 /skills/agent-creator-mac/rust/*/dist/
-__pycache__/
-*.pyc
+
+# Windows skill runtime & build artifacts
 /skills/agent-creator-win/target/
 /skills/agent-creator-win/mcp/photoshop/node_modules/
 /skills/agent-creator-win/mcp/autocad/.venv/

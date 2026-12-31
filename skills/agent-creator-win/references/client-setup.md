@@ -1,6 +1,6 @@
 # Windows 客户端目录、构建安装与 MCP 注册
 
-`agent-creator-win` 是 [`Jayanyixing/agent-creator-mac`](https://github.com/Jayanyixing/agent-creator-mac) 的 Windows x64 移植版本（MIT License），面向 Windows 10/11 + PowerShell 5.1+，同时在底层 Rust 与脚本中保留对 macOS/Unix 的跨平台兼容。
+`agent-creator-win` 是 [`Jayanyixing/agent-creator-all`](https://github.com/Jayanyixing/agent-creator-all) 的 Windows x64 原生技能套件（MIT License），面向 Windows 10/11 + PowerShell 5.1+，同时在底层 Rust 与脚本中保留对 macOS/Unix 的跨平台兼容。
 
 ## 技能目录
 

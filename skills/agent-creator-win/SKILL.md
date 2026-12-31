@@ -1,11 +1,11 @@
 ---
 name: agent-creator-win
-description: 在 Windows x64 上制作、修改或复核 DWG/DXF、SketchUp 模型、Blender 场景与渲染图、建筑分析图、建筑汇报 PPT 和可编辑 Photoshop 展板。基于 Jayanyixing/agent-creator-mac 移植，集成 4 个原生 Windows Rust 引擎、AutoCAD COM / accoreconsole.exe、SketchUp SketchUpAPI.dll / Ruby 桥、Photoshop COM / 离线 PSD 审计与 Blender OptiX/CUDA Cycles 渲染。
+description: 在 Windows x64 上制作、修改或复核 DWG/DXF、SketchUp 模型、Blender 场景与渲染图、建筑分析图、建筑汇报 PPT 和可编辑 Photoshop 展板。属于 Jayanyixing/agent-creator-all 的 Windows x64 套件，集成 4 个原生 Windows Rust 引擎、AutoCAD COM / accoreconsole.exe、SketchUp SketchUpAPI.dll / Ruby 桥、Photoshop COM / 离线 PSD 审计与 Blender OptiX/CUDA Cycles 渲染。
 ---
 
 # Agent-creator-win
 
-`agent-creator-win` 是 [`Jayanyixing/agent-creator-mac`](https://github.com/Jayanyixing/agent-creator-mac) 的 Windows x64 完整移植版（保留 MIT 许可与上游致谢）。按本轮成果和验收要求选方法，只读相关指南。`<skill_dir>` 是本文件所在目录，PowerShell 命令示例中的 `$skillDir` 需先设为其绝对路径。安装同步、编译脚本与多客户端 MCP 配置见[客户端配置](references/client-setup.md)。
+`agent-creator-win` 是 [`Jayanyixing/agent-creator-all`](https://github.com/Jayanyixing/agent-creator-all) 的 Windows x64 原生技能套件（保留 MIT 许可与上游致谢）。按本轮成果和验收要求选方法，只读相关指南。`<skill_dir>` 是本文件所在目录，PowerShell 命令示例中的 `$skillDir` 需先设为其绝对路径。安装同步、编译脚本与多客户端 MCP 配置见[客户端配置](references/client-setup.md)。
 
 ## 工作范围
 

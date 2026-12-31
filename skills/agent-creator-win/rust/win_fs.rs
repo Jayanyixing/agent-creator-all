@@ -2,7 +2,7 @@
 //! shared across ac-tools, cad-dxf-rs, photoshop-mcp-rs, and sketchup-mcp-rs.
 #![allow(dead_code)]
 
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
